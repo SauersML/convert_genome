@@ -241,11 +241,13 @@ def test_argv_for_plink_output_dir(tmp_path):
         )
         .with_standardize()
         .with_variants_only()
+        .with_failed_calls_missing()
         .with_sex(Sex.MALE)
         .argv()
     )
     assert "--standardize" in argv
     assert "--variants-only" in argv
+    assert "--set-failed-calls-missing" in argv
     assert argv[argv.index("--sex") + 1] == "male"
     assert argv[argv.index("--format") + 1] == "plink"
     assert argv[argv.index("--output-dir") + 1] == str(out_dir)
@@ -418,12 +420,14 @@ def test_argv_log_actually_reflects_invocation(tmp_path):
         format="bcf",
         standardize=True,
         variants_only=True,
+        set_failed_calls_missing=True,
         extra_args=["--log-level", "warn"],
     )
     argv = json.loads((tmp_path / "argv.json").read_text())
     assert argv[argv.index("--format") + 1] == "bcf"
     assert "--standardize" in argv
     assert "--variants-only" in argv
+    assert "--set-failed-calls-missing" in argv
     assert argv[argv.index("--log-level") + 1] == "warn"
 
 

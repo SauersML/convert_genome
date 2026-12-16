@@ -455,6 +455,33 @@ impl VariantSource for DtcSource {
 // VCF and BCF
 // ============================================================================
 
+/// Names that records use and their header does not describe, in the order of their appearance.
+#[derive(Default)]
+pub struct Undescribed {
+    pub filters: Vec<String>,
+    pub contigs: Vec<String>,
+}
+
+impl Undescribed {
+    fn add_from(&mut self, record: &RecordBuf, header: &vcf::Header) {
+        // The latest name is the most likely one to come again.
+        let add = |names: &mut Vec<String>, name: &str| {
+            if !names.iter().rev().any(|known| known == name) {
+                names.push(name.to_string());
+            }
+        };
+        for filter in record.filters().as_ref() {
+            if filter != "PASS" && !header.filters().contains_key(filter) {
+                add(&mut self.filters, filter);
+            }
+        }
+        let contig = record.reference_sequence_name();
+        if !header.contigs().contains_key(contig) {
+            add(&mut self.contigs, contig);
+        }
+    }
+}
+
 /// A VCF or BCF opened for one pass over its records.
 pub struct VariantFile {
     header: vcf::Header,
@@ -529,6 +556,7 @@ fn visit_records(
 /// Adapter for reading VCF and BCF files, sorted by contig and position.
 pub struct VariantFileSource {
     records: SortedRecordIter,
+    pub undescribed: Undescribed,
     /// Malformed records met while reading, handed to the summary with the first record.
     parse_errors: usize,
 }
@@ -541,7 +569,9 @@ impl VariantFileSource {
             VariantFileReader::Bcf(..) => SortFormat::Bcf,
         };
         let order = reference.map_or(RecordOrder::Natural, RecordOrder::from_reference);
-        let mut sorter = RecordExternalSorter::new(file.header.clone(), format, order);
+        let header = file.header.clone();
+        let mut sorter = RecordExternalSorter::new(header.clone(), format, order);
+        let mut undescribed = Undescribed::default();
 
         let max_records = get_max_records_limit();
         let mut records_read = 0;
@@ -552,6 +582,7 @@ impl VariantFileSource {
                 tracing::warn!(limit, "reached max_records limit, output is incomplete");
                 return Ok(false);
             }
+            undescribed.add_from(&record, &header);
             sorter.push(record)?;
             records_read += 1;
             Ok(true)
@@ -560,6 +591,7 @@ impl VariantFileSource {
 
         Ok(Self {
             records,
+            undescribed,
             parse_errors,
         })
     }

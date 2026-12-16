@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, anyhow}; // Added anyhow
 use assert_fs::{TempDir, prelude::*};
+use convert_genome::conversion::{DEFAULT_MIN_BUILD_CONFIDENCE, prescan_dtc_records};
+use convert_genome::dtc::Record;
+use convert_genome::inference::{UnclearBuild, detect_build_from_dtc};
 use convert_genome::{ConversionConfig, convert_dtc_file};
 use noodles::vcf::variant::record::samples::Sample; // Needed for iter() on record_buf::Sample
 use std::fs;
@@ -36,6 +39,7 @@ fn base_config(input: PathBuf, output: PathBuf, assembly: &str) -> ConversionCon
         sample_id: "SAMPLE".into(),
         assembly: assembly.into(),
         include_reference_sites: true,
+        set_failed_calls_missing: false,
         sex: None, // Auto-detect
         par_boundaries: None,
         standardize: false,
@@ -93,6 +97,64 @@ fn test_build_detection_hg19() -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+/// The records with the calls of `percent` in 100 rows reported on the minus strand.
+fn with_minus_strand_rows(records: &[Record], percent: usize) -> Vec<Record> {
+    let complement = |base| match base {
+        'A' => 'T',
+        'C' => 'G',
+        'G' => 'C',
+        'T' => 'A',
+        other => other,
+    };
+    let mut records = records.to_vec();
+    for (index, record) in records.iter_mut().enumerate() {
+        if index * 37 % 100 < percent {
+            record.genotype = record.genotype.chars().map(complement).collect();
+        }
+    }
+    records
+}
+
+/// Every file in data/ is GRCh37.
+#[test]
+fn parts_and_mixed_strands_of_real_files_still_show_their_build() -> Result<()> {
+    for (number, file) in get_data_files().iter().enumerate() {
+        let records = prescan_dtc_records(file, convert_genome::input::InputFormat::Dtc)?;
+        let part = |contigs: &[&str], step: usize| -> Vec<Record> {
+            let on_contigs = records
+                .iter()
+                .filter(|record| contigs.contains(&record.chromosome.as_str()));
+            on_contigs.step_by(step).cloned().collect()
+        };
+        let two_chromosomes = part(&["21", "22"], 1);
+        let mut cases = vec![
+            ("chromosomes 21 and 22".to_string(), two_chromosomes.clone()),
+            ("100 rows".to_string(), part(&["22"], part(&["22"], 1).len() / 100)),
+        ];
+        let sex_chromosomes = part(&["X", "Y", "MT"], 1);
+        if !sex_chromosomes.is_empty() {
+            cases.push(("X, Y and MT".to_string(), sex_chromosomes));
+        }
+        for percent in [10, 30, 50, 70, 90, 100] {
+            for (name, rows) in [("whole file", &records), ("21 and 22", &two_chromosomes)] {
+                let mixed = with_minus_strand_rows(rows, percent);
+                cases.push((format!("{name}, {percent}% minus"), mixed));
+            }
+        }
+        for (name, rows) in cases {
+            let detection = detect_build_from_dtc(&rows)?;
+            let confidence = detection.build_confidence();
+            println!("file {number}, {name}: {confidence:.3} {detection:?}");
+            assert_eq!(detection.detected_build, "GRCh37", "file {number}, {name}");
+            assert!(confidence > DEFAULT_MIN_BUILD_CONFIDENCE, "file {number}, {name}");
+        }
+
+        let mitochondrial = detect_build_from_dtc(&part(&["MT"], 1)).unwrap_err();
+        assert!(mitochondrial.is::<UnclearBuild>());
+    }
     Ok(())
 }
 

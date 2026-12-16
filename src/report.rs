@@ -4,6 +4,7 @@
 //! about the conversion run: inferred sex, detected build, statistics, etc.
 
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::ConversionSummary;
@@ -113,6 +114,8 @@ pub struct Statistics {
     pub reference_records: usize,
     pub missing_genotype_records: usize,
     pub skipped_reference_sites: usize,
+    pub failed_filter_records: usize,
+    pub failed_filters: BTreeMap<String, usize>,
     pub unknown_chromosomes: usize,
     pub reference_failures: usize,
     pub invalid_genotypes: usize,
@@ -136,6 +139,8 @@ impl From<&ConversionSummary> for Statistics {
             reference_records: s.reference_records,
             missing_genotype_records: s.missing_genotype_records,
             skipped_reference_sites: s.skipped_reference_sites,
+            failed_filter_records: s.failed_filter_records,
+            failed_filters: s.failed_filters.clone(),
             unknown_chromosomes: s.unknown_chromosomes,
             reference_failures: s.reference_failures,
             invalid_genotypes: s.invalid_genotypes,
