@@ -11,7 +11,24 @@ from pathlib import Path
 OLD, NEW, CACHE, WORK = sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
 WORK.mkdir()
 R = random.Random(37)
-HG19, HG38 = CACHE / "refs/hg19.fa", CACHE / "refs/hg38.fa"
+
+
+def in_order(name):
+    """The genome with an index in the usual order of chromosomes, because older builds follow the index."""
+    link = WORK / name
+    link.symlink_to((CACHE / "refs" / name).resolve())
+
+    def place(line):
+        contig = line.split("\t")[0].removeprefix("chr").upper()
+        rank = {"X": 23, "Y": 24, "M": 25}.get(contig) or (int(contig) if contig.isdigit() else 2**32)
+        return rank, contig if rank == 2**32 else ""
+
+    lines = (CACHE / "refs" / f"{name}.fai").read_text().splitlines(keepends=True)
+    Path(f"{link}.fai").write_text("".join(sorted(lines, key=place)))
+    return link
+
+
+HG19, HG38 = in_order("hg19.fa"), in_order("hg38.fa")
 CONTIGS = ["chr21", "chr22", "chrX", "chrY"]
 
 

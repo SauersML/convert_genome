@@ -190,6 +190,7 @@ for fmt in ("vcf", "bcf"):
 
 cases = cases[::int(os.environ.get("EVERY", 1))]
 
+once = []
 def run(binary, side, args):
     """Every output, with the date and time taken out, and how the run ended."""
     cwd = os.path.join(WORK, side)
@@ -202,7 +203,12 @@ def run(binary, side, args):
         log = re.sub(r"\x1b\[[0-9;]*m", "", done.stdout + done.stderr)
         results[" ".join(how) + " exit"] = done.returncode
         results[" ".join(how) + " error"] = log[log.find("Error:"):] if "Error:" in log else ""
-        results[" ".join(how) + " warnings"] = "\n".join(sorted(re.sub(r"^\S+\s+", "", l) for l in log.splitlines() if " WARN " in l))
+        warnings = sorted(re.sub(r"^\S+\s+", "", l) for l in log.splitlines() if " WARN " in l)
+        # A skipped record had a second warning, and in a parallel run every record named its unknown contig.
+        warnings = [l.replace(", skipping: ", ": ") if "reference lookup failed at" in l else l for l in warnings if "failed to standardize record, skipping" not in l]
+        unknown = [l for l in warnings if "chromosome not in reference" in l]
+        once.append((binary, len(unknown), len(set(unknown))))
+        results[" ".join(how) + " warnings"] = "\n".join([l for l in warnings if l not in unknown] + sorted(set(unknown)))
     for folder, _, files in os.walk(cwd):
         for f in files:
             data = open(os.path.join(folder, f), "rb").read()
@@ -252,5 +258,8 @@ for reason, labels in sorted(reasons.items(), key=lambda x: -len(x[1])):
     print("FAILED IN THE OLD BUILD", len(labels), "times:", reason, "| such as", "; ".join(R.sample(sorted(set(labels)), min(6, len(set(labels))))))
 never = (arrays.keys() | vcfs.keys()) - worked - {"mixed_strands.txt"}
 if never: bad += 1; print("NOTHING COMPARED, every run failed for:", sorted(never))
+repeated = {name: sum(n - different for b, n, different in once if b == binary) for name, binary in (("old", OLD), ("new", NEW))}
+print("warnings that name an unknown contig again:", repeated, "; runs with such a warning:", sum(n > 0 for _, n, _ in once))
+if repeated["new"] or not any(n for _, n, _ in once): bad += 1; print("AN UNKNOWN CONTIG IS NAMED TWICE, or never")
 print("END", "failed" if bad else "passed")
 sys.exit(bool(bad))
