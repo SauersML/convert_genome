@@ -14,8 +14,10 @@ use zip::ZipArchive;
 
 const FASTA_EXTENSIONS: &[&str] = &["fa", "fasta", "fna", "fa.gz", "fasta.gz", "fna.gz"];
 
-/// How many times in a row a download may fail without getting further.
-const DOWNLOAD_ATTEMPTS: u32 = 4;
+/// How many times in a row a download may fail without getting further. The waits between them
+/// double from two seconds and add up to two minutes: some servers cut a long download and then
+/// refuse connections for a while.
+const DOWNLOAD_ATTEMPTS: u32 = 7;
 
 /// How long a connection may stay silent before it counts as dropped.
 const LONGEST_SILENCE: Duration = Duration::from_secs(60);
