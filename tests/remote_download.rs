@@ -17,6 +17,14 @@ fn ensure_remote_reference(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Small enough to run on every system. The other tests take a quarter of an hour.
+#[test]
+fn download_a_small_file_from_ucsc() -> Result<()> {
+    ensure_remote_reference(
+        "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/md5sum.txt",
+    )
+}
+
 #[test]
 #[serial]
 fn download_grch38_primary_assembly_from_ebi() -> Result<()> {
