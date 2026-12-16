@@ -865,10 +865,10 @@ fn a_missing_call_in_a_complete_call_set_never_becomes_hom_ref() -> Result<()> {
 1\t250\t.\tA\t<*>\t.\tLowQual\tEND=350\tGT\t0/0\n",
     )?;
     let reference = write_reference_with_base(&temp, 'A', 2000)?;
-    // In .bed, 3 is homozygous reference, 2 is heterozygous and 1 is missing.
+    // In .bed, 0 is homozygous reference, 2 is heterozygous and 1 is missing.
     for (failed_calls_missing, genotypes, bed) in [
-        (false, ["0/1", "./.", "0/0", "0/0"], [2, 1, 3, 3]),
-        (true, ["./.", "./.", "./.", "0/0"], [1, 1, 1, 3]),
+        (false, ["0/1", "./.", "0/0", "0/0"], [2, 1, 0, 0]),
+        (true, ["./.", "./.", "./.", "0/0"], [1, 1, 1, 0]),
     ] {
         let vcf = temp.child("out.vcf").path().to_path_buf();
         let mut config = base_config(input.clone(), reference.clone(), vcf.clone());
@@ -878,7 +878,10 @@ fn a_missing_call_in_a_complete_call_set_never_becomes_hom_ref() -> Result<()> {
         config.set_failed_calls_missing = failed_calls_missing;
         config.include_reference_sites = false;
         convert_dtc_file(config.clone())?;
-        let written: Vec<_> = vcf_rows(&vcf)?.into_iter().map(|row| row[9].clone()).collect();
+        let written: Vec<_> = vcf_rows(&vcf)?
+            .into_iter()
+            .map(|row| row[9].clone())
+            .collect();
         assert_eq!(written, genotypes, "missing={failed_calls_missing}");
 
         config.output = temp.child("plink").path().to_path_buf();
@@ -918,7 +921,10 @@ fn a_failed_call_loses_its_dosages_with_its_genotype() -> Result<()> {
         config.input_build = Some("GRCh38".into());
         config.set_failed_calls_missing = missing;
         convert_dtc_file(config)?;
-        let written: Vec<_> = vcf_rows(&out)?.into_iter().map(|row| row[9].clone()).collect();
+        let written: Vec<_> = vcf_rows(&out)?
+            .into_iter()
+            .map(|row| row[9].clone())
+            .collect();
         assert_eq!(written, [failed, CALL], "missing={missing}");
     }
     Ok(())
@@ -1080,7 +1086,10 @@ fn a_truncated_input_is_an_error_not_a_shorter_genome() -> Result<()> {
         (zipped(&dtc, "cut.zip", Deflated)?, InputFormat::Dtc),
         (zipped(&vcf, "cut.vcf.zip", Deflated)?, InputFormat::Vcf),
         (zipped(&dtc, "cut.stored.zip", Stored)?, InputFormat::Dtc),
-        (zipped(&vcf, "cut.stored.vcf.zip", Stored)?, InputFormat::Vcf),
+        (
+            zipped(&vcf, "cut.stored.vcf.zip", Stored)?,
+            InputFormat::Vcf,
+        ),
     ] {
         let out = temp.child("out.vcf").path().to_path_buf();
         let mut config = base_config(input, reference.clone(), out);
