@@ -208,6 +208,8 @@ struct BuildEvidence {
     references: [ReferenceGenome; 2],
     matches: [StrandMatches; 2],
     sites: usize,
+    /// Whether there was a site at all, also one that says nothing.
+    has_sites: bool,
 }
 
 impl BuildEvidence {
@@ -219,11 +221,13 @@ impl BuildEvidence {
             ],
             matches: Default::default(),
             sites: 0,
+            has_sites: false,
         })
     }
 
     /// Whether more sites are needed after this one.
     fn add(&mut self, chrom: &str, position: u64, base: char) -> Result<bool, ReferenceError> {
+        self.has_sites = true;
         let mut expected = [None; 2];
         for (expected, reference) in expected.iter_mut().zip(&self.references) {
             *expected = match reference.base(chrom, position) {
@@ -245,14 +249,14 @@ impl BuildEvidence {
         Ok(self.sites < BUILD_DETECTION_SITES)
     }
 
-    /// `None` without any telling site.
+    /// `None` without any site. If none of them is telling, the build is as unclear as can be.
     fn result(self) -> Option<BuildDetectionResult> {
         let Self { matches, sites, .. } = self;
-        if sites == 0 {
+        if !self.has_sites {
             return None;
         }
         let [hg19_match_rate, hg38_match_rate] =
-            matches.map(|build| 100.0 * build.plus.max(build.minus) as f64 / sites as f64);
+            matches.map(|build| 100.0 * build.plus.max(build.minus) as f64 / sites.max(1) as f64);
         tracing::info!(
             "Build detection: {sites} sites that differ, hg19={hg19_match_rate:.1}%, \
              hg38={hg38_match_rate:.1}%"
@@ -276,7 +280,7 @@ impl BuildEvidence {
 
 /// Detect the build of a VCF or BCF from the REF bases of its SNVs outside the mitochondrion.
 ///
-/// Returns `None` when none of them lies where the two builds differ.
+/// Returns `None` when it has none.
 pub fn detect_build_from_variant_file(
     path: &Path,
     format: InputFormat,

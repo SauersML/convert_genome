@@ -182,6 +182,10 @@ fn sites_that_are_the_same_in_both_builds_do_not_count_for_detection() -> Result
                     "{chrom}: {detection:?}"
                 );
             }
+            // A file with nothing else does not say which build it is.
+            let input = write_vcf(&temp, "", &records[..100].join("\n"))?;
+            let detection = detect_build_from_variant_file(&input, InputFormat::Vcf)?.unwrap();
+            assert_eq!((detection.sites, detection.build_confidence()), (0, 0.5));
         }
     }
     Ok(())
