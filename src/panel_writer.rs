@@ -17,7 +17,7 @@ use noodles::vcf::{
 };
 
 use crate::input::{InputFormat, VariantFile};
-use crate::panel::{PaddedPanel, PanelSite, alternate_chrom_name};
+use crate::panel::{PaddedPanel, PanelSite};
 
 /// Write the panel, a VCF or BCF, with the added ALTs and the novel sites in their places as a VCF.
 pub fn write_padded_panel<P: AsRef<Path>>(
@@ -109,7 +109,6 @@ fn compare_places(
 fn contig_rank(chrom: &str, chrom_rank: &HashMap<&str, usize>) -> usize {
     chrom_rank
         .get(chrom)
-        .or_else(|| chrom_rank.get(alternate_chrom_name(chrom).as_str()))
         .copied()
         .unwrap_or(usize::MAX)
 }

@@ -12,6 +12,7 @@ use noodles::vcf::variant::record::{AlternateBases as _, ReferenceBases as _};
 use noodles::{bcf, vcf};
 
 use crate::input::InputFormat;
+use crate::reference::{UCSC_HG19_CHRM_LENGTH, canonical_key};
 
 /// A site definition from the reference panel.
 #[derive(Debug, Clone)]
@@ -142,6 +143,8 @@ impl CompactRecord {
 pub struct PanelIndex {
     /// Chromosome name (panel naming) -> its records, sorted by position.
     records: HashMap<String, Vec<CompactRecord>>,
+    /// The canonical name of each chromosome -> the panel's.
+    names: HashMap<String, String>,
     record_count: usize,
 }
 
@@ -152,19 +155,29 @@ impl PanelIndex {
         let mut index = Self::default();
         let input = crate::smart_reader::open_input(path)
             .with_context(|| format!("failed to open panel {}", path.display()))?;
-        if matches!(InputFormat::detect(path), InputFormat::Bcf) {
+        let header = if matches!(InputFormat::detect(path), InputFormat::Bcf) {
             let mut reader = bcf::io::Reader::from(input);
             let header = reader.read_header()?;
             let mut record = bcf::Record::default();
             while reader.read_record(&mut record)? != 0 {
                 index.insert(read_site(&record, &header)?);
             }
+            header
         } else {
             let mut reader = vcf::io::Reader::new(input);
             let header = reader.read_header()?;
             let mut record = vcf::Record::default();
             while reader.read_record(&mut record)? != 0 {
                 index.insert(read_site(&record, &header)?);
+            }
+            header
+        };
+        for name in index.records.keys() {
+            let contig = header.contigs().get(name.as_str());
+            let length = contig.and_then(|contig| contig.length());
+            // The chrM of UCSC's hg19 is another sequence than everybody's MT.
+            if length.map(|length| length as u64) != Some(UCSC_HG19_CHRM_LENGTH) {
+                index.names.insert(canonical_key(name).into_owned(), name.clone());
             }
         }
         for records in index.records.values_mut() {
@@ -190,15 +203,12 @@ impl PanelIndex {
         }
     }
 
-    /// The panel's own name for `chrom`, trying it with and without a `chr` prefix.
+    /// The panel's own name for `chrom`, which can call it `MT` where the other says `chrM`.
     pub fn resolve_chrom(&self, chrom: &str) -> Option<&str> {
         if let Some((name, _)) = self.records.get_key_value(chrom) {
             return Some(name.as_str());
         }
-        let alt_chrom = alternate_chrom_name(chrom);
-        self.records
-            .get_key_value(alt_chrom.as_str())
-            .map(|(name, _)| name.as_str())
+        self.names.get(&*canonical_key(chrom)).map(String::as_str)
     }
 
     fn chrom_records(&self, chrom: &str) -> Option<(&str, &[CompactRecord])> {
@@ -375,6 +385,7 @@ impl PaddedPanel {
             return site.alt_alleles.len() + 1 + index;
         }
 
+        let chrom = self.original.resolve_chrom(chrom).unwrap_or(chrom);
         let site = self
             .novel_sites
             .entry((chrom.to_string(), pos))
@@ -410,28 +421,14 @@ impl PaddedPanel {
         (&self.original, &mut self.qc)
     }
 
-    /// Get the added ALTs for a site.
-    /// Performs chr-prefix normalization to handle mismatched naming conventions.
+    /// The added ALTs for a site, under the panel's name for its contig.
     pub fn added_alts(&self, chrom: &str, pos: u64) -> Option<&Vec<String>> {
-        // Try exact match first
-        if let Some(v) = self.added_alts.get(&(chrom.to_string(), pos)) {
-            return Some(v);
-        }
-        // Try with/without 'chr' prefix
-        self.added_alts.get(&(alternate_chrom_name(chrom), pos))
+        self.added_alts.get(&(chrom.to_string(), pos))
     }
 
     /// Iterate over all novel sites, in no particular order.
     pub fn novel_sites(&self) -> impl Iterator<Item = &PanelSite> {
         self.novel_sites.values()
-    }
-}
-
-/// `chr1` <-> `1`.
-pub(crate) fn alternate_chrom_name(chrom: &str) -> String {
-    match chrom.strip_prefix("chr") {
-        Some(bare) => bare.to_string(),
-        None => format!("chr{chrom}"),
     }
 }
 

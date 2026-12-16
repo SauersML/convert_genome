@@ -456,6 +456,51 @@ fn a_known_strand_gives_every_panel_record_its_copies() -> Result<()> {
     Ok(())
 }
 
+/// Files, panels and references can call X and the mitochondrion by different names.
+#[test]
+fn a_complete_call_set_fills_the_panel_under_every_contig_name() -> Result<()> {
+    let temp = TempDir::new()?;
+    let vcf = |name: &str, meta: &str, records: &[(&str, u32, &str)]| {
+        let rows = records.iter().map(|(contig, position, genotype)| {
+            format!("{contig} {position} . A G . PASS . GT {genotype}\n").replace(' ', "\t")
+        });
+        let columns = "#CHROM POS ID REF ALT QUAL FILTER INFO FORMAT S\n".replace(' ', "\t");
+        let gt = "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n";
+        let rows: String = rows.collect();
+        write(&temp, name, &format!("##fileformat=VCFv4.2\n{meta}{gt}{columns}{rows}"))
+    };
+    let filled = ["3 A G 0", "7 A G 1"];
+    for (reference, panel, input, length, expected) in [
+        ("MT", "MT", "chrM", 16_569, &filled[..]),
+        ("chrM", "MT", "MT", 16_569, &filled),
+        ("MT", "chrM", "MT", 16_569, &filled),
+        ("chrM", "chrM", "26", 16_569, &filled),
+        // The mitochondrion of UCSC's hg19 has other positions.
+        ("MT", "chrM", "MT", 16_571, &filled[1..]),
+        ("X", "X", "XY", 16_569, &filled),
+        ("chrX", "X", "25", 16_569, &filled),
+    ] {
+        let genome = format!(">{reference}\n{}\n", "A".repeat(16_569));
+        let genome = write(&temp, "ref.fa", &genome)?;
+        let meta = format!("##contig=<ID={panel},length={length}>\n");
+        let sites = vcf("panel.vcf", &meta, &[(panel, 3, "0/1"), (panel, 7, "0/1")])?;
+        let meta = "##pgsAbsentGenotypes=HomRef\n";
+        let input = vcf("sample.vcf", meta, &[(input, 7, "1/1")])?;
+        for standardize in [false, true] {
+            let mut config = config_for(&input, &genome, "out.vcf");
+            config.standardize = standardize;
+            config.panel = Some(sites.clone());
+            let output = config.output.clone();
+            convert_dtc_file(config)?;
+            let mut written = calls(&output)?;
+            // One copy or two, as the sex and the contig have it.
+            written.iter_mut().for_each(|call| call.truncate(filled[0].len()));
+            assert_eq!(written, expected, "{reference} {panel} {length} {standardize}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn the_input_header_strand_prior_drives_flips_and_palindromes() -> Result<()> {
     let temp = TempDir::new()?;
