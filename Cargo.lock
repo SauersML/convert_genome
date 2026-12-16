@@ -245,11 +245,9 @@ dependencies = [
  "flate2",
  "infer_sex",
  "noodles",
- "parking_lot",
  "proptest",
  "pyo3",
  "rayon",
- "regex",
  "rust-lapper",
  "serde",
  "serde_json",
@@ -260,7 +258,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "walkdir",
  "zip",
 ]
 
