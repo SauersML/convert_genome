@@ -28,6 +28,7 @@ use noodles::vcf::{
     variant::record_buf::{AlternateBases, RecordBuf, Samples, samples::sample::Value},
 };
 
+use crate::conversion::is_zero;
 use crate::harmonize::{Resolution, complement_seq, resolve_snv};
 use crate::panel::{ChromClaims, PaddedPanel, PanelSite};
 use crate::reference::ReferenceGenome;
@@ -192,10 +193,13 @@ pub fn is_unnamed(alt: &str) -> bool {
 pub fn block_end(record: &RecordBuf) -> Option<u64> {
     use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
     let mut alts = record.alternate_bases().as_ref().iter();
-    match record.info().get("END")? {
-        Some(InfoValue::Integer(end)) if alts.all(|alt| is_unnamed(alt)) => (*end).try_into().ok(),
+    let end: u64 = match record.info().get("END")? {
+        Some(InfoValue::Integer(end)) => (*end).try_into().ok(),
+        // The header does not declare it, or declares it as text.
+        Some(InfoValue::String(end)) => end.parse().ok(),
         _ => None,
-    }
+    }?;
+    alts.all(|alt| is_unnamed(alt)).then_some(end)
 }
 
 /// Whether a depth or a quality of zero says that the genotype rests on nothing.
@@ -205,11 +209,7 @@ fn had_no_data(record: &RecordBuf) -> bool {
     samples.values().next().is_some_and(|sample| {
         keys.zip(sample.values()).any(|(key, value)| {
             matches!(key.as_str(), "DP" | "MIN_DP" | "GQ" | "RGQ")
-                && match value {
-                    Some(Value::Integer(n)) => *n == 0,
-                    Some(Value::Float(x)) => *x == 0.0,
-                    _ => false,
-                }
+                && value.as_ref().is_some_and(is_zero)
         })
     })
 }
