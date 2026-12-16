@@ -1,5 +1,5 @@
 //! A VCF already in the target build and on the reference strand comes out with every site,
-//! allele and genotype it went in with, in order, across several parallel batches.
+//! allele, filter and genotype it went in with, in order, across several parallel batches.
 
 use std::{
     fs,
@@ -36,6 +36,7 @@ fn write_vcf(dir: &Path) -> Result<PathBuf> {
     let path = dir.join("input.vcf");
     let mut file = fs::File::create(&path)?;
     writeln!(file, "##fileformat=VCFv4.2")?;
+    writeln!(file, "##FILTER=<ID=LowQual,Description=\"Low quality\">")?;
     for (chrom, count) in FIXTURE_CHROMS {
         writeln!(file, "##contig=<ID={chrom},length={}>", count * 4 + 8)?;
     }
@@ -44,14 +45,16 @@ fn write_vcf(dir: &Path) -> Result<PathBuf> {
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE"
     )?;
     let alts = ["C", "G", "T", "G,T"];
+    let filters = ["PASS", "LowQual", "."];
     let genotypes = ["0/0", "0/1", "1/1", "./.", "1|0"];
     for (chrom, count) in FIXTURE_CHROMS {
         for i in 0..*count {
             writeln!(
                 file,
-                "{chrom}\t{}\t.\tA\t{}\t.\t.\t.\tGT\t{}",
+                "{chrom}\t{}\t.\tA\t{}\t.\t{}\t.\tGT\t{}",
                 i * 4 + 1,
                 alts[i % alts.len()],
+                filters[i % filters.len()],
                 genotypes[i % genotypes.len()]
             )?;
         }
@@ -59,14 +62,14 @@ fn write_vcf(dir: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// CHROM, POS, REF, ALT and the sample column of every record.
+/// CHROM, POS, REF, ALT, FILTER and the sample column of every record.
 fn calls(path: &Path) -> Result<Vec<String>> {
     Ok(fs::read_to_string(path)?
         .lines()
         .filter(|line| !line.starts_with('#'))
         .map(|line| {
             let fields: Vec<&str> = line.split('\t').collect();
-            [0, 1, 3, 4, 9].map(|i| fields[i]).join(" ")
+            [0, 1, 3, 4, 6, 9].map(|i| fields[i]).join(" ")
         })
         .collect())
 }
