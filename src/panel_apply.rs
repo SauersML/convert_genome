@@ -415,11 +415,18 @@ fn without_padding(mut record: RecordBuf) -> RecordBuf {
 ///
 /// `records` have one position. The panel has to see such lines together: alone, each would be
 /// placed on the panel's ALT, and the site be written twice with different genotypes.
-pub fn join_split_lines(records: Vec<RecordBuf>, header: &vcf::Header) -> Vec<RecordBuf> {
+///
+/// The markers of an array at one position are joined too, but each of them gives the whole
+/// genotype. They have to agree, or it is missing.
+pub fn join_split_lines(
+    records: Vec<RecordBuf>,
+    header: &vcf::Header,
+    is_array: bool,
+) -> Vec<RecordBuf> {
     let mut rest: Vec<RecordBuf> = records.into_iter().map(without_padding).collect();
     let is_snv = |record: &RecordBuf| {
         let alts = record.alternate_bases().as_ref();
-        let has_bases = !alts.is_empty() && alts.iter().all(|alt| alt.len() == 1);
+        let has_bases = alts.iter().all(|alt| alt.len() == 1) && (is_array || !alts.is_empty());
         has_bases && record.reference_bases().len() == 1 && first_sample_gt(record).is_some()
     };
     let mut joined = Vec::with_capacity(rest.len());
@@ -436,13 +443,13 @@ pub fn join_split_lines(records: Vec<RecordBuf>, header: &vcf::Header) -> Vec<Re
             joined.push(first);
         } else {
             lines.insert(0, first);
-            joined.push(join_lines(&lines, header));
+            joined.push(join_lines(&lines, header, is_array));
         }
     }
     joined
 }
 
-fn join_lines(lines: &[RecordBuf], header: &vcf::Header) -> RecordBuf {
+fn join_lines(lines: &[RecordBuf], header: &vcf::Header, is_array: bool) -> RecordBuf {
     let mut alts: Vec<String> = Vec::new();
     let mut calls: Vec<LineCall> = Vec::new();
     let mut separators = Vec::new();
@@ -464,6 +471,15 @@ fn join_lines(lines: &[RecordBuf], header: &vcf::Header) -> RecordBuf {
             let alleles = gt.alleles.iter().map(|allele| allele.and_then(named)).collect();
             separators.push(gt.separators);
             calls.push(LineCall { own, alleles });
+        }
+    }
+    if is_array {
+        let is_called = |call: &LineCall| call.alleles.iter().any(Option::is_some);
+        if calls.iter().any(is_called) {
+            calls.retain(is_called);
+        }
+        for call in &mut calls {
+            call.own = (1..=alts.len()).collect();
         }
     }
     let is_phased = separators.iter().flatten().all(|separator| *separator == '|');
@@ -520,8 +536,8 @@ fn joined_alleles(calls: &[LineCall], is_phased: bool) -> Option<Vec<Option<usiz
     let count = |call: &LineCall, wanted: Option<usize>| {
         call.alleles.iter().filter(|allele| **allele == wanted).count()
     };
-    let last = calls.iter().flat_map(|call| &call.own).max()?;
-    for alt in 1..=*last {
+    let last = calls.iter().flat_map(|call| &call.own).max();
+    for alt in 1..=last.copied().unwrap_or(0) {
         let mut said = calls.iter().filter(|call| call.own.contains(&alt));
         let of_alt = count(said.next()?, Some(alt));
         if said.any(|call| count(call, Some(alt)) != of_alt) {
@@ -873,11 +889,12 @@ mod tests {
     fn split_lines_say_together_what_the_site_said() {
         let header = vcf::Header::default();
         let line = |alt: &str, gt: &str| {
+            let alts: Vec<String> = alt.chars().map(String::from).collect();
             RecordBuf::builder()
                 .set_reference_sequence_name("1")
                 .set_variant_start(Position::MIN)
                 .set_reference_bases("G")
-                .set_alternate_bases(AlternateBases::from(vec![alt.to_string()]))
+                .set_alternate_bases(AlternateBases::from(alts))
                 .set_samples(Samples::new(
                     std::iter::once("GT".to_string()).collect(),
                     vec![vec![Some(Value::String(gt.to_string()))]],
@@ -906,7 +923,7 @@ mod tests {
             ("1/1", "0/1", "./."),
             ("1", "0/1", "."),
         ] {
-            let joined = join_split_lines(vec![line("A", a), line("C", c)], &header);
+            let joined = join_split_lines(vec![line("A", a), line("C", c)], &header, false);
             assert_eq!(joined.len(), 1, "{a} {c}");
             assert_eq!(joined[0].alternate_bases().as_ref(), ["A", "C"]);
             let gt = first_sample_gt(&joined[0]).unwrap().render();
@@ -914,9 +931,26 @@ mod tests {
         }
         // The same variant twice is no split site, but has to be written once all the same.
         for (first, second, expected) in [("0/1", "0/1", "0/1"), ("0/1", "1/1", "./.")] {
-            let joined = join_split_lines(vec![line("A", first), line("A", second)], &header);
+            let lines = vec![line("A", first), line("A", second)];
+            let joined = join_split_lines(lines, &header, false);
             assert_eq!(joined.len(), 1);
             assert_eq!(first_sample_gt(&joined[0]).unwrap().render(), expected);
+        }
+        // Two markers of an array. A/G and C/G do not make A/C.
+        for (first, second, expected) in [
+            (("A", "0/1"), ("C", "0/1"), "./."),
+            (("A", "0/1"), ("A", "1/0"), "0/1"),
+            (("AC", "1/2"), ("AC", "1/2"), "1/2"),
+            (("", "0/0"), ("A", "0/1"), "./."),
+            (("", "0/0"), ("", "0/0"), "0/0"),
+            (("", "./."), ("A", "1/1"), "1/1"),
+            (("", "./."), ("", "./."), "./."),
+        ] {
+            let lines = [first, second].map(|(alts, gt)| line(alts, gt));
+            let joined = join_split_lines(lines.into(), &header, true);
+            assert_eq!(joined.len(), 1);
+            let gt = first_sample_gt(&joined[0]).unwrap().render();
+            assert_eq!(gt, expected, "{first:?} {second:?}");
         }
     }
 

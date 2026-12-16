@@ -853,7 +853,8 @@ fn place_on_panel(
         return records;
     };
     let is_padded = ctx.config.output_dir.is_some();
-    join_split_lines(records, ctx.header)
+    let is_array = ctx.config.input_format.is_dtc_like();
+    join_split_lines(records, ctx.header, is_array)
         .into_iter()
         .flat_map(|record| apply_panel(record, panel, ctx.header, &ctx.input_qc, is_padded))
         .collect()
