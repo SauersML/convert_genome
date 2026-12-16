@@ -241,7 +241,9 @@ pub enum ParseErrorKind {
     InvalidPosition(ParseIntError),
     #[error("missing genotype field")]
     MissingGenotype,
-    #[error("invalid variant ID {0:?}: must not contain whitespace (forbidden in the VCF ID field)")]
+    #[error(
+        "invalid variant ID {0:?}: must not contain whitespace (forbidden in the VCF ID field)"
+    )]
     InvalidId(String),
 }
 

@@ -248,10 +248,7 @@ fn build_dtc_like_source(
         }
     }
 
-    let source = if matches!(
-        config.input_format,
-        crate::input::InputFormat::GenomeStudio
-    ) {
+    let source = if matches!(config.input_format, crate::input::InputFormat::GenomeStudio) {
         let gs_reader = crate::genomestudio::Reader::new(reader)
             .map_err(|e| anyhow!("failed to read GenomeStudio Final Report: {e}"))?;
         crate::input::DtcSource::new(gs_reader, dtc_reference, source_config, inferred_strand)
@@ -1390,10 +1387,7 @@ pub fn standardize_record(
             .collect();
 
         // An indel's ALT holds the bases next to REF, so it means nothing after REF is replaced.
-        if alt_bases
-            .iter()
-            .any(|a| a.len() > 1 && !a.starts_with('<'))
-        {
+        if alt_bases.iter().any(|a| a.len() > 1 && !a.starts_with('<')) {
             tracing::warn!(
                 "Indel REF mismatch at {}:{}: input REF={} but reference={}. Skipping.",
                 canonical_name,
@@ -1445,10 +1439,7 @@ pub fn standardize_record(
         // REF matches or is multi-base (indel), which has to match over its whole length.
         let matches_reference = input_ref == ref_base_str
             || input_ref.chars().zip(pos..).all(|(base, at)| {
-                base == 'N'
-                    || reference
-                        .base(&canonical_name, at)
-                        .is_ok_and(|b| b == base)
+                base == 'N' || reference.base(&canonical_name, at).is_ok_and(|b| b == base)
             });
         if !matches_reference {
             tracing::warn!(
@@ -1758,8 +1749,8 @@ fn is_remote_source(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inference::StrandMatches;
     use crate::dtc::parse_genotype;
+    use crate::inference::StrandMatches;
     use assert_fs::prelude::*;
 
     #[test]

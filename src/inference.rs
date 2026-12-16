@@ -273,7 +273,11 @@ pub fn detect_build_from_variant_file(
             && b"ACGT".contains(base)
             && canonical_key(chrom) != "MT"
         {
-            sites.push((chrom.to_string(), usize::from(start) as u64, char::from(*base)));
+            sites.push((
+                chrom.to_string(),
+                usize::from(start) as u64,
+                char::from(*base),
+            ));
         }
         Ok(sites.len() < BUILD_DETECTION_SITES)
     })?;

@@ -361,15 +361,15 @@ impl DtcSource {
 
         let alternate_bases = AlternateBases::from(formatted_alts);
 
-        let genotype_string =
-            match format_genotype(&normalized_alleles, reference_base, &alt_bases) {
-                Ok(s) => s,
-                Err(e) => {
-                    summary.invalid_genotypes += 1;
-                    tracing::warn!("genotype formatting failed: {}", e);
-                    return None;
-                }
-            };
+        let genotype_string = match format_genotype(&normalized_alleles, reference_base, &alt_bases)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                summary.invalid_genotypes += 1;
+                tracing::warn!("genotype formatting failed: {}", e);
+                return None;
+            }
+        };
 
         // Build RecordBuf with IDs
         let ids = record.id.as_deref().map(|ids| {
