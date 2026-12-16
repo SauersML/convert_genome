@@ -9,6 +9,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use noodles::bcf;
 use noodles::core::Position;
 use noodles::vcf::{
     self,
@@ -16,12 +17,9 @@ use noodles::vcf::{
     variant::record_buf::{AlternateBases, RecordBuf, Samples, samples::Keys},
 };
 
-use crate::panel::{PaddedPanel, PanelSite, alternate_chrom_name};
+use crate::panel::{PaddedPanel, PanelSite, alternate_chrom_name, is_bcf};
 
-/// Write the padded panel to a VCF file.
-///
-/// This reads the original panel and injects modifications as it streams through.
-/// Novel sites are appended at the end.
+/// Write the panel, a VCF or BCF, with the added ALTs and the novel sites in their places as a VCF.
 pub fn write_padded_panel<P: AsRef<Path>>(
     original_panel_path: P,
     padded: &PaddedPanel,
@@ -30,13 +28,19 @@ pub fn write_padded_panel<P: AsRef<Path>>(
     let original = original_panel_path.as_ref();
     let output = output_path.as_ref();
 
-    // Use shared smart reader so BGZF / concatenated gzip / nested compression
-    // behaves the same as panel loading and conversion code paths.
-    let reader = crate::smart_reader::open_input(original)
+    let input = crate::smart_reader::open_input(original)
         .with_context(|| format!("failed to open original panel {}", original.display()))?;
-
-    let mut vcf_reader = vcf::io::Reader::new(reader);
-    let header = vcf_reader.read_header()?;
+    let (mut vcf_reader, mut bcf_reader);
+    let header;
+    let records: Box<dyn Iterator<Item = std::io::Result<RecordBuf>>> = if is_bcf(original) {
+        bcf_reader = bcf::io::Reader::from(input);
+        header = bcf_reader.read_header()?;
+        Box::new(bcf_reader.record_bufs(&header))
+    } else {
+        vcf_reader = vcf::io::Reader::new(input);
+        header = vcf_reader.read_header()?;
+        Box::new(vcf_reader.record_bufs(&header))
+    };
 
     // Create output file
     let out_file = std::fs::File::create(output)
@@ -77,7 +81,7 @@ pub fn write_padded_panel<P: AsRef<Path>>(
     novel_sites.sort_by(|a, b| compare_places(&chrom_rank, (&a.chrom, a.pos), (&b.chrom, b.pos)));
     let mut novel_sites = novel_sites.into_iter().peekable();
 
-    for result in vcf_reader.record_bufs(&header) {
+    for result in records {
         let mut record = result?;
         let chrom = record.reference_sequence_name().to_string();
         let pos = record.variant_start().map_or(0, usize::from) as u64;
@@ -285,6 +289,46 @@ mod tests {
             );
             last_pos = pos;
         }
+    }
+
+    #[test]
+    fn a_bcf_panel_is_padded_like_the_same_vcf() {
+        let dir = tempfile::tempdir().unwrap();
+        let vcf_panel = dir.path().join("from_vcf.vcf");
+        let bcf_panel = dir.path().join("from_bcf.bcf");
+        let text = concat!(
+            "##fileformat=VCFv4.3\n",
+            "##contig=<ID=chr1,length=1000>\n",
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\n",
+            "chr1\t200\trs1\tA\tG\t.\tPASS\t.\tGT\t0/1\n",
+            "chr1\t300\trs2\tC\tT\t.\tPASS\t.\tGT\t0/0\n"
+        );
+        std::fs::write(&vcf_panel, text).unwrap();
+        let mut reader = vcf::io::Reader::new(text.as_bytes());
+        let header = reader.read_header().unwrap();
+        let mut writer = bcf::io::Writer::new(std::fs::File::create(&bcf_panel).unwrap());
+        writer.write_header(&header).unwrap();
+        for record in reader.record_bufs(&header) {
+            let record = record.unwrap();
+            writer.write_variant_record(&header, &record).unwrap();
+        }
+        writer.try_finish().unwrap();
+
+        let padded_records = |panel: &Path| -> Vec<String> {
+            let output = panel.with_extension("padded.vcf");
+            let index = crate::panel::PanelIndex::load(panel).unwrap();
+            let mut padded = PaddedPanel::new(index);
+            padded.get_or_add_allele_index("chr1", 250, "C", "A");
+            padded.get_or_add_allele_index("chr1", 300, "G", "C");
+            write_padded_panel(panel, &padded, output.as_path()).unwrap();
+            let text = std::fs::read_to_string(output).unwrap();
+            let records = text.lines().filter(|line| !line.starts_with('#'));
+            records.map(str::to_string).collect()
+        };
+        let from_bcf = padded_records(&bcf_panel);
+        assert_eq!(from_bcf.len(), 3);
+        assert_eq!(from_bcf, padded_records(&vcf_panel));
     }
 
     #[test]
