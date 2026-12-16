@@ -12,9 +12,7 @@ use crate::conversion::{
     ConversionConfig, Ploidy, determine_ploidy, format_genotype, set_calls_without_reads_missing,
 };
 use crate::dtc::{Allele as DtcAllele, ReadError, Record as DtcRecord};
-use crate::external_sort::{
-    DtcExternalSorter, DtcOrder, RecordExternalSorter, RecordOrder, SortFormat, SortedRecordIter,
-};
+use crate::external_sort::{DtcExternalSorter, RecordExternalSorter, SortFormat, SortedRecordIter};
 use crate::harmonize::complement;
 use crate::panel_apply::{ABSENT_GENOTYPES_KEY, InputQcMeta};
 use crate::reference::{ReferenceGenome, UCSC_HG19_CHRM_LENGTH, canonical_key};
@@ -136,10 +134,7 @@ impl DtcSource {
             vec![String::from("GT")].into_iter().collect()
         };
 
-        let order = reference
-            .as_ref()
-            .map_or(DtcOrder::Natural, DtcOrder::from_reference);
-        let mut sorter = DtcExternalSorter::new(order);
+        let mut sorter = DtcExternalSorter::default();
         let mut parse_errors = 0;
         for record in records {
             match record {
@@ -511,15 +506,13 @@ pub struct VariantFileSource {
 }
 
 impl VariantFileSource {
-    /// Contigs follow the reference when there is one, natural chromosome order otherwise.
-    pub fn new(file: VariantFile, reference: Option<&ReferenceGenome>) -> io::Result<Self> {
+    pub fn new(file: VariantFile) -> io::Result<Self> {
         let format = match file.reader {
             VariantFileReader::Vcf(..) => SortFormat::Vcf,
             VariantFileReader::Bcf(..) => SortFormat::Bcf,
         };
-        let order = reference.map_or(RecordOrder::Natural, RecordOrder::from_reference);
         let header = file.header.clone();
-        let mut sorter = RecordExternalSorter::new(header.clone(), format, order);
+        let mut sorter = RecordExternalSorter::new(header.clone(), format);
         let mut undescribed = Undescribed::default();
         let mut has_blocks = false;
 
@@ -551,33 +544,5 @@ impl VariantSource for VariantFileSource {
         let record = self.records.next()?;
         summary.total_records += 1;
         Some(record)
-    }
-}
-
-// ============================================================================
-// Natural Chromosome Ordering (no reference required)
-// ============================================================================
-
-/// Returns a sort key for chromosome names using natural ordering.
-/// This allows sorting without a reference genome.
-///
-/// Order: 1-22, X, Y, MT/M, then other contigs alphabetically
-pub fn natural_contig_order(name: &str) -> (u32, String) {
-    let normalized = name
-        .trim_start_matches("chr")
-        .trim_start_matches("Chr")
-        .trim_start_matches("CHR");
-
-    // Try to parse as a number (autosomes 1-22)
-    if let Ok(num) = normalized.parse::<u32>() {
-        return (num, String::new());
-    }
-
-    // Handle sex chromosomes and mitochondrial
-    match normalized.to_uppercase().as_str() {
-        "X" => (23, String::new()),
-        "Y" => (24, String::new()),
-        "M" | "MT" => (25, String::new()),
-        other => (1000, other.to_string()), // Other contigs sorted alphabetically after standard ones
     }
 }

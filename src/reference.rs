@@ -130,10 +130,6 @@ impl ReferenceGenome {
             .map(|&idx| &self.contigs[idx])
     }
 
-    pub fn contig_index_map(&self) -> HashMap<String, usize> {
-        self.alias_to_index.clone()
-    }
-
     /// The base at a 1-based position, in upper case.
     pub fn base(&self, query: &str, position: u64) -> Result<char, ReferenceError> {
         let start = position.wrapping_sub(1);
@@ -265,6 +261,27 @@ pub(crate) fn canonical_key(raw: &str) -> Cow<'_, str> {
         Some(name) => Cow::Borrowed(name),
         None => Cow::Owned(upper),
     }
+}
+
+/// The place of a contig among others: chromosomes by number, then X, Y and the mitochondrion, then
+/// the rest by name.
+pub(crate) fn contig_order(name: &str) -> (u32, String) {
+    let key = canonical_key(name);
+    let rank = match &*key {
+        "X" => 23,
+        "Y" => 24,
+        "MT" => 25,
+        number => number.parse().unwrap_or(u32::MAX),
+    };
+    let is_other = rank == u32::MAX;
+    (
+        rank,
+        if is_other {
+            key.into_owned()
+        } else {
+            String::new()
+        },
+    )
 }
 
 /// PLINK and AncestryDNA number the sex chromosomes and mitochondrion 23 to 26. Their 25, which
@@ -422,6 +439,24 @@ mod tests {
         ] {
             assert_eq!(reference.resolve_contig_name(name), Some(contig), "{name}");
         }
+    }
+
+    #[test]
+    fn contigs_sort_by_number_and_then_by_name() {
+        let sorted = [
+            "1",
+            "chr2",
+            "10",
+            "XY",
+            "chrY",
+            "chrM",
+            "GL000191.1",
+            "chrUn",
+        ];
+        let mut names = sorted;
+        names.reverse();
+        names.sort_by_key(|name| contig_order(name));
+        assert_eq!(names, sorted);
     }
 
     #[test]
