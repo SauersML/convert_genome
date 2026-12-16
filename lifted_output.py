@@ -69,7 +69,9 @@ def array(old, places, naming):
     rows = ["# rsid\tchromosome\tposition\tgenotype"]
     for name, position, alt in places:
         ref = old[name][position - 1]
-        genotype = R.choice([ref * 2, ref * 2, ref + alt, alt + ref, alt * 2, "--", ref, alt])
+        # A homozygote of the complement looks like the other strand, and a file may have few of them.
+        is_complement = {ref, alt} in ({"A", "T"}, {"C", "G"})
+        genotype = R.choice([ref * 2, ref * 2, ref + alt, alt + ref, "--", ref] + ([] if is_complement else [alt * 2, alt]))
         rows.append(f"rs{position}\t{naming(name)}\t{position}\t{genotype}")
     return "\n".join(rows) + "\n"
 
@@ -190,11 +192,14 @@ def both(numbered):
 
 
 tally, counts, errors, bad = Counter(), Counter(), Counter(), 0
+worked = set()
 with ThreadPoolExecutor(4) as pool:
     for label, args, a, b in pool.map(both, enumerate(cases)):
         tally["runs"] += 1
         if a["exit"]:
-            errors[re.sub(r"\d+", "#", " / ".join(a["error"].split("\n")))[:300]] += 1
+            errors[label.split()[0].strip(",") + ": " + re.sub(r"\d+", "#", " / ".join(a["error"].split("\n")))[:300]] += 1
+        else:
+            worked.add(label.split()[0].strip(","))
         for key in sorted(a.keys() | b.keys()):
             if a.get(key) == b.get(key):
                 tally["same"] += 1
@@ -220,6 +225,10 @@ for needed in ("changed_reference_records", "calls_without_reads", "liftover_unm
     if not counts[needed]:
         bad += 1
         print("NEVER HAPPENED:", needed)
+
+if never := (arrays.keys() | vcfs.keys() | backs.keys()) - worked:
+    bad += 1
+    print("EVERY RUN FAILED FOR:", sorted(never))
 
 # The comparison must notice one changed genotype.
 text = Path(vcfs["plain"]).read_text()
