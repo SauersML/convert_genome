@@ -2,7 +2,7 @@ use crate::cli::Sex;
 use crate::reference::{ParBoundaries, RCRS_LENGTH, canonical_key};
 use std::{collections::HashSet, fs, io, path::PathBuf, sync::Arc};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use clap::ValueEnum;
 use noodles::bcf;
 use noodles::vcf::{
@@ -1567,11 +1567,12 @@ mod tests {
         total: usize,
         parse_errors: usize,
     ) -> ConversionSummary {
-        let mut s = ConversionSummary::default();
-        s.variant_records = variant_records;
-        s.total_records = total;
-        s.parse_errors = parse_errors;
-        s
+        ConversionSummary {
+            variant_records,
+            total_records: total,
+            parse_errors,
+            ..Default::default()
+        }
     }
 
     #[test]
