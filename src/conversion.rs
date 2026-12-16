@@ -2,7 +2,6 @@ use crate::cli::Sex;
 use crate::inference::{BuildDetectionResult, UnclearBuild};
 use crate::reference::ParBoundaries;
 use std::{
-    collections::BTreeSet,
     fs,
     io::{self},
     path::PathBuf,
@@ -823,7 +822,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
             let source = crate::input::VcfSource::new(vcf_reader, reference.as_ref())
                 .with_context(|| "failed to initialize VCF source")?;
             if let Some(input_header) = &mut input_header {
-                describe_filters(input_header, &source.undescribed_filters);
+                describe(input_header, &source.undescribed);
             }
             Box::new(source)
         }
@@ -1811,17 +1810,18 @@ pub fn parse_genotype_for_tests(raw: &str) -> Vec<DtcAllele> {
     parse_genotype(raw)
 }
 
-/// Give each of these FILTER names a header line, which BCF cannot do without.
+/// Give the filters and contigs that only records name a header line, which BCF cannot do without.
 ///
 /// A name that would break the header line stays without one.
-fn describe_filters(header: &mut vcf::Header, names: &BTreeSet<String>) {
-    for name in names {
-        if name.contains([',', '"', '<', '>']) {
-            continue;
-        }
+fn describe(header: &mut vcf::Header, undescribed: &crate::input::Undescribed) {
+    let is_writable = |name: &&String| !name.contains([',', '"', '<', '>']);
+    for name in undescribed.filters.iter().filter(is_writable) {
         tracing::warn!("the input's header does not describe the filter {name}; adding a line");
         let filter = Map::<Filter>::new("Not described in the input");
         header.filters_mut().insert(name.clone(), filter);
+    }
+    for name in undescribed.contigs.iter().filter(is_writable) {
+        header.contigs_mut().insert(name.clone(), Map::<Contig>::new());
     }
 }
 
@@ -1951,6 +1951,15 @@ fn build_header(
         for (id, info) in input_header.infos() {
             if !header.infos().contains_key(id) {
                 header.infos_mut().insert(id.clone(), info.clone());
+            }
+        }
+
+        // Standardized records take the reference's names, and others keep the input's.
+        if !config.standardize {
+            for (name, contig) in input_header.contigs() {
+                if !header.contigs().contains_key(name) {
+                    header.contigs_mut().insert(name.clone(), contig.clone());
+                }
             }
         }
 
@@ -2194,6 +2203,8 @@ mod tests {
         let input_header: vcf::Header = "\
 ##fileformat=VCFv4.2
 ##FILTER=<ID=PASS,Description=\"All filters passed\",IDX=0>
+##contig=<ID=chr2,length=242193529,IDX=1>
+##contig=<ID=chr1,length=248956422,IDX=0>
 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\",IDX=1>
 ##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count in genotypes\",IDX=2>
 ##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Total number of alleles in called genotypes\",IDX=3>
@@ -2227,6 +2238,7 @@ mod tests {
         };
 
         let header = build_header(&config, None, Some(&input_header)).unwrap();
+        assert_eq!(header.contigs()["chr1"].length(), Some(248_956_422));
 
         // A BCF writer encodes with the dictionary built from the header; a reader decodes with
         // the dictionary the written header text yields.

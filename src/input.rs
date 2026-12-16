@@ -455,13 +455,39 @@ impl VariantSource for DtcSource {
 // ============================================================================
 
 use noodles::vcf;
-use std::{collections::BTreeSet, io::BufRead};
+use std::io::BufRead;
+
+/// Names that records use and their header does not describe, in the order of their appearance.
+#[derive(Default)]
+pub struct Undescribed {
+    pub filters: Vec<String>,
+    pub contigs: Vec<String>,
+}
+
+impl Undescribed {
+    fn add_from(&mut self, record: &RecordBuf, header: &vcf::Header) {
+        // The latest name is the most likely one to come again.
+        let add = |names: &mut Vec<String>, name: &str| {
+            if !names.iter().rev().any(|known| known == name) {
+                names.push(name.to_string());
+            }
+        };
+        for filter in record.filters().as_ref() {
+            if filter != "PASS" && !header.filters().contains_key(filter) {
+                add(&mut self.filters, filter);
+            }
+        }
+        let contig = record.reference_sequence_name();
+        if !header.contigs().contains_key(contig) {
+            add(&mut self.contigs, contig);
+        }
+    }
+}
 
 /// Adapter for reading VCF files.
 pub struct VcfSource {
     records: SortedRecordIter,
-    /// FILTER names that records use and the header does not describe.
-    pub undescribed_filters: BTreeSet<String>,
+    pub undescribed: Undescribed,
     initial_parse_errors: usize,
     initial_stats_synced: bool,
 }
@@ -476,7 +502,7 @@ impl VcfSource {
         let max_records = get_max_records_limit();
         let mut parse_errors = 0;
         let mut records_read = 0;
-        let mut undescribed_filters = BTreeSet::new();
+        let mut undescribed = Undescribed::default();
         let order = reference.map_or(RecordOrder::Natural, RecordOrder::from_reference);
         let mut sorter = RecordExternalSorter::new(header.clone(), SortFormat::Vcf, order);
 
@@ -489,14 +515,7 @@ impl VcfSource {
             }
             match result {
                 Ok(record) => {
-                    for filter in record.filters().as_ref() {
-                        if filter != "PASS"
-                            && !header.filters().contains_key(filter)
-                            && !undescribed_filters.contains(filter)
-                        {
-                            undescribed_filters.insert(filter.clone());
-                        }
-                    }
+                    undescribed.add_from(&record, &header);
                     sorter.push(record)?;
                     records_read += 1;
                 }
@@ -511,7 +530,7 @@ impl VcfSource {
 
         Ok(Self {
             records,
-            undescribed_filters,
+            undescribed,
             initial_parse_errors: parse_errors,
             initial_stats_synced: false,
         })
