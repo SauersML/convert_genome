@@ -346,3 +346,39 @@ fn grch38s_chrm_keeps_its_positions_without_a_contig_length() -> Result<()> {
     assert_eq!(rows, ["1000 A>G 1/1"]);
     Ok(())
 }
+
+/// A site that the input doesn't name was read as GRCh37's base, which can be another in GRCh38.
+#[test]
+#[serial]
+fn sites_that_a_lifted_input_does_not_name_are_never_filled_in() -> Result<()> {
+    let call = "1 1000000 . A G . PASS . GT 0/1";
+    let block = "1 1000100 . A . . . END=1000200 GT 0/0";
+    let complete = "##pgsAbsentGenotypes=HomRef\n";
+    let dir = TempDir::new()?;
+    let panel = dir.child("panel.vcf");
+    panel.write_str(
+        "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+         1\t1064620\t.\tA\tG\t.\t.\t.\n1\t1064750\t.\tA\tG\t.\t.\t.\n",
+    )?;
+    for (meta, records, is_complete) in [
+        ("", call.to_string(), false),
+        (complete, call.to_string(), true),
+        ("", format!("{call}\n{block}"), true),
+    ] {
+        let convert = |panel: Option<PathBuf>| {
+            convert_against(("1", 1_100_000), None, meta, &records, |config| {
+                config.input_build = Some("GRCh37".into());
+                config.panel = panel;
+            })
+        };
+        assert_eq!(convert(None)?.0, ["1064620 A>G 0/1"], "{meta}{records}");
+        let with_panel = convert(Some(panel.path().to_path_buf()));
+        if is_complete {
+            let error = format!("{:#}", with_panel.unwrap_err());
+            assert!(error.contains("homozygous reference sites"), "{error}");
+        } else {
+            assert!(with_panel?.0.contains(&"1064620 A>G 0/1".to_string()));
+        }
+    }
+    Ok(())
+}

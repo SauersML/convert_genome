@@ -594,6 +594,13 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         Box::new(source)
     };
 
+    if liftover_chain.is_some() && config.panel.is_some() && input_qc.covers_absent_sites() {
+        return Err(anyhow!(
+            "The input does not name its homozygous reference sites one by one, so they cannot be lifted to {}, and the panel's sites would get wrong genotypes. Use a panel in the input's own build, and pass that build as --output-build.",
+            config.assembly
+        ));
+    }
+
     let header = build_header(&config, reference.as_ref(), input_header.as_ref())?;
     let is_lifted = liftover_chain.is_some();
     let needs_sort = is_lifted || config.standardize || config.panel.is_some();

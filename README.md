@@ -76,6 +76,7 @@ For preparing data for imputation (e.g., Beagle), strand ambiguity is a major is
 *   It attempts to align the input to the panel, flipping strands if necessary.
 *   It outputs a "padded" panel containing any novel alleles found in the user data, ensuring the reference panel and target VCF are perfectly compatible for imputation tools.
 *   The panel's sites inside a gVCF's blocks get the block's genotype: homozygous reference, or missing where it has no call, or where a depth or quality of 0 says that there was no data.
+*   A gVCF, or a file that declares itself complete, cannot be lifted and aligned to a panel in one run. It does not name its homozygous reference sites one by one, and the new build reads another base at some of them, so the run stops.
 
 ---
 

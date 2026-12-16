@@ -523,8 +523,9 @@ impl<S> LiftoverAdapter<S> {
             .map(str::to_ascii_uppercase)
             .collect();
         let is_sequence = |a: &String| a.bytes().all(|b| b.is_ascii_uppercase() || b == b'*');
-        if !alleles.iter().all(|a| !a.is_empty() && is_sequence(a)) {
-            // Symbolic alleles and breakends name a second position, which is not lifted.
+        let is_block = crate::panel_apply::block_end(&record).is_some();
+        if is_block || !alleles.iter().all(|a| !a.is_empty() && is_sequence(a)) {
+            // Blocks, symbolic alleles and breakends name a second position, which is not lifted.
             return Err(LiftoverError::Straddled);
         }
 
