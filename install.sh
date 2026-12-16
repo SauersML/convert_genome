@@ -165,7 +165,8 @@ curl -L --progress-bar -o "$ARCHIVE_PATH" "$DOWNLOAD_URL"
 
 log_info "Extracting..."
 if [[ "$TARGET_ASSET" == *.zip ]]; then
-    unzip -q "$ARCHIVE_PATH" -d "$TEMP_DIR"
+    # Git Bash can come without unzip. The tar that is part of Windows reads ZIP files.
+    "$SYSTEMROOT/System32/tar.exe" -xf "$ARCHIVE_PATH" -C "$TEMP_DIR"
 else
     tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR"
 fi

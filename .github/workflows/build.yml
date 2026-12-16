@@ -102,13 +102,13 @@ jobs:
         env:
           ASSET: ${{ matrix.asset_name }}
         run: |
-          mkdir unpacked
-          if [ -f "$ASSET.zip" ]; then
-            unzip -q "$ASSET.zip" -d unpacked
+          unpacked=$(mktemp -d)
+          if [ "$RUNNER_OS" = Windows ]; then
+            "$SYSTEMROOT/System32/tar.exe" -xf "$PWD/$ASSET.zip" -C "$unpacked"
           else
-            tar -xzf "$ASSET.tar.gz" -C unpacked
+            tar -xzf "$ASSET.tar.gz" -C "$unpacked"
           fi
-          version=$(unpacked/$ASSET --version)
+          version=$("$unpacked/$ASSET" --version)
           echo "$version"
           [ "$version" = "convert_genome $(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" ]
 
