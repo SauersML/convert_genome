@@ -1288,28 +1288,32 @@ fn set_genotypes_missing(record: &mut RecordBuf, chosen: impl Fn(&[Option<Value>
     *record.samples_mut() = Samples::new(keys, samples);
 }
 
-/// Set reference calls with a depth of 0 to missing, and say whether there were any. A joint call
-/// has them where only other people had reads. A call with a dosage or probabilities of its own
-/// was imputed, and stays.
+/// Set reference calls without data to missing, and say whether there were any. They have a depth
+/// of 0, as in a joint call where only other people had reads. A dosage or probabilities of its own
+/// protect such a call, because it was imputed. Probabilities that are all 0 mean no data too.
 pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) -> bool {
     let keys = record.samples().keys().as_ref();
     let index = |name: &str| keys.get_index_of(name);
-    let (Some(genotype), Some(depth)) = (index(format_key::GENOTYPE), index("DP")) else {
+    let Some(genotype) = index(format_key::GENOTYPE) else {
         return false;
     };
-    let imputed = [index("DS"), index("GP")];
+    let [depth, dosage, probabilities] = ["DP", "DS", "GP"].map(index);
     let is_without_reads = |sample: &[Option<Value>]| {
-        let field = |index: usize| sample.get(index).and_then(Option::as_ref);
-        let is_reference = match field(genotype) {
+        let field = |index: Option<usize>| sample.get(index?).and_then(Option::as_ref);
+        let is_reference = match field(Some(genotype)) {
             Some(Value::Genotype(call)) => {
                 let mut alleles = call.as_ref().iter();
                 alleles.all(|allele| allele.position() == Some(0))
             }
             _ => false,
         };
-        is_reference
-            && matches!(field(depth), Some(Value::Integer(0)))
-            && !imputed.iter().flatten().any(|&index| field(index).is_some_and(has_a_value))
+        let has_no_reads = matches!(field(depth), Some(Value::Integer(0)));
+        let is_imputed = [dosage, probabilities].map(field).into_iter().flatten().any(has_a_value);
+        let is_all_zero = matches!(
+            field(probabilities),
+            Some(Value::Array(Array::Float(values))) if !values.is_empty() && values.iter().all(|value| *value == Some(0.0))
+        );
+        is_reference && (is_all_zero || (has_no_reads && !is_imputed))
     };
     let is_affected = {
         let mut samples = record.samples().values();

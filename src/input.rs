@@ -13,6 +13,7 @@ use crate::dtc::{Allele as DtcAllele, ReadError, Record as DtcRecord};
 use crate::external_sort::{
     DtcExternalSorter, DtcOrder, RecordExternalSorter, RecordOrder, SortFormat, SortedRecordIter,
 };
+use crate::panel_apply::{ABSENT_GENOTYPES_KEY, InputQcMeta};
 use crate::reference::{ReferenceGenome, UCSC_HG19_CHRM_LENGTH, canonical_key};
 use clap::ValueEnum;
 
@@ -529,21 +530,27 @@ impl VariantFile {
 
     /// Visit the records in file order until `visit` returns `false`.
     ///
-    /// A malformed record is skipped. A failing read, such as a truncated file, is an error,
-    /// because the records after it are lost.
+    /// A malformed record is skipped, but is an error in a file that says it is complete: its site
+    /// would count as homozygous reference. A failing read, such as a truncated file, is always an
+    /// error, because the records after it are lost.
     pub fn for_each(
         self,
         mut visit: impl FnMut(RecordBuf) -> io::Result<bool>,
     ) -> io::Result<ReadCounts> {
         let Self { header, mut reader } = self;
+        let is_complete = InputQcMeta::from_header(&header).absent_hom_ref;
         let mut calls_without_reads = 0;
         let visit = |mut record: RecordBuf| {
             calls_without_reads += usize::from(set_calls_without_reads_missing(&mut record));
             visit(record)
         };
         let malformed = match &mut reader {
-            VariantFileReader::Vcf(reader) => visit_records(reader.record_bufs(&header), visit),
-            VariantFileReader::Bcf(reader) => visit_records(reader.record_bufs(&header), visit),
+            VariantFileReader::Vcf(reader) => {
+                visit_records(reader.record_bufs(&header), is_complete, visit)
+            }
+            VariantFileReader::Bcf(reader) => {
+                visit_records(reader.record_bufs(&header), is_complete, visit)
+            }
         }?;
         Ok(ReadCounts {
             malformed,
@@ -554,10 +561,11 @@ impl VariantFile {
 
 fn visit_records(
     records: impl Iterator<Item = io::Result<RecordBuf>>,
+    is_complete: bool,
     mut visit: impl FnMut(RecordBuf) -> io::Result<bool>,
 ) -> io::Result<usize> {
     let mut malformed = 0;
-    for result in records {
+    for (number, result) in (1..).zip(records) {
         match result {
             Ok(record) => {
                 if !visit(record)? {
@@ -565,6 +573,11 @@ fn visit_records(
                 }
             }
             Err(e) if crate::dtc::is_truncating(&e) => return Err(e),
+            Err(e) if is_complete => {
+                return Err(io::Error::other(format!(
+                    "record {number} cannot be read ({e}). The header says ##{ABSENT_GENOTYPES_KEY}=HomRef, so its site would count as homozygous reference. Correct the record, or remove that header line."
+                )));
+            }
             Err(e) => {
                 malformed += 1;
                 tracing::warn!("skipping malformed record: {}", e);

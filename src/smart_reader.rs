@@ -36,7 +36,7 @@ impl<R: Read> Read for WholeFile<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf).map_err(|error| match error.kind() {
             io::ErrorKind::UnexpectedEof => {
-                io::Error::other("the file is truncated; copy it again from its source")
+                io::Error::other("the file is truncated; copy it again from its source. A whole bgzipped file without the empty block at its end has to be compressed again with bgzip")
             }
             _ => error,
         })

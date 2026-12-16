@@ -1136,6 +1136,36 @@ fn a_truncated_input_is_an_error_not_a_shorter_genome() -> Result<()> {
     Ok(())
 }
 
+/// Where a complete file has no record, the person is homozygous reference. A record that cannot be
+/// read must not turn into that.
+#[test]
+fn an_unreadable_record_in_a_complete_call_set_is_an_error() -> Result<()> {
+    let temp = TempDir::new()?;
+    let reference = write_reference_with_base(&temp, 'A', 2000)?;
+    let sites = [50, 100].map(|pos| format!("1\t{pos}\t.\tA\tG\t.\tPASS\t.\tGT\t0/0\n"));
+    let panel = write_panel(&temp, &sites.concat())?;
+    let quality = "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n";
+    let body = "1\t50\t.\tA\tG\t.\tPASS\t.\tGT:GQ\t0/1:40\n\
+1\t100\t.\tA\tG\t.\tPASS\t.\tGT:GQ\t1/1:35.7\n";
+    for meta in ["", "##pgsAbsentGenotypes=HomRef\n"] {
+        let input = write_sample_vcf(&temp, &format!("{meta}{quality}"), body)?;
+        let out = temp.child("out.vcf").path().to_path_buf();
+        let mut config = base_config(input, reference.clone(), out);
+        config.input_format = InputFormat::Vcf;
+        config.input_build = Some("GRCh38".into());
+        config.panel = Some(panel.clone());
+        let result = convert_dtc_file(config);
+        if meta.is_empty() {
+            let summary = result?;
+            assert_eq!((summary.parse_errors, summary.emitted_records), (1, 1));
+        } else {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("record 2 cannot be read"), "{error}");
+        }
+    }
+    Ok(())
+}
+
 /// A BCF reader takes an unexpected end for the end of the data where a record should start.
 #[test]
 fn a_bcf_cut_anywhere_is_an_error() -> Result<()> {
