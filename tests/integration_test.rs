@@ -576,16 +576,19 @@ fn standardizing_sorts_both_names_of_a_contig_together() -> Result<()> {
 #[test]
 fn standardizing_a_swapped_ref_swaps_the_genotype_and_keeps_the_filter() -> Result<()> {
     // The reference reads A everywhere, so REF=G is the wrong way round: a sample that is
-    // homozygous for its REF is homozygous for the ALT.
+    // homozygous for its REF is homozygous for the ALT. The old REF becomes the first ALT, and
+    // values per allele go, because they are in the old order.
     let temp = TempDir::new()?;
     let reference = write_reference_of(&temp, "A")?;
     let input = write_sample_vcf(
         &temp,
-        "##FILTER=<ID=LowQual,Description=\"Low quality\">\n",
+        "##FILTER=<ID=LowQual,Description=\"Low quality\">\n\
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Reads\">\n\
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n",
         &vcf_body(&[
             "100 G A LowQual . GT 0/0",
             "200 G A PASS . GT 1/1",
-            "300 G C,A PASS . GT 1/2",
+            "300 G C,A PASS . GT:AD:GQ 1/2:0,7,9:40",
             "400 A G PASS . GT 0/1",
             "500 G . PASS . GT 0/0",
         ]),
@@ -597,7 +600,7 @@ fn standardizing_a_swapped_ref_swaps_the_genotype_and_keeps_the_filter() -> Resu
     let expected = [
         "100 A G 1/1",
         "200 A G 0/0",
-        "300 A C,G 1/0",
+        "300 A G,C 2/0",
         "400 A G 0/1",
         // Without the reference's base among the alleles, REF stays wrong for the caller to see:
         // it is the only sign of a file in another build.
@@ -606,6 +609,8 @@ fn standardizing_a_swapped_ref_swaps_the_genotype_and_keeps_the_filter() -> Resu
     assert_eq!(calls(&output)?, expected);
     let filters = ["LowQual", "PASS", "PASS", "PASS", "PASS"];
     assert_eq!(column(&output, 6)?, filters);
+    assert_eq!(column(&output, 8)?[2], "GT:GQ");
+    assert_eq!(column(&output, 9)?[2], "2/0:40");
     Ok(())
 }
 
