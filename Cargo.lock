@@ -249,7 +249,6 @@ dependencies = [
  "proptest",
  "pyo3",
  "rayon",
- "regex",
  "rust-lapper",
  "serde",
  "serde_json",
@@ -260,7 +259,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "walkdir",
  "zip",
 ]
 
