@@ -808,11 +808,16 @@ struct ProcessingContext<'a> {
 /// Returns Some(RecordBuf) if the record should be emitted, or None if filtered.
 /// Updates `summary` counters for skips and standardization failures.
 fn transform_record(
-    record: RecordBuf,
+    mut record: RecordBuf,
     ctx: &ProcessingContext,
     summary: &mut crate::ConversionSummary,
     warned_unknown_chroms: &mut std::collections::HashSet<String>,
 ) -> Option<RecordBuf> {
+    // First, because a gVCF block passes its genotype on to the panel sites inside it.
+    if ctx.config.set_failed_calls_missing && failed_filters(&record).next().is_some() {
+        set_genotypes_missing(&mut record);
+    }
+
     if ctx.input_qc.absent_hom_ref
         && let Some(panel_cell) = ctx.panel
     {
@@ -852,11 +857,15 @@ fn transform_record(
 
     // An array source drops these itself, except when its records are lifted: only
     // the target reference tells which of them are homozygous reference.
-    if !ctx.config.include_reference_sites
-        && (ctx.config.input_format.is_dtc_like()
-            || matches!(ctx.config.output_format, OutputFormat::Plink))
-        && final_record.alternate_bases().as_ref().is_empty()
-    {
+    let is_unwanted = |record: &RecordBuf| {
+        !ctx.config.include_reference_sites
+            && (ctx.config.input_format.is_dtc_like()
+                || matches!(ctx.config.output_format, OutputFormat::Plink))
+            && record.alternate_bases().as_ref().is_empty()
+    };
+    // The panel has to see every record of a complete call set: a site it isn't told
+    // about counts as homozygous reference, also when its genotype is missing.
+    if !ctx.input_qc.absent_hom_ref && is_unwanted(&final_record) {
         summary.skipped_reference_sites += 1;
         return None;
     }
@@ -871,21 +880,18 @@ fn transform_record(
             ctx.config.output_dir.is_some(),
         );
     }
+    if is_unwanted(&final_record) {
+        summary.skipped_reference_sites += 1;
+        return None;
+    }
 
     normalize_record(&mut final_record);
-    let filters = final_record.filters().as_ref().iter();
-    let failed: Vec<_> = filters
-        .filter(|filter| *filter != "PASS")
-        .cloned()
-        .collect();
-    if !failed.is_empty() {
+    let mut failed = failed_filters(&final_record).peekable();
+    if failed.peek().is_some() {
         summary.failed_filter_records += 1;
-        for filter in failed {
-            *summary.failed_filters.entry(filter).or_default() += 1;
-        }
-        if ctx.config.set_failed_calls_missing {
-            set_genotypes_missing(&mut final_record);
-        }
+    }
+    for filter in failed {
+        *summary.failed_filters.entry(filter.clone()).or_default() += 1;
     }
     summary.record_emission(!final_record.alternate_bases().as_ref().is_empty());
     Some(final_record)
@@ -1160,29 +1166,45 @@ fn normalize_record(record: &mut RecordBuf) {
     }
 }
 
-/// Replace every called allele with `.`, for genotypes that [`normalize_record`] made text.
+/// The filters that the record failed.
+fn failed_filters(record: &RecordBuf) -> impl Iterator<Item = &String> {
+    let filters = record.filters().as_ref().iter();
+    filters.filter(|filter| *filter != "PASS")
+}
+
+/// Make the genotypes missing, and the dosages and probabilities that say the same.
 fn set_genotypes_missing(record: &mut RecordBuf) {
     let keys = record.samples().keys().clone();
-    let Some(gt) = keys.as_ref().get_index_of(format_key::GENOTYPE) else {
-        return;
-    };
-    let mut samples: Vec<Vec<_>> = record
+    let samples: Vec<Vec<_>> = record
         .samples()
         .values()
-        .map(|sample| sample.values().to_vec())
-        .collect();
-    for sample in &mut samples {
-        if let Some(Some(Value::String(genotype))) = sample.get_mut(gt) {
-            *genotype = genotype
-                .split_inclusive(['/', '|'])
-                .map(|allele| match allele.chars().next_back() {
-                    Some(separator @ ('/' | '|')) => format!(".{separator}"),
-                    _ => ".".to_string(),
+        .map(|sample| {
+            let fields = keys.as_ref().iter().zip(sample.values());
+            fields
+                .map(|(key, value)| match (key.as_str(), value) {
+                    ("DS" | "HDS" | "GP", _) => None,
+                    (format_key::GENOTYPE, Some(Value::Genotype(genotype))) => {
+                        Some(missing_like(&genotype_to_string(genotype)))
+                    }
+                    (format_key::GENOTYPE, Some(Value::String(genotype))) => {
+                        Some(missing_like(genotype))
+                    }
+                    _ => value.clone(),
                 })
-                .collect();
-        }
-    }
+                .collect()
+        })
+        .collect();
     *record.samples_mut() = Samples::new(keys, samples);
+}
+
+/// `genotype` with `.` for every allele.
+fn missing_like(genotype: &str) -> Value {
+    let alleles = genotype.split_inclusive(['/', '|']);
+    let missing = alleles.map(|allele| match allele.chars().next_back() {
+        Some(separator @ ('/' | '|')) => format!(".{separator}"),
+        _ => ".".to_string(),
+    });
+    Value::String(missing.collect())
 }
 
 fn genotype_to_string(
