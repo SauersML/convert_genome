@@ -21,23 +21,56 @@ const BUILD_DETECTION_SITES: usize = 1000;
 /// Matches credited to each build up front, so that a few sites cannot look decisive.
 const PRIOR_MATCHES: f64 = 50.0;
 
+/// Sites at which a build has the input's base as written, and on the opposite strand.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StrandMatches {
+    pub plus: usize,
+    pub minus: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct BuildDetectionResult {
     pub detected_build: String,
-    /// Percentage of the sites at which the build has the input's base.
+    /// Percentage of the sites at which the build has the input's base, on its better strand.
     pub hg19_match_rate: f64,
     pub hg38_match_rate: f64,
     pub sites: usize,
+    pub hg19_matches: StrandMatches,
+    pub hg38_matches: StrandMatches,
 }
 
 impl BuildDetectionResult {
     /// The detected build's share of the matches with either build, from 0.5 for a tie towards 1.
     pub fn build_confidence(&self) -> f64 {
-        let matches = |rate: f64| rate / 100.0 * self.sites as f64 + PRIOR_MATCHES;
-        let hg19 = matches(self.hg19_match_rate);
-        let hg38 = matches(self.hg38_match_rate);
+        let matches = |build: StrandMatches| build.plus.max(build.minus) as f64 + PRIOR_MATCHES;
+        let hg19 = matches(self.hg19_matches);
+        let hg38 = matches(self.hg38_matches);
         hg19.max(hg38) / (hg19 + hg38)
     }
+}
+
+/// The input does not show whether its positions are GRCh37 or GRCh38. Callers add how their users
+/// name the build.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Could not tell which version of the human genome (its build) this file uses. {} Nothing was \
+     converted, because the wrong build gives wrong results. If you know the build, name it: the \
+     company that made the file usually states it, often in the file's first lines.",
+    finding(.0.as_ref())
+)]
+pub struct UnclearBuild(pub Option<BuildDetectionResult>);
+
+fn finding(detection: Option<&BuildDetectionResult>) -> String {
+    let Some(detection) = detection else {
+        return "It has no calls that could show it.".to_string();
+    };
+    let (hg19, hg38) = (detection.hg19_matches, detection.hg38_matches);
+    format!(
+        "Of {} positions checked, GRCh37 (hg19) has the file's letters at {} as written and at {} \
+         on the opposite strand; GRCh38 (hg38) at {} and {}. To be sure, one build has to match \
+         clearly better, over at least a few dozen positions.",
+        detection.sites, hg19.plus, hg19.minus, hg38.plus, hg38.minus
+    )
 }
 
 /// Sex call plus the metrics the `infer_sex` library computed to make it.
@@ -153,7 +186,7 @@ pub fn infer_sex_detail_from_records(records: &[DtcRecord], build: &str) -> Resu
     })
 }
 
-/// Compare autosomal bases (contig, position, base) with both builds.
+/// Compare bases (contig, position, base) with both builds.
 ///
 /// Each build is scored on its better strand. A minus-strand file has its own build's bases only
 /// once they are complemented, and would otherwise look like the wrong build, which has the
@@ -163,15 +196,14 @@ fn detect_build_from_sites(sites: &[(String, u64, char)]) -> Result<Option<Build
         return Ok(None);
     }
 
-    let match_rate = |build: &str| -> Result<f64> {
+    let matches_with = |build: &str| -> Result<StrandMatches> {
         let reference = load_source_reference(build)?;
-        let mut plus = 0u32;
-        let mut minus = 0u32;
+        let mut matches = StrandMatches::default();
         for (chrom, position, base) in sites {
             match reference.base(chrom, *position) {
                 Ok(expected) => {
-                    plus += u32::from(expected == *base);
-                    minus += u32::from(complement(expected) == *base);
+                    matches.plus += usize::from(expected == *base);
+                    matches.minus += usize::from(complement(expected) == *base);
                 }
                 Err(
                     ReferenceError::UnknownContig { .. }
@@ -180,10 +212,15 @@ fn detect_build_from_sites(sites: &[(String, u64, char)]) -> Result<Option<Build
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(100.0 * f64::from(plus.max(minus)) / sites.len() as f64)
+        Ok(matches)
     };
-    let hg19_match_rate = match_rate("GRCh37")?;
-    let hg38_match_rate = match_rate("GRCh38")?;
+    let hg19_matches = matches_with("GRCh37")?;
+    let hg38_matches = matches_with("GRCh38")?;
+    let rate = |build: StrandMatches| {
+        100.0 * build.plus.max(build.minus) as f64 / sites.len() as f64
+    };
+    let hg19_match_rate = rate(hg19_matches);
+    let hg38_match_rate = rate(hg38_matches);
     tracing::info!(
         "Build detection: {} sites, hg19={hg19_match_rate:.1}%, hg38={hg38_match_rate:.1}%",
         sites.len()
@@ -199,10 +236,12 @@ fn detect_build_from_sites(sites: &[(String, u64, char)]) -> Result<Option<Build
         hg19_match_rate,
         hg38_match_rate,
         sites: sites.len(),
+        hg19_matches,
+        hg38_matches,
     }))
 }
 
-/// Detect the build of a VCF file from the REF bases of its autosomal SNVs.
+/// Detect the build of a VCF file from the REF bases of its SNVs outside the mitochondrion.
 pub fn detect_build_from_vcf(vcf_path: &Path) -> Result<Option<BuildDetectionResult>> {
     let reader = smart_reader::open_input(vcf_path)
         .with_context(|| format!("failed to open input {}", vcf_path.display()))?;
@@ -225,7 +264,7 @@ pub fn detect_build_from_vcf(vcf_path: &Path) -> Result<Option<BuildDetectionRes
         }
 
         let chrom = record.reference_sequence_name().to_uppercase();
-        if matches!(chrom.as_str(), "X" | "Y" | "CHRX" | "CHRY" | "MT" | "CHRM") {
+        if matches!(chrom.as_str(), "MT" | "CHRM") {
             continue;
         }
 
@@ -271,7 +310,7 @@ pub fn detect_build_from_bcf(bcf_path: &Path) -> Result<Option<BuildDetectionRes
         }
 
         let chrom = record.reference_sequence_name().to_uppercase();
-        if matches!(chrom.as_str(), "X" | "Y" | "CHRX" | "CHRY" | "MT" | "CHRM") {
+        if matches!(chrom.as_str(), "MT" | "CHRM") {
             continue;
         }
 
@@ -430,23 +469,20 @@ pub fn infer_sex_detail_from_variant_file(
     })
 }
 
-/// Detect the build of DTC records from their homozygous autosomal calls, most of which are the
-/// reference base. A heterozygous call does not say which of its bases that is.
+/// Detect the build of DTC records from their homozygous calls, most of which are the reference
+/// base. A heterozygous call does not say which of its bases that is, and the mitochondrial
+/// sequence is the same in both builds.
 pub fn detect_build_from_dtc(records: &[DtcRecord]) -> Result<BuildDetectionResult> {
     let sites: Vec<_> = records
         .iter()
-        .filter(|record| {
-            let contig = canonical_key(&record.chromosome);
-            !matches!(contig.as_ref(), "X" | "Y" | "MT")
-        })
+        .filter(|record| canonical_key(&record.chromosome) != "MT")
         .filter_map(|record| {
             let base = homozygous_base(&record.genotype)?;
             Some((record.chromosome.clone(), record.position, base))
         })
         .take(BUILD_DETECTION_SITES)
         .collect();
-    detect_build_from_sites(&sites)?
-        .ok_or_else(|| anyhow::anyhow!("No variants available for build detection"))
+    detect_build_from_sites(&sites)?.ok_or_else(|| UnclearBuild(None).into())
 }
 
 fn homozygous_base(genotype: &str) -> Option<char> {
@@ -628,21 +664,27 @@ mod tests {
 
     #[test]
     fn a_build_is_clear_only_with_a_margin_over_enough_sites() {
-        let confidence = |hg19_match_rate, hg38_match_rate, sites| {
+        let confidence = |plus, minus, hg38, sites| {
             BuildDetectionResult {
                 detected_build: "GRCh37".to_string(),
-                hg19_match_rate,
-                hg38_match_rate,
+                hg19_match_rate: 0.0,
+                hg38_match_rate: 0.0,
                 sites,
+                hg19_matches: StrandMatches { plus, minus },
+                hg38_matches: StrandMatches {
+                    plus: hg38,
+                    minus: hg38,
+                },
             }
             .build_confidence()
         };
         let clear = crate::conversion::DEFAULT_MIN_BUILD_CONFIDENCE;
         // An array's homozygous calls, and the same rates over a handful of sites.
-        assert!(confidence(85.0, 28.0, 1000) > 0.7);
-        assert!(confidence(85.0, 28.0, 40) > clear);
-        assert!(confidence(100.0, 28.0, 5) < clear);
-        assert!(confidence(30.0, 27.0, 1000) < clear);
-        assert_eq!(confidence(0.0, 0.0, 1000), 0.5);
+        assert!(confidence(850, 50, 280, 1000) > 0.7);
+        assert!(confidence(50, 850, 280, 1000) > 0.7);
+        assert!(confidence(34, 2, 11, 40) > clear);
+        assert!(confidence(5, 0, 1, 5) < clear);
+        assert!(confidence(300, 290, 270, 1000) < clear);
+        assert_eq!(confidence(0, 0, 0, 1000), 0.5);
     }
 }

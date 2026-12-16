@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use tracing_subscriber::{EnvFilter, fmt};
 use url::Url;
 
 use crate::{
     ConversionConfig, ConversionSummary, OutputFormat, convert_dtc_file,
+    inference::UnclearBuild,
     input::InputFormat,
     remote::{self, RemoteResource},
 };
@@ -191,7 +192,16 @@ pub fn run() -> Result<()> {
         max_parse_error_ratio: cli.max_parse_error_ratio,
     };
 
-    let summary = convert_dtc_file(config)?;
+    let summary = convert_dtc_file(config).map_err(|error| {
+        if error.is::<UnclearBuild>() {
+            anyhow!(
+                "{error} Use --input-build GRCh37 or --input-build GRCh38, or lower \
+                 --min-build-confidence to accept the better match."
+            )
+        } else {
+            error
+        }
+    })?;
     print_summary(&summary);
 
     Ok(())

@@ -5,6 +5,7 @@ use std::fs;
 use anyhow::Result;
 use convert_genome::cli::Sex;
 use convert_genome::conversion::DEFAULT_MIN_BUILD_CONFIDENCE;
+use convert_genome::inference::UnclearBuild;
 use convert_genome::input::InputFormat;
 use convert_genome::reference::{ParBoundaries, ReferenceGenome};
 use convert_genome::source_ref::load_source_reference;
@@ -61,16 +62,16 @@ fn complement(allele: &str) -> &str {
     }
 }
 
-/// The same export with its alleles reported on the minus strand.
-fn on_the_minus_strand(export: &str) -> String {
-    let flip = |line: &str| match line.split('\t').collect::<Vec<_>>()[..] {
-        [id, code, position, first, second] => {
+/// The same export with the alleles of `percent` in 100 rows reported on the minus strand.
+fn on_the_minus_strand(export: &str, percent: usize) -> String {
+    let flip = |(index, line): (usize, &str)| match line.split('\t').collect::<Vec<_>>()[..] {
+        [id, code, position, first, second] if index * 37 % 100 < percent => {
             let (first, second) = (complement(first), complement(second));
             format!("{id}\t{code}\t{position}\t{first}\t{second}\n")
         }
         _ => format!("{line}\n"),
     };
-    export.lines().map(flip).collect()
+    export.lines().enumerate().map(flip).collect()
 }
 
 /// The contig and genotype of every call from `code` in the GRCh38 output.
@@ -143,7 +144,7 @@ fn a_minus_strand_export_gives_the_same_records_as_its_plus_strand_twin() -> Res
     let expected = records(&export, Some("GRCh37"))?;
     assert_eq!(expected.len(), 500);
     assert_eq!(records(&export, None)?, expected);
-    assert_eq!(records(&on_the_minus_strand(&export), None)?, expected);
+    assert_eq!(records(&on_the_minus_strand(&export, 100), None)?, expected);
     Ok(())
 }
 
@@ -155,9 +156,20 @@ fn an_export_that_fits_neither_build_is_refused() {
         let base = ["A", "C", "G", "T"][index % 4];
         export += &format!("rs{position}\t1\t{position}\t{base}\t{base}\n");
     }
-    let error = convert(&export, None).unwrap_err().to_string();
-    assert!(
-        error.contains("could not confidently determine genome build"),
-        "{error}"
-    );
+    let error = convert(&export, None).unwrap_err();
+    assert!(error.is::<UnclearBuild>(), "{error:#}");
+}
+
+#[test]
+#[serial]
+fn mixed_strands_are_refused_for_their_strands_and_not_for_the_build() -> Result<()> {
+    let export = ancestry_export()?;
+    for percent in [30, 50, 70] {
+        let error = convert(&on_the_minus_strand(&export, percent), None).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Inconsistent strand orientation"),
+            "{percent}%: {error:#}"
+        );
+    }
+    Ok(())
 }

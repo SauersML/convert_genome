@@ -1,4 +1,5 @@
 use crate::cli::Sex;
+use crate::inference::{BuildDetectionResult, UnclearBuild};
 use crate::reference::ParBoundaries;
 use std::{
     fs,
@@ -385,7 +386,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
             match crate::inference::detect_build_from_dtc(&prescan_records) {
                 Ok(detection) => {
                     tracing::info!("Detected input build: {}", detection.detected_build);
-                    require_clear_build(&config, detection.build_confidence())?;
+                    require_clear_build(&config, Some(&detection))?;
                     inferred_build_opt = Some(detection.detected_build.clone());
                     build_detection = Some(crate::report::BuildDetection {
                         detected_build: detection.detected_build.clone(),
@@ -433,6 +434,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
                         tracing::info!("Build matches target assembly. No liftover needed.");
                     }
                 }
+                Err(e) if e.is::<UnclearBuild>() => return Err(e),
                 Err(e) => {
                     return Err(anyhow!(
                         "Build detection failed: {}. Refusing to assume input matches target ({})",
@@ -605,7 +607,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
             ) {
                 Ok(Some(detection)) => {
                     tracing::info!("Detected input build: {}", detection.detected_build);
-                    require_clear_build(&config, detection.build_confidence())?;
+                    require_clear_build(&config, Some(&detection))?;
                     build_detection = Some(crate::report::BuildDetection {
                         detected_build: detection.detected_build.clone(),
                         hg19_match_rate: detection.hg19_match_rate,
@@ -645,7 +647,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
                     }
                 }
                 Ok(None) => {
-                    require_clear_build(&config, 0.0)?;
+                    require_clear_build(&config, None)?;
                     tracing::warn!(
                         "No records available for build detection; skipping build inference"
                     );
@@ -1057,17 +1059,13 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
 }
 
 /// Refuse to go on with a build that detection could not tell from the other one: every position
-/// and allele after this depends on it. `--input-build` skips detection.
-fn require_clear_build(config: &ConversionConfig, confidence: f64) -> Result<()> {
-    if confidence < config.min_build_confidence {
-        return Err(anyhow!(
-            "could not confidently determine genome build (confidence {:.2} < {:.2}); the \
-             input matches neither GRCh37 nor GRCh38 decisively. Refusing to silently assume a \
-             build. Re-run with an explicit --input-build, or lower --min-build-confidence if \
-             you accept the risk.",
-            confidence,
-            config.min_build_confidence,
-        ));
+/// and allele after this depends on it. A declared build skips detection.
+fn require_clear_build(
+    config: &ConversionConfig,
+    detection: Option<&BuildDetectionResult>,
+) -> Result<()> {
+    if detection.map_or(0.0, BuildDetectionResult::build_confidence) < config.min_build_confidence {
+        return Err(UnclearBuild(detection.cloned()).into());
     }
     Ok(())
 }
@@ -2012,6 +2010,7 @@ fn is_remote_source(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inference::StrandMatches;
     use assert_fs::prelude::*;
 
     #[test]
@@ -2332,13 +2331,30 @@ mod tests {
     #[test]
     fn gate_rejects_low_build_confidence() {
         let config = config_with_default_gates();
-        assert!(require_clear_build(&config, 0.98).is_ok());
-        // Coordinates match neither build decisively (≈ tie).
-        let err = require_clear_build(&config, 0.50).unwrap_err();
+        let detection = |hg19, hg38| BuildDetectionResult {
+            detected_build: "GRCh37".to_string(),
+            hg19_match_rate: 0.0,
+            hg38_match_rate: 0.0,
+            sites: 1000,
+            hg19_matches: StrandMatches {
+                plus: 41,
+                minus: hg19,
+            },
+            hg38_matches: StrandMatches {
+                plus: hg38,
+                minus: 42,
+            },
+        };
+        assert!(require_clear_build(&config, Some(&detection(850, 280))).is_ok());
+        assert!(require_clear_build(&config, None).is_err());
+        let error = require_clear_build(&config, Some(&detection(281, 280))).unwrap_err();
+        assert!(error.is::<UnclearBuild>());
         assert!(
-            err.to_string()
-                .contains("could not confidently determine genome build"),
-            "unexpected: {err}"
+            error.to_string().contains(
+                "Of 1000 positions checked, GRCh37 (hg19) has the file's letters at 41 as written \
+                 and at 281 on the opposite strand; GRCh38 (hg38) at 280 and 42."
+            ),
+            "{error}"
         );
     }
 
@@ -2356,7 +2372,7 @@ mod tests {
         config.min_emitted_variants = 10;
         config.min_build_confidence = 0.0;
         let summary = summary_with(50, 50, 0);
-        assert!(require_clear_build(&config, 0.51).is_ok());
+        assert!(require_clear_build(&config, None).is_ok());
         assert!(enforce_clinical_safety_gates(&config, &summary).is_ok());
     }
 }
