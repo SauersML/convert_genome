@@ -234,9 +234,8 @@ fn detect_build_from_sites(sites: &[(String, u64, char)]) -> Result<Option<Build
     };
     let hg19_matches = matches_with("GRCh37")?;
     let hg38_matches = matches_with("GRCh38")?;
-    let rate = |build: StrandMatches| {
-        100.0 * build.plus.max(build.minus) as f64 / sites.len() as f64
-    };
+    let rate =
+        |build: StrandMatches| 100.0 * build.plus.max(build.minus) as f64 / sites.len() as f64;
     let hg19_match_rate = rate(hg19_matches);
     let hg38_match_rate = rate(hg38_matches);
     tracing::info!(

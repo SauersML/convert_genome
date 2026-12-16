@@ -877,7 +877,10 @@ fn transform_record(
 
     normalize_record(&mut final_record);
     let filters = final_record.filters().as_ref().iter();
-    let failed: Vec<_> = filters.filter(|filter| *filter != "PASS").cloned().collect();
+    let failed: Vec<_> = filters
+        .filter(|filter| *filter != "PASS")
+        .cloned()
+        .collect();
     if !failed.is_empty() {
         summary.failed_filter_records += 1;
         for filter in failed {
@@ -1548,7 +1551,9 @@ fn describe(header: &mut vcf::Header, undescribed: &crate::input::Undescribed) {
         header.filters_mut().insert(name.clone(), filter);
     }
     for name in undescribed.contigs.iter().filter(is_writable) {
-        header.contigs_mut().insert(name.clone(), Map::<Contig>::new());
+        header
+            .contigs_mut()
+            .insert(name.clone(), Map::<Contig>::new());
     }
 }
 
