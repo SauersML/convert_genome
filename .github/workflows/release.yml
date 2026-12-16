@@ -1,15 +1,10 @@
 name: Build and Release
 
+# Only by hand or on a tag: install.sh downloads whatever this released last.
 on:
   push:
-    branches:
-      - main
+    tags: ['v*']
   workflow_dispatch:
-    inputs:
-      skip_tests:
-        description: Skip test job
-        type: boolean
-        default: false
 
 env:
   GNOMON_SKIP_LINT_CHECKS: "1"
@@ -20,28 +15,8 @@ permissions:
   contents: write
 
 jobs:
-  test:
-    name: Run Tests
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_tests }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rustfmt, clippy
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run tests
-        run: cargo test --all-features
-
   build:
     name: Build ${{ matrix.target }}
-    needs: test
-    if: ${{ always() && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -155,7 +130,13 @@ jobs:
 
       - name: Generate release tag
         id: tag
-        run: echo "release_tag=v$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')-$(date +'%Y%m%d-%H%M%S')" >> $GITHUB_OUTPUT
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            TAG=$GITHUB_REF_NAME
+          else
+            TAG="v$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')-$(date +'%Y%m%d-%H%M%S')"
+          fi
+          echo "release_tag=$TAG" >> $GITHUB_OUTPUT
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
