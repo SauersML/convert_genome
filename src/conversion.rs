@@ -43,6 +43,7 @@ use crate::{
     inference::{BuildDetectionResult, SexInference, UnclearBuild},
     input::{VariantFile, VariantFileSource, VariantSource},
     liftover::{ChainMap, ChainRegistry, LiftoverAdapter},
+    panel::PaddedPanel,
     plink::PlinkWriter,
     reference::{ReferenceError, ReferenceGenome},
     report::{
@@ -524,24 +525,20 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
     } = inspect_input(&mut config)?;
 
     // Load panel if provided
-    let padded_panel: Option<parking_lot::Mutex<crate::panel::PaddedPanel>> =
-        if let Some(panel_path) = &config.panel {
-            tracing::info!(panel = %panel_path.display(), "loading reference panel");
-            let panel_index = crate::panel::PanelIndex::load(panel_path)
-                .with_context(|| format!("failed to load panel {}", panel_path.display()))?;
-            if panel_index.is_empty() {
-                return Err(anyhow!(
-                    "Panel provided but no sites were loaded from {}",
-                    panel_path.display()
-                ));
-            }
-            tracing::info!(sites = panel_index.len(), "panel loaded");
-            Some(parking_lot::Mutex::new(crate::panel::PaddedPanel::new(
-                panel_index,
-            )))
-        } else {
-            None
-        };
+    let mut panel = None;
+    if let Some(path) = &config.panel {
+        tracing::info!(panel = %path.display(), "loading reference panel");
+        let index = crate::panel::PanelIndex::load(path)
+            .with_context(|| format!("failed to load panel {}", path.display()))?;
+        if index.is_empty() {
+            return Err(anyhow!(
+                "Panel provided but no sites were loaded from {}",
+                path.display()
+            ));
+        }
+        tracing::info!(sites = index.len(), "panel loaded");
+        panel = Some(PaddedPanel::new(index));
+    }
 
     let mut input_header = if config.input_format.is_dtc_like() {
         None
@@ -566,8 +563,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         .as_ref()
         .map(crate::panel_apply::InputQcMeta::from_header)
         .unwrap_or_default();
-    if let Some(panel) = padded_panel.as_ref() {
-        let mut panel = panel.lock();
+    if let Some(panel) = &mut panel {
         panel.qc.strand_flip_prior = input_qc.strand_prior;
         panel.qc.absent_genotypes_hom_ref = input_qc.absent_hom_ref;
         tracing::info!(
@@ -662,7 +658,6 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         reference: reference.as_ref(),
         header: &header,
         config: &config,
-        panel: padded_panel.as_ref(),
         needs_sort,
         input_qc,
     };
@@ -677,7 +672,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
             writer
                 .write_header(&header)
                 .with_context(|| "failed to write VCF header")?;
-            process_records(source, &mut writer, &mut summary, ctx)?;
+            process_records(source, &mut writer, &mut summary, ctx, panel.as_mut())?;
             io::Write::flush(writer.get_mut()).context("failed to finish the VCF output")?;
         }
         OutputFormat::Bcf => {
@@ -687,7 +682,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
             writer
                 .write_header(&header)
                 .with_context(|| "failed to write BCF header")?;
-            process_records(source, &mut writer, &mut summary, ctx)?;
+            process_records(source, &mut writer, &mut summary, ctx, panel.as_mut())?;
             writer
                 .into_inner()
                 .finish()
@@ -699,7 +694,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
             writer
                 .write_fam(&config.sample_id, config.sex.unwrap_or(Sex::Unknown))
                 .context("failed to write FAM file")?;
-            process_records(source, &mut writer, &mut summary, ctx)?;
+            process_records(source, &mut writer, &mut summary, ctx, panel.as_mut())?;
             writer
                 .finish()
                 .context("failed to finish the PLINK output")?;
@@ -707,8 +702,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
     }
 
     // Write padded panel if we have one and output_dir is set
-    if let (Some(panel), Some(output_dir)) = (&padded_panel, &config.output_dir) {
-        let panel = panel.lock();
+    if let (Some(panel), Some(output_dir)) = (&panel, &config.output_dir) {
         if panel.modified_site_count() > 0 || panel.novel_site_count() > 0 {
             let panel_output = output_dir.join("panel.vcf");
             tracing::info!(
@@ -719,7 +713,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
             );
 
             if let Some(original_panel_path) = &config.panel {
-                crate::panel_writer::write_padded_panel(original_panel_path, &panel, &panel_output)
+                crate::panel_writer::write_padded_panel(original_panel_path, panel, &panel_output)
                     .with_context(|| "failed to write padded panel")?;
             }
         } else {
@@ -727,7 +721,6 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         }
     }
 
-    let panel = padded_panel.as_ref().map(|panel| panel.lock());
     if let Some(qc) = panel.as_ref().map(|panel| &panel.qc) {
         tracing::info!(
             snv_match = qc.snv_match,
@@ -836,7 +829,6 @@ struct ProcessingContext<'a> {
     reference: Option<&'a ReferenceGenome>,
     header: &'a vcf::Header,
     config: &'a ConversionConfig,
-    panel: Option<&'a parking_lot::Mutex<crate::panel::PaddedPanel>>,
     needs_sort: bool,
     is_lifted: bool,
     mitochondrion_length: Option<u64>,
@@ -868,6 +860,7 @@ impl ProcessingContext<'_> {
 fn transform_record(
     mut record: RecordBuf,
     ctx: &ProcessingContext,
+    mut panel: Option<&mut PaddedPanel>,
     summary: &mut crate::ConversionSummary,
     warned_unknown_chroms: &mut HashSet<String>,
 ) -> Option<RecordBuf> {
@@ -876,24 +869,19 @@ fn transform_record(
         set_genotypes_missing(&mut record, |_| true);
     }
 
-    if (ctx.config.standardize || ctx.panel.is_some()) && ctx.is_on_another_mitochondrion(&record) {
+    if (ctx.config.standardize || panel.is_some()) && ctx.is_on_another_mitochondrion(&record) {
         summary.reference_failures += 1;
         return None;
     }
 
-    if let Some(panel) = ctx.panel {
+    if let Some(panel) = panel.as_deref_mut() {
         let chrom = record.reference_sequence_name().to_string();
         let output_name = ctx
             .reference
             .and_then(|r| r.resolve_contig_name(&chrom))
             .map(str::to_string)
             .unwrap_or(chrom);
-        record = crate::panel_apply::read_gvcf_record(
-            record,
-            &mut panel.lock(),
-            ctx.header,
-            &output_name,
-        )?;
+        record = crate::panel_apply::read_gvcf_record(record, panel, ctx.header, &output_name)?;
     }
 
     let mut final_record = if ctx.config.standardize {
@@ -932,11 +920,10 @@ fn transform_record(
         return None;
     }
 
-    if let Some(panel_cell) = ctx.panel {
-        let mut panel = panel_cell.lock();
+    if let Some(panel) = panel {
         final_record = crate::panel_apply::apply_panel(
             final_record,
-            &mut panel,
+            panel,
             ctx.header,
             &ctx.input_qc,
             ctx.config.output_dir.is_some(),
@@ -973,6 +960,7 @@ fn process_records<S, W>(
     writer: &mut W,
     summary: &mut crate::ConversionSummary,
     ctx: ProcessingContext,
+    mut panel: Option<&mut PaddedPanel>,
 ) -> Result<()>
 where
     S: VariantSource,
@@ -991,7 +979,7 @@ where
     // Records only depend on each other through what the panel collects, and the sorter restores
     // the order that a parallel run loses.
     let parallel = rayon::current_num_threads() > 1
-        && ctx.panel.is_none()
+        && panel.is_none()
         && sorter.is_some()
         && !matches!(ctx.config.output_format, OutputFormat::Bcf);
     let mut emit = |record: RecordBuf| match &mut sorter {
@@ -1016,7 +1004,8 @@ where
                 .into_par_iter()
                 .map(|record| {
                     let mut counts = crate::ConversionSummary::default();
-                    let record = transform_record(record, &ctx, &mut counts, &mut HashSet::new());
+                    let record =
+                        transform_record(record, &ctx, None, &mut counts, &mut HashSet::new());
                     (record, counts)
                 })
                 .collect();
@@ -1031,19 +1020,23 @@ where
         let mut warned_unknown_chroms = HashSet::new();
         while let Some(record) = source.next_variant(summary) {
             let record = record.context(LOST_RECORDS)?;
-            if let Some(record) =
-                transform_record(record, &ctx, summary, &mut warned_unknown_chroms)
-            {
+            if let Some(record) = transform_record(
+                record,
+                &ctx,
+                panel.as_deref_mut(),
+                summary,
+                &mut warned_unknown_chroms,
+            ) {
                 emit(record)?;
             }
         }
     }
 
     if ctx.input_qc.covers_absent_sites()
-        && let Some(panel) = ctx.panel
+        && let Some(panel) = panel
     {
         crate::panel_apply::fill_absent_panel_records(
-            &mut panel.lock(),
+            panel,
             ctx.input_qc.absent_hom_ref,
             ctx.reference,
             |record| {

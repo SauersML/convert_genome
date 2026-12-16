@@ -245,7 +245,6 @@ dependencies = [
  "flate2",
  "infer_sex",
  "noodles",
- "parking_lot",
  "proptest",
  "pyo3",
  "rayon",
