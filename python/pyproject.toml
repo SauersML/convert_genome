@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "convert_genome"
-version = "0.3.8"
+dynamic = ["version"]  # from Cargo.toml
 description = "Python bindings for SauersML/convert_genome (DTC → VCF/BCF/PLINK conversion)."
 readme = "README.md"
 license = { text = "AGPL-3.0-or-later" }
@@ -24,16 +24,7 @@ classifiers = [
 Homepage = "https://github.com/SauersML/convert_genome"
 Issues = "https://github.com/SauersML/convert_genome/issues"
 
-[project.optional-dependencies]
-test = ["pytest>=7"]
-
 [tool.maturin]
-# The Rust crate lives at the repo root; build the `python` feature into the
-# `cdylib`, which produces the native in-process extension module imported as
-# `convert_genome._convert_genome`. `python-source = "."` makes the adjacent
-# `convert_genome/` directory the Python package, so the pure-Python wrapper
-# modules ship in the same wheel and the compiled extension is dropped in
-# alongside them.
 manifest-path = "../Cargo.toml"
 module-name = "convert_genome._convert_genome"
 python-source = "."

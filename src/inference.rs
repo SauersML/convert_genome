@@ -13,9 +13,10 @@ use noodles::vcf::variant::record_buf::samples::sample::Value;
 
 use crate::cli::Sex;
 use crate::dtc::{self, Allele, Record as DtcRecord};
+use crate::harmonize::complement;
 use crate::input::{InputFormat, VariantFile};
 use crate::reference::{ReferenceError, canonical_key};
-use crate::source_ref::{canonical_build, complement, load_source_reference};
+use crate::source_ref::{canonical_build, load_source_reference};
 
 /// Sites compared with both builds; the match rates settle long before this many.
 const BUILD_DETECTION_SITES: usize = 1000;
@@ -80,10 +81,7 @@ fn finding(detection: Option<&BuildDetectionResult>) -> String {
 
 /// Sex call plus the metrics the `infer_sex` library computed to make it.
 ///
-/// The thresholded `sex` was previously the *only* thing returned from sex
-/// inference; the underlying density/ratio/composite metrics were logged and
-/// then discarded. This struct surfaces them so the conversion report can
-/// carry a confidence and the raw evidence.
+/// The conversion report carries them as a confidence and the raw evidence.
 #[derive(Debug, Clone)]
 pub struct SexInference {
     pub sex: Sex,
@@ -95,16 +93,7 @@ pub struct SexInference {
     pub x_autosome_het_ratio: Option<f64>,
 }
 
-/// Infer sex from DTC records.
-///
-/// This function processes DTC records and uses the infer_sex library
-/// to determine biological sex based on X/Y chromosome variant patterns.
-pub fn infer_sex_from_records(records: &[DtcRecord], build: &str) -> Result<Sex> {
-    Ok(infer_sex_detail_from_records(records, build)?.sex)
-}
-
-/// Like [`infer_sex_from_records`] but returns the full [`SexInference`]
-/// (call + composite index + density/ratio metrics) instead of just the call.
+/// Infer the sex, with its evidence, from array records.
 pub fn infer_sex_detail_from_records(records: &[DtcRecord], build: &str) -> Result<SexInference> {
     let mut evidence = SexEvidence::new(build);
     for rec in records {
@@ -288,11 +277,7 @@ pub fn detect_build_from_variant_file(
     detect_build_from_sites(&sites)
 }
 
-pub fn infer_sex_from_variant_file(path: &Path, format: InputFormat, build: &str) -> Result<Sex> {
-    Ok(infer_sex_detail_from_variant_file(path, format, build)?.sex)
-}
-
-/// Like [`infer_sex_from_variant_file`] but returns the full [`SexInference`].
+/// Infer the sex, with its evidence, from the first sample of a VCF or BCF.
 pub fn infer_sex_detail_from_variant_file(
     path: &Path,
     format: InputFormat,
@@ -319,23 +304,16 @@ pub fn detect_build_from_dtc(records: &[DtcRecord]) -> Result<BuildDetectionResu
     let sites: Vec<_> = records
         .iter()
         .filter(|record| canonical_key(&record.chromosome) != "MT")
-        .filter_map(|record| {
-            let base = homozygous_base(&record.genotype)?;
-            Some((record.chromosome.clone(), record.position, base))
+        .filter_map(|record| match &dtc::parse_genotype(&record.genotype)[..] {
+            [Allele::Base(a), Allele::Base(b)] if a == b && a.len() == 1 => {
+                let base = char::from(a.as_bytes()[0]);
+                Some((record.chromosome.clone(), record.position, base))
+            }
+            _ => None,
         })
         .take(BUILD_DETECTION_SITES)
         .collect();
     detect_build_from_sites(&sites)?.ok_or_else(|| UnclearBuild(None).into())
-}
-
-fn homozygous_base(genotype: &str) -> Option<char> {
-    let alleles = dtc::parse_genotype(genotype);
-    let [Allele::Base(first), Allele::Base(second)] = alleles.as_slice() else {
-        return None;
-    };
-    let base = first.chars().next()?.to_ascii_uppercase();
-    let is_homozygous = first.len() == 1 && first.eq_ignore_ascii_case(second);
-    (is_homozygous && matches!(base, 'A' | 'C' | 'G' | 'T')).then_some(base)
 }
 
 /// Classify chromosome string into Chromosome enum for infer_sex.
@@ -350,53 +328,30 @@ fn classify_chromosome(chrom: &str) -> Chromosome {
 
 /// Check if a genotype string represents a heterozygous call.
 fn is_heterozygous(genotype: &str) -> bool {
-    let alleles = dtc::parse_genotype(genotype);
-
-    if alleles.len() != 2 {
-        return false;
-    }
-
-    // Heterozygous if the two alleles are different (and neither is missing)
-    match (&alleles[0], &alleles[1]) {
-        (Allele::Base(a), Allele::Base(b)) => !a.eq_ignore_ascii_case(b),
-        (Allele::Missing, _) | (_, Allele::Missing) => false,
-        (a, b) => a != b,
+    match dtc::parse_genotype(genotype).as_slice() {
+        [Allele::Missing, _] | [_, Allele::Missing] => false,
+        [a, b] => a != b,
+        _ => false,
     }
 }
 
+/// `None` when the record has no call. Readers give a GT as a parsed genotype.
 fn first_sample_is_heterozygous(record: &noodles::vcf::variant::RecordBuf) -> Option<bool> {
-    let keys = record.samples().keys();
-    let gt_index = keys.as_ref().iter().position(|k| k.as_str() == "GT")?;
-    let mut samples = record.samples().values();
-    let first_sample = samples.next()?;
-    let value = first_sample.values().get(gt_index)?.as_ref()?;
-
-    match value {
-        Value::Genotype(genotype) => {
-            let alleles = genotype.as_ref();
-            if alleles.is_empty() {
-                return None;
-            }
-            let observed: Vec<usize> = alleles.iter().filter_map(|a| a.position()).collect();
-            if observed.is_empty() {
-                return None;
-            }
-            if observed.len() == 1 {
-                return Some(false);
-            }
-            Some(observed[0] != observed[1])
-        }
-        Value::String(genotype) => {
-            let parts: Vec<&str> = genotype.split(['/', '|']).collect();
-            if parts.is_empty() || parts.iter().any(|p| p.is_empty() || *p == ".") {
-                return None;
-            }
-            if parts.len() == 1 {
-                return Some(false);
-            }
-            Some(parts[0] != parts[1])
-        }
-        _ => None,
+    let samples = record.samples();
+    let gt_index = samples.keys().as_ref().get_index_of("GT")?;
+    let sample = samples.values().next()?;
+    let Some(Some(Value::Genotype(genotype))) = sample.values().get(gt_index) else {
+        return None;
+    };
+    let called: Vec<usize> = genotype
+        .as_ref()
+        .iter()
+        .filter_map(|allele| allele.position())
+        .collect();
+    match called[..] {
+        [] => None,
+        [_] => Some(false),
+        [a, b, ..] => Some(a != b),
     }
 }
 
@@ -456,7 +411,9 @@ mod tests {
             },
         ];
 
-        let sex = infer_sex_from_records(&records, "GRCh38").unwrap();
+        let sex = infer_sex_detail_from_records(&records, "GRCh38")
+            .unwrap()
+            .sex;
         assert_eq!(sex, Sex::Unknown);
     }
 
@@ -491,7 +448,9 @@ mod tests {
     fn slash_separated_y_no_calls_are_not_y_calls() {
         // AncestryDNA writes a no-call as two zeros, read here as 0/0.
         let sex = |x_is_diploid, y| {
-            infer_sex_from_records(&sex_records(x_is_diploid, Some(y)), "GRCh37").unwrap()
+            infer_sex_detail_from_records(&sex_records(x_is_diploid, Some(y)), "GRCh37")
+                .unwrap()
+                .sex
         };
         assert_eq!(sex(true, "0/0"), Sex::Female);
         assert_eq!(sex(true, "--"), Sex::Female);
@@ -501,7 +460,9 @@ mod tests {
     #[test]
     fn a_file_without_y_sites_is_female_only_when_x_is_diploid() {
         let sex = |x_is_diploid| {
-            infer_sex_from_records(&sex_records(x_is_diploid, None), "GRCh37").unwrap()
+            infer_sex_detail_from_records(&sex_records(x_is_diploid, None), "GRCh37")
+                .unwrap()
+                .sex
         };
         assert_eq!(sex(true), Sex::Female);
         assert_eq!(sex(false), Sex::Unknown);

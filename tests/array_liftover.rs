@@ -4,11 +4,9 @@ use std::{collections::BTreeSet, fs, iter};
 
 use anyhow::Result;
 use convert_genome::cli::Sex;
-use convert_genome::conversion::DEFAULT_MIN_BUILD_CONFIDENCE;
 use convert_genome::inference::UnclearBuild;
 use convert_genome::input::InputFormat;
-use convert_genome::reference::ParBoundaries;
-use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
+use convert_genome::{ConversionConfig, convert_dtc_file};
 use serial_test::serial;
 
 const HEADER: &str = "#AncestryDNA\nrsid\tchromosome\tposition\tallele1\tallele2\n";
@@ -124,28 +122,11 @@ fn convert(export: &str, input_build: Option<&str>) -> Result<String> {
     let output = dir.path().join("out.vcf");
     fs::write(&input, export)?;
     convert_dtc_file(ConversionConfig {
-        input_origin: "AncestryDNA.txt".into(),
-        input,
         input_format: InputFormat::Dtc,
-        reference_fasta: None,
-        reference_origin: None,
-        reference_fai: None,
-        reference_fai_origin: None,
-        output: output.clone(),
-        output_dir: None,
-        output_format: OutputFormat::Vcf,
-        sample_id: "SAMPLE".into(),
-        assembly: "GRCh38".into(),
-        include_reference_sites: true,
-        set_failed_calls_missing: false,
-        sex: None,
-        par_boundaries: ParBoundaries::new("GRCh38"),
-        standardize: false,
-        panel: None,
         input_build: input_build.map(str::to_string),
         min_emitted_variants: 0,
-        min_build_confidence: DEFAULT_MIN_BUILD_CONFIDENCE,
         max_parse_error_ratio: 0.1,
+        ..ConversionConfig::new(input, output.clone())
     })?;
     Ok(fs::read_to_string(output)?)
 }

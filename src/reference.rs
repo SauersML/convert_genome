@@ -29,6 +29,7 @@ pub struct ReferenceContig {
     pub length: u64,
 }
 
+#[derive(Clone)]
 pub struct ReferenceGenome {
     path: PathBuf,
     reader: Arc<Mutex<fasta::io::IndexedReader<fasta::io::BufReader<fs::File>>>>,
@@ -120,10 +121,7 @@ impl ReferenceGenome {
     }
 
     pub fn resolve_contig_name(&self, query: &str) -> Option<&str> {
-        let key = canonical_key(query);
-        self.alias_to_index
-            .get(key.as_ref())
-            .map(|&idx| self.contigs[idx].name.as_str())
+        self.contig(query).map(|contig| contig.name.as_str())
     }
 
     pub fn contig(&self, query: &str) -> Option<&ReferenceContig> {
@@ -131,12 +129,6 @@ impl ReferenceGenome {
         self.alias_to_index
             .get(key.as_ref())
             .map(|&idx| &self.contigs[idx])
-    }
-
-    /// Returns the index of the contig matching the query, if found.
-    pub fn contig_index(&self, query: &str) -> Option<usize> {
-        let key = canonical_key(query);
-        self.alias_to_index.get(key.as_ref()).copied()
     }
 
     pub fn contig_index_map(&self) -> HashMap<String, usize> {
@@ -219,18 +211,6 @@ impl ReferenceGenome {
     }
 }
 
-impl Clone for ReferenceGenome {
-    fn clone(&self) -> Self {
-        Self {
-            path: self.path.clone(),
-            reader: Arc::clone(&self.reader),
-            contigs: self.contigs.clone(),
-            alias_to_index: self.alias_to_index.clone(),
-            cache: Arc::clone(&self.cache),
-        }
-    }
-}
-
 fn default_index_path(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(".fai");
@@ -297,18 +277,13 @@ fn contig_alias(name: &str) -> Option<&'static str> {
 fn build_alias_map(contigs: &[ReferenceContig]) -> HashMap<String, usize> {
     let mut map = HashMap::new();
     for (idx, contig) in contigs.iter().enumerate() {
-        let name = contig.name.as_str();
-        let canonical = canonical_key(name);
-        map.entry(canonical.into_owned()).or_insert(idx);
-        map.entry(name.to_ascii_uppercase()).or_insert(idx);
-        if let Some(stripped) = name.strip_prefix("chr") {
-            map.entry(canonical_key(stripped).into_owned())
-                .or_insert(idx);
+        let upper = contig.name.to_ascii_uppercase();
+        if matches!(upper.as_str(), "CHRM" | "MT") {
+            map.entry("M".to_string()).or_insert(idx);
         }
-        if name.eq_ignore_ascii_case("chrM") || name.eq_ignore_ascii_case("MT") {
-            map.entry("MT".into()).or_insert(idx);
-            map.entry("M".into()).or_insert(idx);
-        }
+        map.entry(canonical_key(&contig.name).into_owned())
+            .or_insert(idx);
+        map.entry(upper).or_insert(idx);
     }
     map
 }
@@ -398,7 +373,7 @@ mod tests {
 
         // chromosome 23 maps to X
         assert_eq!(reference.resolve_contig_name("23").unwrap(), "chrX");
-        assert_eq!(reference.contig_index("23"), reference.contig_index("chrX"));
+        assert_eq!(reference.contig("23").unwrap().name, "chrX");
 
         // chromosome 24 maps to Y
         assert_eq!(reference.resolve_contig_name("24").unwrap(), "chrY");

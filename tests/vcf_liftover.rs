@@ -97,28 +97,12 @@ fn write_vcf(path: &std::path::Path, chrom: &str, positions: &[u64], refs: &[cha
 
 fn base_config(input: PathBuf, reference: PathBuf, output: PathBuf) -> ConversionConfig {
     ConversionConfig {
-        input: input.clone(),
         input_format: convert_genome::input::InputFormat::Vcf,
-        input_origin: input.to_string_lossy().to_string(),
-        reference_fasta: Some(reference.clone()),
-        reference_origin: Some(reference.to_string_lossy().to_string()),
-        reference_fai: None,
-        reference_fai_origin: None,
-        output,
-        output_dir: None,
-        output_format: OutputFormat::Vcf,
-        sample_id: "SAMPLE".into(),
-        assembly: "GRCh38".into(),
-        include_reference_sites: true,
-        set_failed_calls_missing: false,
-        sex: None,
-        par_boundaries: convert_genome::reference::ParBoundaries::new("GRCh38"),
-        standardize: false,
-        panel: None,
-        input_build: None,
+        reference_fasta: Some(reference),
         min_emitted_variants: 0,
         min_build_confidence: 0.0,
         max_parse_error_ratio: 1.0,
+        ..ConversionConfig::new(input, output)
     }
 }
 
@@ -378,33 +362,48 @@ fn grch38s_chrm_keeps_its_positions_without_a_contig_length() -> Result<()> {
 #[test]
 #[serial]
 fn sites_that_a_lifted_input_does_not_name_are_never_filled_in() -> Result<()> {
-    let call = "1 1000000 . A G . PASS . GT 0/1";
-    let block = "1 1000100 . A . . . END=1000200 GT 0/0";
+    let (_, hg38) = ensure_reference_paths()?;
+    let genome = ReferenceGenome::open(&hg38, None)?;
+    let alleles = |position| -> Result<(char, char)> {
+        let base = genome.base("1", position)?;
+        Ok((base, other_bases(base)[0]))
+    };
+    let (base, alt) = alleles(1_064_620)?;
+    let lifted = format!("1064620 {base}>{alt} 0/1");
+    let call = format!("1 1000000 . {base} {alt} . PASS . GT 0/1");
+    let (block_base, block_alt) = alleles(1_064_750)?;
+    let block = format!("1 1000130 . {block_base} . . . END=1000200 GT 0/0");
     let complete = "##pgsAbsentGenotypes=HomRef\n";
     let dir = TempDir::new()?;
     let panel = dir.child("panel.vcf");
-    panel.write_str(
+    panel.write_str(&format!(
         "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
-         1\t1064620\t.\tA\tG\t.\t.\t.\n1\t1064750\t.\tA\tG\t.\t.\t.\n",
-    )?;
+         1\t1064620\t.\t{base}\t{alt}\t.\t.\t.\n\
+         1\t1064750\t.\t{block_base}\t{block_alt}\t.\t.\t.\n",
+    ))?;
     for (meta, records, is_complete) in [
-        ("", call.to_string(), false),
-        (complete, call.to_string(), true),
+        ("", call.clone(), false),
+        (complete, call.clone(), true),
         ("", format!("{call}\n{block}"), true),
     ] {
         let convert = |panel: Option<PathBuf>| {
-            convert_against(("1", 1_100_000), None, meta, &records, |config| {
+            convert_against(("1", 1), None, meta, &records, |config| {
+                config.reference_fasta = Some(hg38.clone());
                 config.input_build = Some("GRCh37".into());
                 config.panel = panel;
             })
         };
-        assert_eq!(convert(None)?.0, ["1064620 A>G 0/1"], "{meta}{records}");
+        let (rows, summary) = convert(None)?;
+        assert!(rows.contains(&lifted), "{meta}{records}");
+        let added = summary.changed_reference_records;
+        assert_eq!(rows.len(), 1 + added, "{meta}{records}");
+        assert!(added > 0 || meta.is_empty(), "{meta}{records}");
         let with_panel = convert(Some(panel.path().to_path_buf()));
         if is_complete {
             let error = format!("{:#}", with_panel.unwrap_err());
             assert!(error.contains("homozygous reference sites"), "{error}");
         } else {
-            assert!(with_panel?.0.contains(&"1064620 A>G 0/1".to_string()));
+            assert!(with_panel?.0.contains(&lifted));
         }
     }
     Ok(())

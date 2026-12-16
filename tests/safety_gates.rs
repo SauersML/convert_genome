@@ -11,12 +11,7 @@
 use std::path::PathBuf;
 
 use assert_fs::{TempDir, prelude::*};
-use convert_genome::{
-    ConversionConfig, OutputFormat,
-    conversion::{DEFAULT_MAX_PARSE_ERROR_RATIO, DEFAULT_MIN_EMITTED_VARIANTS},
-    convert_dtc_file,
-    input::InputFormat,
-};
+use convert_genome::{ConversionConfig, convert_dtc_file, input::InputFormat};
 
 /// A tiny reference covering chr1; enough for the DTC source to validate the
 /// handful of positions used in the "valid input" test.
@@ -31,29 +26,13 @@ fn write_reference(dir: &TempDir) -> PathBuf {
 
 fn config(input: PathBuf, reference: PathBuf, output: PathBuf) -> ConversionConfig {
     ConversionConfig {
-        input,
         input_format: InputFormat::Dtc,
-        input_origin: "test".into(),
         reference_fasta: Some(reference),
-        reference_origin: Some("ref".into()),
-        reference_fai: None,
-        reference_fai_origin: None,
-        output,
-        output_dir: None,
-        output_format: OutputFormat::Vcf,
-        sample_id: "SAMPLE".into(),
-        assembly: "GRCh38".into(),
-        include_reference_sites: true,
-        set_failed_calls_missing: false,
         sex: Some(convert_genome::cli::Sex::Female),
-        par_boundaries: None,
-        standardize: false,
-        panel: None,
         // Skip network-based build detection (offline test).
         input_build: Some("GRCh38".into()),
-        min_emitted_variants: DEFAULT_MIN_EMITTED_VARIANTS,
         min_build_confidence: 0.0,
-        max_parse_error_ratio: DEFAULT_MAX_PARSE_ERROR_RATIO,
+        ..ConversionConfig::new(input, output)
     }
 }
 

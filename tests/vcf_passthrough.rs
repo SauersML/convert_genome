@@ -8,7 +8,6 @@ use std::{
 };
 
 use anyhow::Result;
-use convert_genome::input::InputFormat;
 use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
 
 const FIXTURE_CHROMS: &[(&str, usize)] = &[
@@ -46,7 +45,7 @@ fn write_vcf(dir: &Path) -> Result<PathBuf> {
     )?;
     let alts = ["C", "G", "T", "G,T"];
     let filters = ["PASS", "LowQual", "."];
-    let genotypes = ["0/0", "0/1", "1/1", "./.", "1|0"];
+    let genotypes = ["0/0", "0/1", "1/1", "./.", "1|0", "."];
     for (chrom, count) in FIXTURE_CHROMS {
         for i in 0..*count {
             writeln!(
@@ -81,37 +80,32 @@ fn a_vcf_in_the_target_build_keeps_its_calls() -> Result<()> {
     let input = write_vcf(dir.path())?;
     let expected = calls(&input)?;
 
-    for standardize in [false, true] {
-        let output = dir.path().join(format!("standardize_{standardize}.vcf"));
+    let convert = |input: &Path, output: &str, output_format, standardize| -> Result<PathBuf> {
+        let output = dir.path().join(output);
         convert_dtc_file(ConversionConfig {
-            input: input.clone(),
-            input_format: InputFormat::Vcf,
-            input_origin: input.display().to_string(),
             reference_fasta: Some(reference.clone()),
-            reference_origin: Some(reference.display().to_string()),
-            reference_fai: None,
-            reference_fai_origin: None,
-            output: output.clone(),
-            output_dir: None,
-            output_format: OutputFormat::Vcf,
-            sample_id: "SAMPLE".into(),
-            assembly: "GRCh38".into(),
-            include_reference_sites: true,
-            set_failed_calls_missing: false,
+            output_format,
             sex: Some(convert_genome::cli::Sex::Female),
-            par_boundaries: convert_genome::reference::ParBoundaries::new("GRCh38"),
             standardize,
-            panel: None,
             // Declared build == target assembly: no build detection, no liftover, no network.
             input_build: Some("GRCh38".into()),
             min_emitted_variants: 0,
-            min_build_confidence: 0.0,
-            max_parse_error_ratio: 1.0,
+            max_parse_error_ratio: 0.0,
+            ..ConversionConfig::new(input.to_path_buf(), output.clone())
         })?;
+        Ok(output)
+    };
+
+    let bcf = convert(&input, "out.bcf", OutputFormat::Bcf, false)?;
+    for output in [
+        convert(&input, "plain.vcf", OutputFormat::Vcf, false)?,
+        convert(&input, "standardized.vcf", OutputFormat::Vcf, true)?,
+        convert(&bcf, "through_bcf.vcf", OutputFormat::Vcf, false)?,
+    ] {
         let actual = calls(&output)?;
-        assert_eq!(actual.len(), expected.len(), "standardize={standardize}");
+        assert_eq!(actual.len(), expected.len(), "{}", output.display());
         for (actual, expected) in actual.iter().zip(&expected) {
-            assert_eq!(actual, expected, "standardize={standardize}");
+            assert_eq!(actual, expected, "{}", output.display());
         }
     }
     Ok(())

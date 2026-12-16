@@ -39,29 +39,16 @@ impl Fixtures {
 
     fn config(&self, output: PathBuf, format: OutputFormat) -> ConversionConfig {
         ConversionConfig {
-            input: self.input.clone(),
-            input_format: convert_genome::input::InputFormat::Dtc,
-            input_origin: self.input.display().to_string(),
-            reference_fasta: Some(self.reference.clone()),
-            reference_origin: Some(self.reference.display().to_string()),
-            reference_fai: None,
-            reference_fai_origin: None,
-            output,
-            output_dir: None,
+            input_format: InputFormat::Dtc,
             output_format: format,
-            sample_id: "BENCH".into(),
-            assembly: "GRCh38".into(),
-            include_reference_sites: true,
-            set_failed_calls_missing: false,
+            reference_fasta: Some(self.reference.clone()),
             sex: Some(convert_genome::cli::Sex::Female),
-            par_boundaries: None,
-            standardize: false,
-            panel: None,
             // Declared build skips network-based detection and liftover.
             input_build: Some("GRCh38".into()),
             min_emitted_variants: 0,
             min_build_confidence: 0.0,
             max_parse_error_ratio: 1.0,
+            ..ConversionConfig::new(self.input.clone(), output)
         }
     }
 }
@@ -198,29 +185,15 @@ impl MultiChromVcfFixtures {
 
     fn config(&self, output: PathBuf) -> ConversionConfig {
         ConversionConfig {
-            input: self.input.clone(),
             input_format: InputFormat::Vcf,
-            input_origin: self.input.display().to_string(),
             reference_fasta: Some(self.reference.clone()),
-            reference_origin: Some(self.reference.display().to_string()),
-            reference_fai: None,
-            reference_fai_origin: None,
-            output,
-            output_dir: None,
-            output_format: OutputFormat::Vcf,
-            sample_id: "BENCH".into(),
-            assembly: "GRCh38".into(),
-            include_reference_sites: true,
-            set_failed_calls_missing: false,
             sex: Some(convert_genome::cli::Sex::Female),
-            par_boundaries: convert_genome::reference::ParBoundaries::new("GRCh38"),
-            standardize: false,
-            panel: None,
             // Declared build skips network-based detection and liftover.
             input_build: Some("GRCh38".into()),
             min_emitted_variants: 0,
             min_build_confidence: 0.0,
             max_parse_error_ratio: 1.0,
+            ..ConversionConfig::new(self.input.clone(), output)
         }
     }
 }

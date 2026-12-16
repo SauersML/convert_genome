@@ -36,7 +36,7 @@ impl<R: Read> Read for WholeFile<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf).map_err(|error| match error.kind() {
             io::ErrorKind::UnexpectedEof => {
-                io::Error::other("the file is truncated; copy it again from its source")
+                io::Error::other("the file is truncated; copy it again from its source. A whole bgzipped file without the empty block at its end has to be compressed again with bgzip")
             }
             _ => error,
         })
@@ -52,57 +52,23 @@ impl<R: Read> Read for WholeFile<R> {
 /// The stream is already inflated, so a BCF reader over it must be built with
 /// `bcf::io::Reader::from`: `bcf::io::Reader::new` would BGZF-decode it again.
 pub fn open_input(path: &Path) -> anyhow::Result<Box<dyn BufRead + Send>> {
-    let file = File::open(path)?;
-    let mut reader: Box<dyn BufRead + Send> = Box::new(BufReader::new(file));
-
-    // Limit recursion depth to avoid infinite loops on malformed inputs
-    let mut depth = 0;
-    const MAX_DEPTH: usize = 10;
-
-    loop {
-        if depth >= MAX_DEPTH {
-            break;
-        }
-
-        let is_gzip;
-        let is_bgzf;
-        let is_zip;
-        {
-            let buf = reader.fill_buf()?;
-            if buf.is_empty() {
-                break;
+    let mut reader: Box<dyn BufRead + Send> = Box::new(BufReader::new(File::open(path)?));
+    // A malformed file could nest without end.
+    for _ in 0..10 {
+        let start = reader.fill_buf()?;
+        let data: Box<dyn Read + Send> = if start.starts_with(b"\x1f\x8b") {
+            // BGZF is gzip whose extra field is the block's size.
+            if start.len() >= 16 && start[3] & 4 != 0 && start[12..16] == *b"BC\x02\0" {
+                let last = [0; BGZF_END.len()];
+                reader = Box::new(BufReader::new(BgzfBytes { reader, last }));
             }
-            // GZIP magic: 1f 8b
-            is_gzip = buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b;
-            // BGZF: a gzip header whose extra field is the block's size
-            is_bgzf = is_gzip && buf.len() >= 16 && buf[3] & 4 != 0 && buf[12..16] == *b"BC\x02\0";
-            // ZIP magic: PK\x03\x04 (Little Endian: 50 4b 03 04)
-            is_zip = buf.len() >= 4
-                && buf[0] == 0x50
-                && buf[1] == 0x4b
-                && buf[2] == 0x03
-                && buf[3] == 0x04;
-        }
-
-        if is_bgzf {
-            reader = Box::new(BufReader::new(BgzfBytes {
-                reader,
-                last: [0; BGZF_END.len()],
-            }));
-        }
-        if is_gzip {
-            tracing::debug!("Detected GZIP/BGZF layer");
-            // Use MultiGzDecoder to support BGZF and concatenated GZIP members
-            reader = Box::new(BufReader::new(WholeFile(MultiGzDecoder::new(reader))));
-            depth += 1;
-        } else if is_zip {
-            tracing::debug!("Detected ZIP layer");
-            reader = Box::new(BufReader::new(WholeFile(read_zip_first_entry(reader)?)));
-            depth += 1;
+            Box::new(MultiGzDecoder::new(reader))
+        } else if start.starts_with(b"PK\x03\x04") {
+            read_zip_first_entry(reader)?
         } else {
-            // No known compression found
             break;
-        }
+        };
+        reader = Box::new(BufReader::new(WholeFile(data)));
     }
     Ok(reader)
 }
@@ -129,49 +95,24 @@ impl<R: Read> Read for StoredEntry<R> {
 fn read_zip_first_entry(
     mut reader: Box<dyn BufRead + Send>,
 ) -> anyhow::Result<Box<dyn Read + Send>> {
-    // Read 30 bytes Local File Header
     let mut header = [0u8; 30];
     reader.read_exact(&mut header)?;
+    let field = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
+    let compressed_size = u64::from(field(18)) | u64::from(field(20)) << 16;
+    let names_len = u64::from(field(26)) + u64::from(field(28));
+    io::copy(&mut reader.by_ref().take(names_len), &mut io::sink())?;
 
-    // Parse fields
-    // Signature (0-3) should be 50 4b 03 04, detected by caller
-    let flags = u16::from_le_bytes([header[6], header[7]]);
-    let compression = u16::from_le_bytes([header[8], header[9]]);
-    let compressed_size =
-        u32::from_le_bytes([header[18], header[19], header[20], header[21]]) as u64;
-    // let uncompressed_size = u32::from_le_bytes([header[22], header[23], header[24], header[25]]);
-    let name_len = u16::from_le_bytes([header[26], header[27]]) as usize;
-    let extra_len = u16::from_le_bytes([header[28], header[29]]) as usize;
-
-    // Skip filename and extra field
-    // We must read and discard since we can't seek
-    if name_len > 0 {
-        io::copy(&mut reader.by_ref().take(name_len as u64), &mut io::sink())?;
-    }
-    if extra_len > 0 {
-        io::copy(&mut reader.by_ref().take(extra_len as u64), &mut io::sink())?;
-    }
-
-    match compression {
-        8 => {
-            // Deflate
-            // DeflateDecoder reads until end of deflate block.
-            // It consumes the compressed data from `reader`.
-            Ok(Box::new(DeflateDecoder::new(reader)))
+    match field(8) {
+        8 => Ok(Box::new(DeflateDecoder::new(reader))),
+        // Uncompressed data has no mark at its end, so its size has to be here: not in a data
+        // descriptor behind it (bit 3), nor in a ZIP64 field.
+        0 if field(6) & 0x0008 != 0 || compressed_size == u64::from(u32::MAX) => {
+            anyhow::bail!("this ZIP file does not say how long its data is; unpack it first")
         }
-        0 => {
-            // Uncompressed data has no mark at its end, so its size has to be here: not in a
-            // data descriptor behind it (bit 3), nor in a ZIP64 field.
-            if (flags & 0x0008) != 0 || compressed_size == u64::from(u32::MAX) {
-                anyhow::bail!("this ZIP file does not say how long its data is; unpack it first");
-            }
-            Ok(Box::new(StoredEntry {
-                reader,
-                remaining: compressed_size,
-            }))
-        }
-        _ => {
-            anyhow::bail!("Unsupported ZIP compression method: {}", compression);
-        }
+        0 => Ok(Box::new(StoredEntry {
+            reader,
+            remaining: compressed_size,
+        })),
+        other => anyhow::bail!("Unsupported ZIP compression method: {other}"),
     }
 }

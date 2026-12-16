@@ -36,7 +36,8 @@ jobs:
       - name: Compare the archives with the ones that install.sh asks for
         run: |
           (cd artifacts && sha256sum */*)
-          grep -oP 'TARGET_ASSET="\K[^"]+' install.sh | sort > wanted
+          sed -nE 's/.* asset=([a-z]+-[a-z0-9]+).*/convert_genome-\1/p' install.sh |
+            sed -E '/windows/s/$/.zip/; /windows/!s/$/.tar.gz/' | sort > wanted
           ls artifacts/* | grep '^convert_genome' | sort > built
           [ "$(wc -l < wanted)" = 6 ]
           diff wanted built

@@ -110,28 +110,13 @@ fn write_reference_with_base(dir: &TempDir, base: char, len: usize) -> Result<Pa
 
 fn base_config(input: PathBuf, reference: PathBuf, output: PathBuf) -> ConversionConfig {
     ConversionConfig {
-        input: input.clone(),
-        input_format: convert_genome::input::InputFormat::Dtc,
-        input_origin: input.to_string_lossy().to_string(),
-        reference_fasta: Some(reference.clone()),
-        reference_origin: Some(reference.to_string_lossy().to_string()),
-        reference_fai: None,
-        reference_fai_origin: None,
-        output,
-        output_dir: None,
-        output_format: convert_genome::OutputFormat::Vcf,
-        sample_id: "SAMPLE".into(),
-        assembly: "GRCh38".into(),
-        include_reference_sites: true,
-        set_failed_calls_missing: false,
+        input_format: InputFormat::Dtc,
+        reference_fasta: Some(reference),
         sex: Some(convert_genome::cli::Sex::Female),
-        par_boundaries: None,
-        standardize: false,
-        panel: None,
-        input_build: None,
         min_emitted_variants: 0,
         min_build_confidence: 0.0,
         max_parse_error_ratio: 1.0,
+        ..ConversionConfig::new(input, output)
     }
 }
 
@@ -1186,6 +1171,36 @@ fn a_truncated_input_is_an_error_not_a_shorter_genome() -> Result<()> {
     Ok(())
 }
 
+/// Where a complete file has no record, the person is homozygous reference. A record that cannot be
+/// read must not turn into that.
+#[test]
+fn an_unreadable_record_in_a_complete_call_set_is_an_error() -> Result<()> {
+    let temp = TempDir::new()?;
+    let reference = write_reference_with_base(&temp, 'A', 2000)?;
+    let sites = [50, 100].map(|pos| format!("1\t{pos}\t.\tA\tG\t.\tPASS\t.\tGT\t0/0\n"));
+    let panel = write_panel(&temp, &sites.concat())?;
+    let quality = "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n";
+    let body = "1\t50\t.\tA\tG\t.\tPASS\t.\tGT:GQ\t0/1:40\n\
+1\t100\t.\tA\tG\t.\tPASS\t.\tGT:GQ\t1/1:35.7\n";
+    for meta in ["", "##pgsAbsentGenotypes=HomRef\n"] {
+        let input = write_sample_vcf(&temp, &format!("{meta}{quality}"), body)?;
+        let out = temp.child("out.vcf").path().to_path_buf();
+        let mut config = base_config(input, reference.clone(), out);
+        config.input_format = InputFormat::Vcf;
+        config.input_build = Some("GRCh38".into());
+        config.panel = Some(panel.clone());
+        let result = convert_dtc_file(config);
+        if meta.is_empty() {
+            let summary = result?;
+            assert_eq!((summary.parse_errors, summary.emitted_records), (1, 1));
+        } else {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("record 2 cannot be read"), "{error}");
+        }
+    }
+    Ok(())
+}
+
 /// A BCF reader takes an unexpected end for the end of the data where a record should start.
 #[test]
 fn a_bcf_cut_anywhere_is_an_error() -> Result<()> {
@@ -1235,8 +1250,10 @@ fn an_empty_list_does_not_speak_for_a_call_without_a_read() -> Result<()> {
             format!("1\t{pos}\t.\tA\tG,T\t.\t.\t.\tGT:DP:DS:GP\t0/0:0:{fields}\n")
         })
         .collect();
+    // noodles cannot write a BCF list that is a single missing value.
+    let in_full = body.replace(":.:", ":.,.:").replace(":.\n", ":.,.,.,.,.,.\n");
+    let bcf = as_bcf(&write_sample_vcf(&temp, meta, &in_full)?)?;
     let vcf = write_sample_vcf(&temp, meta, &body)?;
-    let bcf = as_bcf(&vcf)?;
     for (input, format) in [(vcf, InputFormat::Vcf), (bcf, InputFormat::Bcf)] {
         let out = temp.child("out.vcf").path().to_path_buf();
         let mut config = base_config(input, reference.clone(), out.clone());

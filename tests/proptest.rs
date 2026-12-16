@@ -4,7 +4,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use convert_genome::{conversion::format_genotype_for_tests, dtc, reference::ReferenceGenome};
+use convert_genome::{conversion::format_genotype, dtc, reference::ReferenceGenome};
 use proptest::prelude::*;
 use rayon::{ThreadPoolBuilder, prelude::*};
 
@@ -55,7 +55,7 @@ proptest! {
             }
         }
 
-        let formatted = format_genotype_for_tests(&parsed, reference_base, &alts)
+        let formatted = format_genotype(&parsed, reference_base, &alts)
             .expect("valid genotype formatting");
         prop_assert!(!formatted.is_empty());
         prop_assert!(formatted
@@ -73,7 +73,7 @@ proptest! {
         // We manually construct an invalid Base allele to test error handling
         let alleles = vec![DtcAllele::Base(invalid.to_string())];
         // The invalid base is not in REF and not in ALT (empty), so it should error
-        let result = format_genotype_for_tests(&alleles, reference_base, &[]);
+        let result = format_genotype(&alleles, reference_base, &[]);
         prop_assert!(result.is_err());
     }
 }

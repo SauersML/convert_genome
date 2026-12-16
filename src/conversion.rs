@@ -1,9 +1,9 @@
 use crate::changed_sites::{ChangedSites, REFCHANGED_KEY};
 use crate::cli::Sex;
 use crate::reference::{ParBoundaries, RCRS_LENGTH, UCSC_HG19_CHRM_LENGTH, canonical_key};
-use std::{fs, io, path::PathBuf};
+use std::{collections::HashSet, fs, io, path::PathBuf, sync::Arc};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use clap::ValueEnum;
 use noodles::bcf;
 use noodles::vcf::{
@@ -46,11 +46,13 @@ use crate::{
     panel_apply::{apply_panel, join_split_lines},
     plink::PlinkWriter,
     reference::{ReferenceError, ReferenceGenome},
-    report::BuildDetection,
+    report::{
+        BuildDetection, InputInfo, OutputInfo, PanelInfo, ReferenceInfo, RunReport, SampleInfo,
+        format_name, sex_name,
+    },
     source_ref::{InferredStrand, StrandInferenceError, canonical_build, load_source_reference},
     vcf_utils::remap_sample_genotypes,
 };
-use std::sync::Arc;
 
 /// Supported output formats for the converter.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
@@ -108,33 +110,48 @@ pub struct ConversionConfig {
     pub panel: Option<PathBuf>,
     /// Build of the input (e.g. "GRCh37", "GRCh38"), used as given. `None` detects it.
     pub input_build: Option<String>,
-    /// Clinical-safety floor: if the conversion emits fewer than this many
-    /// variant records, [`convert_dtc_file`] returns an `Err` instead of a
-    /// silent near-empty result. See the `DEFAULT_MIN_EMITTED_VARIANTS` const.
+    /// With fewer variant records than this, [`convert_dtc_file`] returns an error.
     pub min_emitted_variants: usize,
-    /// Clinical-safety floor: minimum auto-detected build confidence (0..=1)
-    /// required to proceed without an explicit `--input-build`. See the
-    /// default const of the same name for the rationale.
+    /// The confidence, from 0 to 1, that a detected build needs.
     pub min_build_confidence: f64,
-    /// Clinical-safety ceiling: maximum fraction of input lines that may fail
-    /// to parse before the conversion is rejected. See the default const of
-    /// the same name for the rationale.
+    /// The share of input lines that may be unreadable.
     pub max_parse_error_ratio: f64,
+}
+
+impl ConversionConfig {
+    /// A conversion to a GRCh38 VCF that detects the input's format, build and sex, with the
+    /// defaults of the command line.
+    pub fn new(input: PathBuf, output: PathBuf) -> Self {
+        Self {
+            input_format: crate::input::InputFormat::Auto,
+            input_origin: input.display().to_string(),
+            input,
+            reference_fasta: None,
+            reference_origin: None,
+            reference_fai: None,
+            reference_fai_origin: None,
+            output,
+            output_dir: None,
+            output_format: OutputFormat::Vcf,
+            sample_id: "sample".to_string(),
+            assembly: "GRCh38".to_string(),
+            include_reference_sites: true,
+            set_failed_calls_missing: false,
+            sex: None,
+            par_boundaries: ParBoundaries::new("GRCh38"),
+            standardize: false,
+            panel: None,
+            input_build: None,
+            min_emitted_variants: DEFAULT_MIN_EMITTED_VARIANTS,
+            min_build_confidence: DEFAULT_MIN_BUILD_CONFIDENCE,
+            max_parse_error_ratio: DEFAULT_MAX_PARSE_ERROR_RATIO,
+        }
+    }
 }
 
 /// Errors raised while converting an individual record.
 #[derive(Debug, Error)]
 pub enum RecordConversionError {
-    #[error("unknown contig {chromosome}")]
-    UnknownContig { chromosome: String },
-    #[error("missing genotype call at {chromosome}:{position}")]
-    MissingGenotype { chromosome: String, position: u64 },
-    #[error("invalid genotype '{genotype}' at {chromosome}:{position}")]
-    InvalidGenotype {
-        chromosome: String,
-        position: u64,
-        genotype: String,
-    },
     #[error("reference lookup failed for {chromosome}:{position}: {source}")]
     Reference {
         chromosome: String,
@@ -142,8 +159,6 @@ pub enum RecordConversionError {
         #[source]
         source: ReferenceError,
     },
-    #[error("failed to set genomic position: {0}")]
-    Position(#[from] noodles::core::position::TryFromIntError),
 }
 
 trait VariantWriter {
@@ -190,10 +205,7 @@ pub fn prescan_dtc_records(
     if matches!(format, crate::input::InputFormat::GenomeStudio) {
         let gs_reader = crate::genomestudio::Reader::new(reader)
             .map_err(|e| anyhow!("failed to read GenomeStudio Final Report: {e}"))?;
-        // convert_genome emits a single sample. A Final Report covering several
-        // samples is converted for its FIRST Sample ID only; warn loudly so the
-        // caller isn't surprised by missing samples.
-        if let Some(n) = gs_reader.metadata().num_samples
+        if let Some(n) = gs_reader.num_samples()
             && n > 1
         {
             tracing::warn!(
@@ -211,22 +223,11 @@ pub fn prescan_dtc_records(
 fn collect_records<E: ReadError>(
     results: impl Iterator<Item = Result<dtc::Record, E>>,
 ) -> Result<Vec<dtc::Record>> {
-    let limit = crate::input::get_max_records_limit().unwrap_or(usize::MAX);
-    let mut records = Vec::new();
-    for result in results {
-        if records.len() >= limit {
-            break;
-        }
-        match result {
-            Ok(record) => records.push(record),
-            Err(e) if e.is_read_failure() => {
-                return Err(anyhow::Error::new(e).context("the input could not be read to its end"));
-            }
-            // The conversion pass warns about malformed lines and counts them.
-            Err(e) => tracing::debug!(error = %e, "malformed input line"),
-        }
-    }
-    Ok(records)
+    results
+        // The conversion pass warns about malformed lines and counts them.
+        .filter(|result| !matches!(result, Err(e) if !e.is_read_failure()))
+        .collect::<Result<_, _>>()
+        .context("the input could not be read to its end")
 }
 
 /// Build a [`crate::input::DtcSource`] for a DTC-like input (plain DTC text or a
@@ -495,7 +496,7 @@ fn mitochondrion_length(input_header: Option<&vcf::Header>, source_build: &str) 
 }
 
 /// Convert the provided input file into VCF, BCF, or PLINK.
-pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
+pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummary> {
     tracing::info!(
         input_format = ?config.input_format,
         output_format = ?config.output_format,
@@ -508,12 +509,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         "starting conversion",
     );
 
-    // Resolve `Auto` to a concrete format up front. The CLI already does this
-    // before calling us, but library callers may pass `Auto`; resolving it once
-    // here means every downstream decision — reference requirement, build/sex/
-    // strand inference, FORMAT-field declaration (header) and emission
-    // (DtcSource) — sees the real format and stays consistent.
-    let mut config = config;
+    // The reference, the inferences, the header and the source all depend on the format.
     if matches!(config.input_format, crate::input::InputFormat::Auto) {
         config.input_format = crate::input::InputFormat::detect(&config.input);
         tracing::info!(detected = ?config.input_format, "resolved Auto input format");
@@ -728,23 +724,8 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         }
     }
 
-    // Build and write the run report
-    let panel_info = padded_panel.as_ref().map(|p| {
-        let panel = p.lock();
-        crate::report::PanelInfo {
-            path: config
-                .panel
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            total_sites: panel.total_site_count(),
-            modified_sites: panel.modified_site_count(),
-            novel_sites: panel.novel_site_count(),
-        }
-    });
-
-    let panel_qc = padded_panel.as_ref().map(|p| p.lock().qc.clone());
-    if let Some(qc) = &panel_qc {
+    let panel = padded_panel.as_ref().map(|panel| panel.lock());
+    if let Some(qc) = panel.as_ref().map(|panel| &panel.qc) {
         tracing::info!(
             snv_match = qc.snv_match,
             flip_resolved = qc.snv_flip_resolved,
@@ -760,31 +741,49 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         );
     }
 
-    let report_builder = crate::report::RunReportBuilder {
-        input_path: config.input.display().to_string(),
-        input_format: Some(config.input_format),
-        input_origin: config.input_origin.clone(),
-        output_path: config.output.display().to_string(),
-        output_format: Some(config.output_format),
-        reference_path: config
-            .reference_fasta
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default(),
-        reference_origin: config.reference_origin.clone().unwrap_or_default(),
-        assembly: config.assembly.clone(),
-        standardize: config.standardize,
-        panel: panel_info,
-        sample_id: config.sample_id.clone(),
-        sex: config.sex,
-        sex_inferred,
-        sex_confidence: sex_evidence.as_ref().and_then(|e| e.composite_sex_index),
-        sex_y_genome_density: sex_evidence.as_ref().and_then(|e| e.y_genome_density),
-        sex_x_autosome_het_ratio: sex_evidence.as_ref().and_then(|e| e.x_autosome_het_ratio),
-        build_detection,
-        panel_qc,
+    let path_text = |path: &Option<PathBuf>| {
+        path.as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default()
     };
-    let report = report_builder.build(&summary);
+    let report = RunReport {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        timestamp: OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| "unknown".to_string()),
+        input: InputInfo {
+            path: config.input.display().to_string(),
+            format: format_name(config.input_format),
+            origin: config.input_origin.clone(),
+        },
+        output: OutputInfo {
+            path: config.output.display().to_string(),
+            format: format_name(config.output_format),
+        },
+        reference: ReferenceInfo {
+            path: path_text(&config.reference_fasta),
+            origin: config.reference_origin.clone().unwrap_or_default(),
+            assembly: config.assembly.clone(),
+        },
+        standardize: config.standardize,
+        panel: panel.as_ref().map(|panel| PanelInfo {
+            path: path_text(&config.panel),
+            total_sites: panel.total_site_count(),
+            modified_sites: panel.modified_site_count(),
+            novel_sites: panel.novel_site_count(),
+        }),
+        sample: SampleInfo {
+            id: config.sample_id.clone(),
+            sex: sex_name(config.sex),
+            sex_inferred,
+            sex_confidence: sex_evidence.as_ref().and_then(|e| e.composite_sex_index),
+            y_genome_density: sex_evidence.as_ref().and_then(|e| e.y_genome_density),
+            x_autosome_het_ratio: sex_evidence.as_ref().and_then(|e| e.x_autosome_het_ratio),
+        },
+        build_detection,
+        statistics: summary.clone(),
+        panel_qc: panel.as_ref().map(|panel| panel.qc.clone()),
+    };
     if let Err(e) = report.write(&config.output) {
         tracing::warn!("Failed to write run report: {}", e);
     }
@@ -794,26 +793,12 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
     Ok(summary)
 }
 
-/// Fail loud (return `Err`, i.e. nonzero exit) when a conversion produced output
-/// that should not be trusted by a downstream clinical scorer.
-///
-/// Without these gates a malformed, empty, or wrong-build input exits `0` with
-/// an empty / sparse / mis-parsed result, so garbage can silently flow into
-/// clinical scoring with no error signal. Each gate is tunable via a CLI flag
-/// (never an env var, per repo convention) and has a defensible default.
-///
-/// The gates fire in order of how diagnostic they are:
-/// 1. **Parse-error ratio** — most of the input could not be parsed, so the
-///    file is almost certainly the wrong format (binary data, a non-genome CSV
-///    read as DTC, etc.).
-/// 2. **Minimum emitted variants** — a real genome/array yields tens of
-///    thousands of variant sites; a handful (or zero) means empty/malformed
-///    input or a mis-detected format.
+/// Refuse output that a scorer should not trust: most lines could not be read, so the input is
+/// probably in another format, or far fewer variants came out than a genome or an array holds.
 fn enforce_clinical_safety_gates(
     config: &ConversionConfig,
     summary: &ConversionSummary,
 ) -> Result<()> {
-    // Gate 1: parse-error ratio.
     let considered = summary.total_records + summary.parse_errors;
     if considered > 0 {
         let parse_error_ratio = summary.parse_errors as f64 / considered as f64;
@@ -831,7 +816,6 @@ fn enforce_clinical_safety_gates(
         }
     }
 
-    // Gate 2: minimum emitted variant records.
     if summary.variant_records < config.min_emitted_variants {
         return Err(anyhow!(
             "emitted {} variant records, below the minimum of {} — input appears \
@@ -892,7 +876,7 @@ fn prepare_record(
     mut record: RecordBuf,
     ctx: &ProcessingContext,
     summary: &mut crate::ConversionSummary,
-    warned_unknown_chroms: &mut std::collections::HashSet<String>,
+    warned_unknown_chroms: &mut HashSet<String>,
 ) -> Option<RecordBuf> {
     // First, because a gVCF block passes its genotype on to the panel sites inside it.
     if ctx.config.set_failed_calls_missing && failed_filters(&record).next().is_some() {
@@ -922,10 +906,8 @@ fn prepare_record(
     let record = if ctx.config.standardize {
         match standardize_record(
             &record,
-            // Guaranteed Some: process_records bails up front when
-            // standardize is set without a reference.
             ctx.reference
-                .expect("reference presence is enforced up front in process_records"),
+                .expect("a reference is opened whenever records are standardized"),
             ctx.config,
             summary,
             warned_unknown_chroms,
@@ -975,14 +957,13 @@ fn finish_record(
         return None;
     }
 
-    normalize_record(&mut final_record);
-    let mut failed = failed_filters(&final_record).peekable();
-    if failed.peek().is_some() {
-        summary.failed_filter_records += 1;
-    }
-    for filter in failed {
+    let mut has_failed = false;
+    for filter in failed_filters(&final_record) {
+        has_failed = true;
         *summary.failed_filters.entry(filter.clone()).or_default() += 1;
     }
+    summary.failed_filter_records += usize::from(has_failed);
+    normalize_record(&mut final_record);
     if ctx.is_lifted && final_record.info().get(REFCHANGED_KEY).is_some() {
         summary.changed_reference_records += 1;
     } else {
@@ -991,12 +972,7 @@ fn finish_record(
     Some(final_record)
 }
 
-/// Upper bound on the number of raw input records pulled into RAM at once for
-/// a parallel transform batch. This — together with the external sorter's
-/// `RECORDBUF_CHUNK_SIZE` spill threshold — caps live `RecordBuf` residency to
-/// a constant independent of genome size, so a dense WGS genome (~4M variants)
-/// no longer materializes wholesale in RAM. Tuned so each rayon worker still
-/// gets a meaty slice while keeping peak memory modest.
+/// Records in memory at once in a parallel run, besides those the sorter holds.
 const TRANSFORM_BATCH_SIZE: usize = 16_384;
 
 /// A source reports malformed input in the summary, so an error from it means records are gone.
@@ -1012,98 +988,58 @@ where
     S: VariantSource,
     W: VariantWriter,
 {
-    let mut warned_unknown_chroms = std::collections::HashSet::new();
-
-    // Standardization polarizes alleles against the reference, so it cannot run
-    // without one. This is a configuration invariant (liftover, for instance,
-    // forces standardize=true and is expected to have loaded a target
-    // reference). Fail fast with an actionable message here rather than letting
-    // `prepare_record` panic once per record deep inside the hot loop.
-    if ctx.config.standardize && ctx.reference.is_none() {
-        bail!(
-            "standardization is enabled but no reference genome is loaded; cannot \
-             polarize alleles. If liftover was requested, the target-build reference \
-             failed to load — supply it explicitly with --reference."
-        );
-    }
-
-    let mut sorter = if ctx.needs_sort {
-        let order = if let Some(reference) = ctx.reference {
-            RecordOrder::from_reference(reference)
-        } else {
-            RecordOrder::Natural
-        };
+    let mut sorter = ctx.needs_sort.then(|| {
+        let order = ctx
+            .reference
+            .map_or(RecordOrder::Natural, RecordOrder::from_reference);
         let format = match ctx.config.output_format {
             OutputFormat::Bcf => SortFormat::Bcf,
             OutputFormat::Vcf | OutputFormat::Plink => SortFormat::Vcf,
         };
-        Some(RecordExternalSorter::new(ctx.header.clone(), format, order))
-    } else {
-        None
+        RecordExternalSorter::new(ctx.header.clone(), format, order)
+    });
+    // Records only depend on each other through what the panel collects, and the sorter restores
+    // the order that a parallel run loses.
+    let parallel = rayon::current_num_threads() > 1
+        && ctx.panel.is_none()
+        && sorter.is_some()
+        && !matches!(ctx.config.output_format, OutputFormat::Bcf);
+    let mut emit = |record: RecordBuf| match &mut sorter {
+        Some(sorter) => sorter
+            .push(record)
+            .context("failed to spill sorted records"),
+        None => writer
+            .write_variant(ctx.header, &record)
+            .context("failed to write variant record"),
     };
 
-    // Transform records in parallel batches only when it is provably
-    // order-independent: no panel (the panel path mutates shared state whose
-    // mutation order is load-bearing) and a sorter is active (so the external
-    // sort re-establishes emitted order regardless of transform order).
-    // Otherwise transform serially in stream order. Either way memory stays
-    // bounded — the sorter spills to disk every RECORDBUF_CHUNK_SIZE records,
-    // and at most TRANSFORM_BATCH_SIZE raw records are held in RAM at a time.
-    let parallel_transform =
-        should_parallelize(ctx.config) && ctx.panel.is_none() && sorter.is_some();
-
-    if parallel_transform {
-        let mut batch: Vec<RecordBuf> = Vec::with_capacity(TRANSFORM_BATCH_SIZE);
+    if parallel {
         loop {
-            batch.clear();
-            let mut exhausted = false;
-            while batch.len() < TRANSFORM_BATCH_SIZE {
-                match source.next_variant(summary) {
-                    Some(record) => batch.push(record.context(LOST_RECORDS)?),
-                    None => {
-                        exhausted = true;
-                        break;
-                    }
-                }
-            }
-
-            if !batch.is_empty() {
-                // Transform the batch in parallel; each record carries its own
-                // summary delta and warned-chrom set so the merge below is
-                // deterministic in input order (byte-identical to serial).
-                let transformed: Vec<(
-                    Option<RecordBuf>,
-                    crate::ConversionSummary,
-                    std::collections::HashSet<String>,
-                )> = batch
-                    .par_drain(..)
-                    .map(|record| {
-                        let mut local_summary = crate::ConversionSummary::default();
-                        let mut local_warned = std::collections::HashSet::new();
-                        let out =
-                            prepare_record(record, &ctx, &mut local_summary, &mut local_warned)
-                                .and_then(|record| finish_record(record, &ctx, &mut local_summary));
-                        (out, local_summary, local_warned)
-                    })
-                    .collect();
-
-                let sorter = sorter.as_mut().expect("sorter present for parallel path");
-                for (final_record, delta, warned) in transformed {
-                    merge_summary(summary, &delta);
-                    warned_unknown_chroms.extend(warned);
-                    if let Some(final_record) = final_record {
-                        sorter
-                            .push(final_record)
-                            .context("failed to spill sorted records")?;
-                    }
-                }
-            }
-
-            if exhausted {
+            let batch: Vec<RecordBuf> = std::iter::from_fn(|| source.next_variant(summary))
+                .take(TRANSFORM_BATCH_SIZE)
+                .collect::<io::Result<_>>()
+                .context(LOST_RECORDS)?;
+            if batch.is_empty() {
                 break;
+            }
+            let transformed: Vec<_> = batch
+                .into_par_iter()
+                .map(|record| {
+                    let mut counts = crate::ConversionSummary::default();
+                    let record = prepare_record(record, &ctx, &mut counts, &mut HashSet::new())
+                        .and_then(|record| finish_record(record, &ctx, &mut counts));
+                    (record, counts)
+                })
+                .collect();
+            for (record, counts) in transformed {
+                merge_summary(summary, &counts);
+                if let Some(record) = record {
+                    emit(record)?;
+                }
             }
         }
     } else {
+        let mut warned_unknown_chroms = HashSet::new();
         // The panel sees all records of a position at once.
         let mut position: Vec<RecordBuf> = Vec::new();
         loop {
@@ -1118,17 +1054,8 @@ where
             });
             if is_end || (next.is_some() && !is_same) {
                 for record in place_on_panel(std::mem::take(&mut position), &ctx) {
-                    let Some(final_record) = finish_record(record, &ctx, summary) else {
-                        continue;
-                    };
-                    if let Some(sorter) = sorter.as_mut() {
-                        sorter
-                            .push(final_record)
-                            .context("failed to spill sorted records")?;
-                    } else {
-                        writer
-                            .write_variant(ctx.header, &final_record)
-                            .context("failed to write variant record")?;
+                    if let Some(record) = finish_record(record, &ctx, summary) {
+                        emit(record)?;
                     }
                 }
             }
@@ -1140,28 +1067,24 @@ where
     }
 
     if ctx.input_qc.covers_absent_sites()
-        && let (Some(panel), Some(sorter)) = (ctx.panel, sorter.as_mut())
+        && let Some(panel) = ctx.panel
     {
-        let (absent_hom_ref, reference) = (ctx.input_qc.absent_hom_ref, ctx.reference);
-        let fill = |record| {
-            summary.record_emission(true);
-            sorter
-                .push(record)
-                .context("failed to spill filled panel records")
-        };
         crate::panel_apply::fill_absent_panel_records(
             &mut panel.lock(),
-            absent_hom_ref,
-            reference,
-            fill,
+            ctx.input_qc.absent_hom_ref,
+            ctx.reference,
+            |record| {
+                summary.record_emission(true);
+                emit(record)
+            },
         )?;
     }
 
     if let Some(sorter) = sorter {
-        let mut sorted_records = sorter
+        let sorted = sorter
             .finish()
             .context("failed to finalize external sorter")?;
-        while let Some(record) = sorted_records.next() {
+        for record in sorted {
             let mut record = record.context("failed to read sorted spill record")?;
             normalize_record(&mut record);
             writer
@@ -1169,7 +1092,6 @@ where
                 .context("failed to write variant record")?;
         }
     }
-
     Ok(())
 }
 
@@ -1198,88 +1120,45 @@ fn merge_summary(into: &mut crate::ConversionSummary, delta: &crate::ConversionS
     into.liftover_contig_missing += delta.liftover_contig_missing;
 }
 
-/// Returns true if the parallel code path should be used.
-fn should_parallelize(config: &ConversionConfig) -> bool {
-    if rayon::current_num_threads() <= 1 {
-        return false;
-    }
-    if std::env::var("CONVERT_GENOME_FORCE_SERIAL").ok().as_deref() == Some("1") {
-        return false;
-    }
-    matches!(
-        config.output_format,
-        OutputFormat::Plink | OutputFormat::Vcf
-    )
-}
-
-/// Normalizes and standardizes RecordBuf fields for VCF/BCF compatibility.
-/// Handles empty string normalization, genotype string conversion, and enforces
-/// correct data types for reserved keys like MQ (RMS mapping quality).
+/// Give a record the types and missing values that VCF 4.5 and BCF writers accept.
 fn normalize_record(record: &mut RecordBuf) {
-    // 1. Standardize INFO fields.
-    // Site-level MQ must be a Float in VCF 4.3+. If input data provides it as
-    // an Integer, we cast it to prevent writer definition mismatches.
     use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
-    if let Some(value_opt) = record.info_mut().get_mut("MQ") {
-        if let Some(InfoValue::Integer(n)) = value_opt {
-            *value_opt = Some(InfoValue::Float(*n as f32));
-        }
+    // A site's MQ is a Float since VCF 4.3; a sample's, below, is an Integer.
+    if let Some(Some(quality)) = record.info_mut().get_mut("MQ")
+        && let InfoValue::Integer(n) = quality
+    {
+        *quality = InfoValue::Float(*n as f32);
     }
 
-    // 2. Standardize Sample (FORMAT) values.
     let keys = record.samples().keys().clone();
-    let keys_len = keys.as_ref().len();
-    if keys_len == 0 {
+    let names = keys.as_ref();
+    if names.is_empty() {
         return;
     }
-
-    let mut needs_fix = false;
-    let mut new_values = Vec::new();
-
-    for sample in record.samples().values() {
-        let values = sample.values();
-        if values.len() != keys_len {
-            needs_fix = true;
+    let mut samples: Vec<Vec<Option<Value>>> = record
+        .samples()
+        .values()
+        .map(|sample| {
+            let field =
+                |(i, name): (usize, &String)| match sample.values().get(i).cloned().flatten()? {
+                    Value::String(text) if text.is_empty() => None,
+                    Value::Genotype(genotype) => Some(Value::String(genotype_to_string(&genotype))),
+                    Value::Float(quality) if name == "MQ" => Some(Value::Integer(quality as i32)),
+                    value => Some(value),
+                };
+            names.iter().enumerate().map(field).collect()
+        })
+        .collect();
+    if samples.is_empty() {
+        samples.push(vec![None; names.len()]);
+    }
+    if let Some(gt) = keys.as_ref().get_index_of(format_key::GENOTYPE) {
+        for sample in &mut samples {
+            // A BCF writer refuses an absent genotype.
+            sample[gt].get_or_insert_with(|| Value::String(".".to_string()));
         }
-
-        let mut filled = Vec::with_capacity(keys_len);
-        for idx in 0..keys_len {
-            let value = values.get(idx).cloned().unwrap_or(None);
-            let key_name = keys
-                .as_ref()
-                .get_index(idx)
-                .map(|s| s.as_str())
-                .unwrap_or("");
-
-            let cleaned = match value {
-                Some(Value::String(ref s)) if s.is_empty() => {
-                    needs_fix = true;
-                    None
-                }
-                Some(Value::Genotype(ref gt)) => {
-                    needs_fix = true;
-                    Some(Value::String(genotype_to_string(gt)))
-                }
-                // Ensure sample-level MQ is an Integer as per VCF 4.5 specifications.
-                Some(Value::Float(f)) if key_name == "MQ" => {
-                    needs_fix = true;
-                    Some(Value::Integer(f as i32))
-                }
-                other => other,
-            };
-            filled.push(cleaned);
-        }
-        new_values.push(filled);
     }
-
-    if new_values.is_empty() {
-        needs_fix = true;
-        new_values.push(vec![None; keys_len]);
-    }
-
-    if needs_fix {
-        *record.samples_mut() = Samples::new(keys, new_values);
-    }
+    *record.samples_mut() = Samples::new(keys, samples);
 }
 
 /// The filters that the record failed.
@@ -1292,52 +1171,51 @@ pub(crate) fn failed_filters(record: &RecordBuf) -> impl Iterator<Item = &String
 /// same.
 fn set_genotypes_missing(record: &mut RecordBuf, chosen: impl Fn(&[Option<Value>]) -> bool) {
     let keys = record.samples().keys().clone();
-    let samples: Vec<Vec<_>> = record
+    let without_call = |(name, value): (&String, &Option<Value>)| match (name.as_str(), value) {
+        ("DS" | "HDS" | "GP", _) => None,
+        (format_key::GENOTYPE, Some(Value::Genotype(genotype))) => {
+            Some(missing_like(&genotype_to_string(genotype)))
+        }
+        (format_key::GENOTYPE, Some(Value::String(genotype))) => Some(missing_like(genotype)),
+        _ => value.clone(),
+    };
+    let samples = record
         .samples()
         .values()
         .map(|sample| {
-            let is_chosen = chosen(sample.values());
+            if !chosen(sample.values()) {
+                return sample.values().to_vec();
+            }
             let fields = keys.as_ref().iter().zip(sample.values());
-            fields
-                .map(|(key, value)| match (key.as_str(), value) {
-                    _ if !is_chosen => value.clone(),
-                    ("DS" | "HDS" | "GP", _) => None,
-                    (format_key::GENOTYPE, Some(Value::Genotype(genotype))) => {
-                        Some(missing_like(&genotype_to_string(genotype)))
-                    }
-                    (format_key::GENOTYPE, Some(Value::String(genotype))) => {
-                        Some(missing_like(genotype))
-                    }
-                    _ => value.clone(),
-                })
-                .collect()
+            fields.map(without_call).collect()
         })
         .collect();
     *record.samples_mut() = Samples::new(keys, samples);
 }
 
-/// Set reference calls with a depth of 0 to missing, and say whether there were any. A joint call
-/// has them where only other people had reads. A call with a dosage or probabilities of its own
-/// was imputed, and stays.
+/// Set reference calls without data to missing, and say whether there were any. They have a depth
+/// of 0, as in a joint call where only other people had reads. A dosage or probabilities of its own
+/// protect such a call, because it was imputed. Probabilities that are all 0 mean no data too.
 pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) -> bool {
     let keys = record.samples().keys().as_ref();
     let index = |name: &str| keys.get_index_of(name);
-    let (Some(genotype), Some(depth)) = (index(format_key::GENOTYPE), index("DP")) else {
+    let Some(genotype) = index(format_key::GENOTYPE) else {
         return false;
     };
-    let imputed = [index("DS"), index("GP")];
+    let [depth, dosage, probabilities] = ["DP", "DS", "GP"].map(index);
     let is_without_reads = |sample: &[Option<Value>]| {
-        let field = |index: usize| sample.get(index).and_then(Option::as_ref);
-        let is_reference = match field(genotype) {
+        let field = |index: Option<usize>| sample.get(index?).and_then(Option::as_ref);
+        let is_reference = match field(Some(genotype)) {
             Some(Value::Genotype(call)) => {
                 let mut alleles = call.as_ref().iter();
                 alleles.all(|allele| allele.position() == Some(0))
             }
             _ => false,
         };
-        is_reference
-            && matches!(field(depth), Some(Value::Integer(0)))
-            && !imputed.iter().flatten().any(|&index| field(index).is_some_and(has_a_value))
+        let has_no_reads = field(depth).is_some_and(is_zero);
+        let is_imputed = [dosage, probabilities].map(field).into_iter().flatten().any(has_a_value);
+        let is_all_zero = field(probabilities).is_some_and(is_zero);
+        is_reference && (is_all_zero || (has_no_reads && !is_imputed))
     };
     let is_affected = {
         let mut samples = record.samples().values();
@@ -1349,24 +1227,43 @@ pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) -> bool {
     is_affected
 }
 
-/// Whether a field has at least one value: a list such as `.,.` has none.
-fn has_a_value(field: &Value) -> bool {
+/// The numbers in a field, whose type is what the header says. It is text if the header does not
+/// declare the field.
+fn numbers(field: &Value) -> Vec<Option<f32>> {
+    let from_text = |text: &str| text.parse::<f32>().ok();
     match field {
-        Value::Array(Array::Float(values)) => values.iter().any(Option::is_some),
-        Value::Array(Array::Integer(values)) => values.iter().any(Option::is_some),
-        Value::String(text) => text.chars().any(|c| !matches!(c, '.' | ',')),
-        _ => true,
+        Value::Integer(number) => vec![Some(*number as f32)],
+        Value::Float(number) => vec![Some(*number)],
+        Value::Character(text) => vec![from_text(&text.to_string())],
+        Value::String(text) => text.split(',').map(from_text).collect(),
+        Value::Array(Array::Integer(values)) => {
+            values.iter().map(|value| value.map(|number| number as f32)).collect()
+        }
+        Value::Array(Array::Float(values)) => values.clone(),
+        Value::Array(Array::String(values)) => {
+            values.iter().map(|value| value.as_deref().and_then(from_text)).collect()
+        }
+        _ => Vec::new(),
     }
 }
 
-/// `genotype` with `.` for every allele.
+/// Whether a field is 0, or a list of only zeros.
+pub(crate) fn is_zero(field: &Value) -> bool {
+    let numbers = numbers(field);
+    !numbers.is_empty() && numbers.iter().all(|number| *number == Some(0.0))
+}
+
+/// Whether a field has at least one number: a list such as `.,.` has none.
+fn has_a_value(field: &Value) -> bool {
+    numbers(field).iter().any(Option::is_some)
+}
+
+/// `0|12` as `.|.`
 fn missing_like(genotype: &str) -> Value {
-    let alleles = genotype.split_inclusive(['/', '|']);
-    let missing = alleles.map(|allele| match allele.chars().next_back() {
-        Some(separator @ ('/' | '|')) => format!(".{separator}"),
-        _ => ".".to_string(),
-    });
-    Value::String(missing.collect())
+    let separators = genotype.chars().filter(|c| matches!(c, '/' | '|'));
+    Value::String(separators.fold(".".to_string(), |text, separator| {
+        format!("{text}{separator}.")
+    }))
 }
 
 fn genotype_to_string(
@@ -1394,56 +1291,34 @@ fn genotype_to_string(
     out
 }
 
+/// The GT string of `alleles`, or the first of them that is neither REF nor one of `alt_bases`.
 pub fn format_genotype(
     alleles: &[DtcAllele],
     reference_base: char,
     alt_bases: &[String],
 ) -> Result<String, String> {
     if alleles.is_empty() {
-        return Err(String::from(""));
+        return Err(String::new());
     }
-
     let codes: Vec<String> = alleles
         .iter()
-        .map(|allele| match allele {
-            DtcAllele::Missing => Ok(String::from(".")),
-            DtcAllele::Base(base) => {
-                if base == &reference_base.to_string() {
-                    Ok(String::from("0"))
-                } else if let Some((index, _)) =
-                    alt_bases.iter().enumerate().find(|(_, alt)| *alt == base)
-                {
-                    Ok((index + 1).to_string())
-                } else {
-                    Err(base.clone())
+        .map(|allele| {
+            let name = match allele {
+                DtcAllele::Missing => return Ok(".".to_string()),
+                DtcAllele::Base(base) if *base == reference_base.to_string() => {
+                    return Ok("0".to_string());
                 }
-            }
-            DtcAllele::Deletion => {
-                if let Some((index, _)) =
-                    alt_bases.iter().enumerate().find(|(_, alt)| *alt == "DEL")
-                {
-                    Ok((index + 1).to_string())
-                } else {
-                    Err(String::from("DEL"))
-                }
-            }
-            DtcAllele::Insertion => {
-                if let Some((index, _)) =
-                    alt_bases.iter().enumerate().find(|(_, alt)| *alt == "INS")
-                {
-                    Ok((index + 1).to_string())
-                } else {
-                    Err(String::from("INS"))
-                }
+                DtcAllele::Base(base) => base.as_str(),
+                DtcAllele::Deletion => "DEL",
+                DtcAllele::Insertion => "INS",
+            };
+            match alt_bases.iter().position(|alt| alt == name) {
+                Some(index) => Ok((index + 1).to_string()),
+                None => Err(name.to_string()),
             }
         })
         .collect::<Result<_, _>>()?;
-
-    if codes.len() == 1 {
-        Ok(codes[0].clone())
-    } else {
-        Ok(codes.join("/"))
-    }
+    Ok(codes.join("/"))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1459,40 +1334,13 @@ pub fn determine_ploidy(
     sex: Sex,
     boundaries: Option<&ParBoundaries>,
 ) -> Ploidy {
-    let chrom_upper = chrom.to_ascii_uppercase();
-    let short_chrom = chrom_upper.strip_prefix("CHR").unwrap_or(&chrom_upper);
-
-    if short_chrom == "MT" || short_chrom == "M" {
-        return Ploidy::Haploid;
-    }
-
-    match (short_chrom, sex) {
-        (c, _) if c != "X" && c != "Y" => Ploidy::Diploid,
-        ("X", Sex::Female) => Ploidy::Diploid,
+    let upper = chrom.to_ascii_uppercase();
+    let name = upper.strip_prefix("CHR").unwrap_or(&upper);
+    match (name, sex) {
+        ("MT" | "M", _) | ("Y", Sex::Unknown) => Ploidy::Haploid,
         ("Y", Sex::Female) => Ploidy::Zero,
-        ("X", Sex::Unknown) => Ploidy::Diploid,
-        ("Y", Sex::Unknown) => Ploidy::Haploid,
-        ("Y", Sex::Male) => {
-            if let Some(b) = boundaries {
-                if b.is_par(short_chrom, pos) {
-                    Ploidy::Diploid
-                } else {
-                    Ploidy::Haploid
-                }
-            } else {
-                Ploidy::Haploid
-            }
-        }
-        ("X", Sex::Male) => {
-            if let Some(b) = boundaries {
-                if b.is_par(short_chrom, pos) {
-                    Ploidy::Diploid
-                } else {
-                    Ploidy::Haploid
-                }
-            } else {
-                Ploidy::Haploid
-            }
+        ("X" | "Y", Sex::Male) if !boundaries.is_some_and(|b| b.is_par(name, pos)) => {
+            Ploidy::Haploid
         }
         _ => Ploidy::Diploid,
     }
@@ -1509,210 +1357,121 @@ pub fn standardize_record(
     reference: &ReferenceGenome,
     config: &ConversionConfig,
     summary: &mut crate::ConversionSummary,
-    warned_unknown_chroms: &mut std::collections::HashSet<String>,
+    warned_unknown_chroms: &mut HashSet<String>,
 ) -> Result<Option<RecordBuf>, RecordConversionError> {
     use noodles::vcf::variant::record_buf::{AlternateBases, Ids};
 
     let chrom = record.reference_sequence_name();
-    let pos = record
-        .variant_start()
-        .map(|p| usize::from(p) as u64)
-        .unwrap_or(0);
-
-    // 1. Normalize chromosome name
-    let canonical_name = match reference.resolve_contig_name(chrom) {
-        Some(name) => name.to_string(),
-        None => {
-            summary.unknown_chromosomes += 1;
-            if warned_unknown_chroms.insert(chrom.to_string()) {
-                const WARN_LIMIT: usize = 5;
-                let unique = warned_unknown_chroms.len();
-                if unique <= WARN_LIMIT {
-                    tracing::warn!("chromosome not in reference: {}", chrom);
-                    if unique == WARN_LIMIT {
-                        tracing::warn!("additional unknown chromosomes will be suppressed");
-                    }
+    let Some(chrom) = reference.resolve_contig_name(chrom) else {
+        summary.unknown_chromosomes += 1;
+        if warned_unknown_chroms.insert(chrom.to_string()) {
+            const WARN_LIMIT: usize = 5;
+            let unique = warned_unknown_chroms.len();
+            if unique <= WARN_LIMIT {
+                tracing::warn!("chromosome not in reference: {}", chrom);
+                if unique == WARN_LIMIT {
+                    tracing::warn!("additional unknown chromosomes will be suppressed");
                 }
             }
-            return Ok(None);
         }
+        return Ok(None);
     };
-
-    // 2. Get reference base at this position
-    let ref_base = match reference.base(&canonical_name, pos) {
-        Ok(base) => base.to_ascii_uppercase(),
-        Err(e) => {
-            tracing::warn!(
-                "reference lookup failed at {}:{}: {}",
-                canonical_name,
-                pos,
-                e
-            );
+    let pos = record.variant_start().map_or(0, usize::from) as u64;
+    let reference_base = match reference.base(chrom, pos) {
+        Ok(base) => base.to_string(),
+        Err(source) => {
+            tracing::warn!("reference lookup failed at {chrom}:{pos}: {source}");
             return Err(RecordConversionError::Reference {
-                chromosome: canonical_name,
+                chromosome: chrom.to_string(),
                 position: pos,
-                source: e,
+                source,
             });
         }
     };
 
-    let input_ref = record.reference_bases().to_uppercase();
-    let ref_base_str = ref_base.to_string();
-
-    // 3. Check if allele polarization is needed
-    let (final_ref, final_alts, needs_remap) = if input_ref.len() == 1 && input_ref != ref_base_str
-    {
-        // Single-base REF doesn't match reference - need to polarize
-        let alt_bases: Vec<String> = record
-            .alternate_bases()
-            .as_ref()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-
+    let mut ref_bases = record.reference_bases().to_uppercase();
+    let mut alts = record.alternate_bases().as_ref().to_vec();
+    let mut samples = record.samples().clone();
+    if ref_bases.len() == 1 && ref_bases != reference_base {
         // An indel's ALT holds the bases next to REF, so it means nothing after REF is replaced.
-        if alt_bases.iter().any(|a| a.len() > 1 && !a.starts_with('<')) {
+        if alts.iter().any(|a| a.len() > 1 && !a.starts_with('<')) {
             tracing::warn!(
-                "Indel REF mismatch at {}:{}: input REF={} but reference={}. Skipping.",
-                canonical_name,
-                pos,
-                input_ref,
-                ref_base_str
+                "Indel REF mismatch at {chrom}:{pos}: input REF={ref_bases} but reference={reference_base}. Skipping."
             );
             summary.reference_failures += 1;
             return Ok(None);
         }
 
-        // Check if reference base is in ALTs
-        if let Some(flip_idx) = alt_bases.iter().position(|a| a == &ref_base_str) {
-            // Swap: new REF = ref_base, new ALTs = [old_ref] + (old_alts - ref_base)
-            let mut new_alts = vec![input_ref.clone()];
-            let mut mapping = std::collections::HashMap::new();
-
-            // Mapping Logic:
-            // Old REF (Index 0) -> New Index 1 (it becomes the first ALT)
-            mapping.insert(0, 1);
-
-            // Old ALT that matches Reference (Index flip_idx + 1) -> New Index 0 (REF)
-            mapping.insert(flip_idx + 1, 0);
-
-            let mut next_new_idx = 2;
-            for (i, alt) in alt_bases.iter().enumerate() {
-                if i != flip_idx {
-                    new_alts.push(alt.clone());
-                    // Old ALT index was i + 1. New index is next_new_idx.
-                    mapping.insert(i + 1, next_new_idx);
-                    next_new_idx += 1;
-                }
-            }
-
-            (ref_base_str.clone(), new_alts, Some(mapping))
+        if let Some(swapped) = alts.iter().position(|a| *a == reference_base) {
+            // REF becomes the first ALT, in place of the ALT that is the reference base.
+            let mapping = (0..=alts.len())
+                .map(|old| match old {
+                    0 => (old, 1),
+                    _ if old == swapped + 1 => (old, 0),
+                    _ if old <= swapped => (old, old + 1),
+                    _ => (old, old),
+                })
+                .collect();
+            samples = remap_sample_genotypes(&samples, &mapping);
+            alts.remove(swapped);
+            alts.insert(0, ref_bases);
+            ref_bases = reference_base;
         } else {
-            // Cannot polarize - REF/ALT don't contain reference base
             tracing::warn!(
-                "cannot polarize alleles at {}:{}: REF={} but reference={}, ALTs={:?}",
-                canonical_name,
-                pos,
-                input_ref,
-                ref_base_str,
-                alt_bases
+                "cannot polarize alleles at {chrom}:{pos}: REF={ref_bases} but reference={reference_base}, ALTs={alts:?}"
             );
-            (input_ref.clone(), alt_bases, None)
         }
-    } else {
-        // REF matches or is multi-base (indel), which has to match over its whole length.
-        let matches_reference = input_ref == ref_base_str
-            || input_ref.chars().zip(pos..).all(|(base, at)| {
-                base == 'N' || reference.base(&canonical_name, at).is_ok_and(|b| b == base)
-            });
+    } else if ref_bases != reference_base {
+        // A longer REF has to match over its whole length.
+        let matches_reference = ref_bases
+            .chars()
+            .zip(pos..)
+            .all(|(base, at)| base == 'N' || reference.base(chrom, at).is_ok_and(|b| b == base));
         if !matches_reference {
             tracing::warn!(
-                "Indel REF mismatch at {}:{}: input REF={} is not the reference sequence. Skipping.",
-                canonical_name,
-                pos,
-                input_ref
+                "Indel REF mismatch at {chrom}:{pos}: input REF={ref_bases} is not the reference sequence. Skipping."
             );
             summary.reference_failures += 1;
             return Ok(None);
         }
+    }
 
-        let alt_bases: Vec<String> = record
-            .alternate_bases()
-            .as_ref()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        (input_ref.clone(), alt_bases, None)
+    // Haploid calls were enforced by the source for arrays; a VCF or BCF keeps its own ploidy.
+    let sex = config.sex.unwrap_or(Sex::Unknown);
+    if determine_ploidy(chrom, pos, sex, config.par_boundaries.as_ref()) == Ploidy::Zero {
+        return Ok(None);
+    }
+    let Some(start) = record.variant_start() else {
+        return Ok(None);
     };
 
-    // 4. Generate synthetic ID if missing
     let ids = if record.ids().as_ref().is_empty() {
-        let alt_str = if final_alts.is_empty() {
+        let alt_text = if alts.is_empty() {
             ".".to_string()
         } else {
-            final_alts.join(",")
+            alts.join(",")
         };
-        let synthetic_id = format!("{}:{}:{}:{}", canonical_name, pos, final_ref, alt_str);
-        Ids::from_iter(vec![synthetic_id])
+        Ids::from_iter([format!("{chrom}:{pos}:{ref_bases}:{alt_text}")])
     } else {
         record.ids().clone()
     };
 
-    // 5. Apply GT remapping if allele polarization occurred
-    let samples = if let Some(mapping) = needs_remap {
-        tracing::debug!(
-            chrom = %canonical_name, pos = pos,
-            "Allele polarization applied, remapping GT indices: {:?}", mapping
-        );
-        remap_sample_genotypes(record.samples(), &mapping)
-    } else {
-        record.samples().clone()
-    };
-
-    // 6. Check ploidy and enforce if needed
-    let ploidy = determine_ploidy(
-        &canonical_name,
-        pos,
-        config.sex.unwrap_or(Sex::Unknown),
-        config.par_boundaries.as_ref(),
-    );
-    if ploidy == Ploidy::Zero {
-        // Skip this record for this sex
-        return Ok(None);
-    }
-    // Note: Haploid enforcement is already handled by the source for DTC files.
-    // For VCF/BCF standardization, we preserve the original ploidy.
-
-    // Build standardized record
-    let pos_val = noodles::core::Position::new(pos as usize);
-    let pos_val = match pos_val {
-        Some(p) => p,
-        None => return Ok(None), // Invalid position
-    };
-
+    // INFO is about the input's alleles, except for the mark of a record that lifting added.
+    let mark = record.info().get(REFCHANGED_KEY);
+    let mark = mark.map(|value| (REFCHANGED_KEY.to_string(), value.cloned()));
     let mut builder = RecordBuf::builder()
-        .set_reference_sequence_name(canonical_name)
-        .set_variant_start(pos_val)
+        .set_info(mark.into_iter().collect())
+        .set_reference_sequence_name(chrom)
+        .set_variant_start(start)
         .set_ids(ids)
-        .set_reference_bases(final_ref)
-        .set_alternate_bases(AlternateBases::from(final_alts))
+        .set_reference_bases(ref_bases)
+        .set_alternate_bases(AlternateBases::from(alts))
         .set_filters(record.filters().clone())
         .set_samples(samples);
-
     if let Some(qual) = record.quality_score() {
         builder = builder.set_quality_score(qual);
     }
-
     Ok(Some(builder.build()))
-}
-
-#[doc(hidden)]
-pub fn format_genotype_for_tests(
-    alleles: &[DtcAllele],
-    reference_base: char,
-    alt_bases: &[String],
-) -> Result<String, String> {
-    format_genotype(alleles, reference_base, alt_bases)
 }
 
 /// Give the filters and contigs that only records name a header line, which BCF cannot do without.
@@ -1737,101 +1496,60 @@ fn build_header(
     reference: Option<&ReferenceGenome>,
     input_header: Option<&vcf::Header>,
 ) -> Result<vcf::Header> {
-    let mut builder = vcf::Header::builder().set_file_format(FileFormat::new(4, 5));
-
-    let genotype_format = Map::<Format>::from(format_key::GENOTYPE);
-    builder = builder.add_format(format_key::GENOTYPE, genotype_format);
-
-    // Add FORMAT fields that may be preserved during standardization
     use noodles::vcf::header::record::value::map::format::{Number as FmtNumber, Type as FmtType};
-    builder = builder
-        .add_format(
-            "GQ",
-            Map::<Format>::new(FmtNumber::Count(1), FmtType::Integer, "Genotype Quality"),
-        )
-        .add_format(
-            "DP",
-            Map::<Format>::new(FmtNumber::Count(1), FmtType::Integer, "Read Depth"),
-        )
-        .add_format(
+
+    let mut formats = vec![
+        ("GQ", FmtType::Integer, "Genotype Quality"),
+        ("DP", FmtType::Integer, "Read Depth"),
+        (
             "MIN_DP",
-            Map::<Format>::new(
-                FmtNumber::Count(1),
-                FmtType::Integer,
-                "Minimum DP observed within the GVCF block",
-            ),
-        );
-
-    // GenomeStudio Final Reports carry per-sample array metrics; declare the
-    // FORMAT fields the DtcSource emits (see input::ARRAY_METRIC_KEYS) so the
-    // values it writes are valid. Descriptions follow Illumina's terminology.
+            FmtType::Integer,
+            "Minimum DP observed within the GVCF block",
+        ),
+    ];
     if matches!(config.input_format, crate::input::InputFormat::GenomeStudio) {
-        builder = builder
-            .add_format(
+        // The fields of `input::ARRAY_METRIC_KEYS`, described in Illumina's terms.
+        formats.extend([
+            (
                 "BAF",
-                Map::<Format>::new(
-                    FmtNumber::Count(1),
-                    FmtType::Float,
-                    "B Allele Frequency (Illumina GenomeStudio)",
-                ),
-            )
-            .add_format(
-                "LRR",
-                Map::<Format>::new(
-                    FmtNumber::Count(1),
-                    FmtType::Float,
-                    "Log R Ratio (Illumina GenomeStudio)",
-                ),
-            )
-            .add_format(
-                "IGC",
-                Map::<Format>::new(
-                    FmtNumber::Count(1),
-                    FmtType::Float,
-                    "Illumina GenCall confidence score",
-                ),
-            )
-            .add_format(
+                FmtType::Float,
+                "B Allele Frequency (Illumina GenomeStudio)",
+            ),
+            ("LRR", FmtType::Float, "Log R Ratio (Illumina GenomeStudio)"),
+            ("IGC", FmtType::Float, "Illumina GenCall confidence score"),
+            (
                 "GTS",
-                Map::<Format>::new(
-                    FmtNumber::Count(1),
-                    FmtType::Float,
-                    "Illumina GenTrain cluster-quality score",
-                ),
-            );
+                FmtType::Float,
+                "Illumina GenTrain cluster-quality score",
+            ),
+        ]);
     }
+    // A sample's MQ is an Integer in VCF 4.5; a site's, below, is a Float since VCF 4.3.
+    formats.push(("MQ", FmtType::Integer, "RMS mapping quality"));
 
-    // Add symbolic alleles for Indels as per VCF spec
+    let mut builder = vcf::Header::builder()
+        .set_file_format(FileFormat::new(4, 5))
+        .add_format(
+            format_key::GENOTYPE,
+            Map::<Format>::from(format_key::GENOTYPE),
+        );
+    for (id, ty, description) in formats {
+        let format = Map::<Format>::new(FmtNumber::Count(1), ty, description);
+        builder = builder.add_format(id, format);
+    }
     builder = builder
         .add_alternative_allele("DEL", Map::<AlternativeAllele>::new("Deletion"))
-        .add_alternative_allele("INS", Map::<AlternativeAllele>::new("Insertion"))
-        .add_info(
-            "IMPRECISE",
-            Map::<InfoMap>::new(
-                Number::Count(0),
-                Type::Flag,
-                "Imprecise structural variation",
-            ),
-        )
-        .add_info(
-            "SVTYPE",
-            Map::<InfoMap>::new(
-                Number::Count(1),
-                Type::String,
-                "Type of structural variation",
-            ),
-        )
-        // Explicitly define MQ fields to ensure consistency with strict VCF/BCF writers.
-        // As of VCF 4.3, site-level INFO MQ is defined as Float.
-        .add_info(
-            "MQ",
-            Map::<InfoMap>::new(Number::Count(1), Type::Float, "RMS mapping quality"),
-        )
-        // Sample-level FORMAT MQ is defined as Integer in VCF 4.5.
-        .add_format(
-            "MQ",
-            Map::<Format>::new(FmtNumber::Count(1), FmtType::Integer, "RMS mapping quality"),
+        .add_alternative_allele("INS", Map::<AlternativeAllele>::new("Insertion"));
+    for (id, count, ty, description) in [
+        ("IMPRECISE", 0, Type::Flag, "Imprecise structural variation"),
+        ("SVTYPE", 1, Type::String, "Type of structural variation"),
+        ("MQ", 1, Type::Float, "RMS mapping quality"),
+    ] {
+        builder = builder.add_info(
+            id,
+            Map::<InfoMap>::new(Number::Count(count), ty, description),
         );
+    }
 
     // Add contigs from reference if available
     if let Some(ref_genome) = reference {
@@ -1850,30 +1568,23 @@ fn build_header(
 
     if let Some(input_header) = input_header {
         for (id, format) in input_header.formats() {
-            if !header.formats().contains_key(id) {
-                header.formats_mut().insert(id.clone(), format.clone());
-            }
+            let entry = header.formats_mut().entry(id.clone());
+            entry.or_insert_with(|| format.clone());
         }
-
         for (id, info) in input_header.infos() {
-            if !header.infos().contains_key(id) {
-                header.infos_mut().insert(id.clone(), info.clone());
-            }
+            let entry = header.infos_mut().entry(id.clone());
+            entry.or_insert_with(|| info.clone());
         }
-
         // Standardized records take the reference's names, and others keep the input's.
         if !config.standardize {
             for (name, contig) in input_header.contigs() {
-                if !header.contigs().contains_key(name) {
-                    header.contigs_mut().insert(name.clone(), contig.clone());
-                }
+                let entry = header.contigs_mut().entry(name.clone());
+                entry.or_insert_with(|| contig.clone());
             }
         }
-
         for (id, filter) in input_header.filters() {
-            if !header.filters().contains_key(id) {
-                header.filters_mut().insert(id.clone(), filter.clone());
-            }
+            let entry = header.filters_mut().entry(id.clone());
+            entry.or_insert_with(|| filter.clone());
         }
 
         // The copied entries keep the input's IDX numbering, which a BCF writer would mix with
@@ -1891,19 +1602,10 @@ fn build_header(
         insert_other_record(&mut header, "assembly", config.assembly.clone())?;
     }
 
-    let reference_uri = if config
-        .reference_origin
-        .as_ref()
-        .map(|s| is_remote_source(s))
-        .unwrap_or(false)
-    {
-        config.reference_origin.clone().unwrap_or_default()
-    } else {
-        config
-            .reference_fasta
-            .as_ref()
-            .map(|p| format!("file://{}", p.display()))
-            .unwrap_or_else(|| "none".to_string())
+    let reference_uri = match (&config.reference_origin, &config.reference_fasta) {
+        (Some(origin), _) if origin.contains("://") => origin.clone(),
+        (_, Some(fasta)) => format!("file://{}", fasta.display()),
+        _ => "none".to_string(),
     };
     insert_other_record(&mut header, "reference", reference_uri)?;
 
@@ -1926,16 +1628,36 @@ fn insert_other_record(header: &mut vcf::Header, key: &str, value: String) -> Re
     Ok(())
 }
 
-fn is_remote_source(raw: &str) -> bool {
-    raw.contains("://")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dtc::parse_genotype;
     use crate::inference::StrandMatches;
     use assert_fs::prelude::*;
+
+    #[test]
+    fn a_number_is_read_in_every_type_that_a_header_can_give_it() {
+        let every_type = |number: Option<i32>| {
+            let float = number.map(|number| number as f32);
+            let text = number.map_or(".".to_string(), |number| number.to_string());
+            let mut fields = vec![
+                Value::Character(text.chars().next().unwrap()),
+                Value::String(text.clone()),
+                Value::String(format!("{text},{text}")),
+                Value::Array(Array::Integer(vec![number; 2])),
+                Value::Array(Array::Float(vec![float; 2])),
+                Value::Array(Array::String(vec![number.map(|_| text); 2])),
+            ];
+            fields.extend(number.map(Value::Integer));
+            fields.extend(float.map(Value::Float));
+            fields
+        };
+        for (number, expected) in [(Some(0), (true, true)), (Some(7), (false, true)), (None, (false, false))] {
+            for field in every_type(number) {
+                assert_eq!((is_zero(&field), has_a_value(&field)), expected, "{field:?}");
+            }
+        }
+    }
 
     #[test]
     fn genotype_parsing() {
@@ -2031,28 +1753,9 @@ mod tests {
 
         let reference = crate::reference::ReferenceGenome::open(&ref_path, None).unwrap();
         let config = ConversionConfig {
-            input: std::path::PathBuf::from("dummy.txt"),
             input_format: crate::input::InputFormat::Dtc,
-            input_origin: "test_input.txt".into(),
             reference_fasta: Some(ref_path.clone()),
-            reference_origin: Some("dummy_ref".to_string()),
-            reference_fai: None,
-            reference_fai_origin: None,
-            output: dir.path().join("out.vcf"),
-            output_dir: None,
-            output_format: OutputFormat::Vcf,
-            sample_id: "SAMPLE".to_string(),
-            assembly: "GRCh38".to_string(),
-            include_reference_sites: true,
-            set_failed_calls_missing: false,
-            sex: Some(Sex::Female),
-            par_boundaries: None,
-            standardize: false,
-            panel: None,
-            input_build: None,
-            min_emitted_variants: 0,
-            min_build_confidence: 0.0,
-            max_parse_error_ratio: 1.0,
+            ..ConversionConfig::new(PathBuf::from("dummy.txt"), PathBuf::from("out.vcf"))
         };
 
         let header = build_header(&config, Some(&reference), None).unwrap();
@@ -2075,28 +1778,9 @@ mod tests {
 
         let reference = ReferenceGenome::open(fasta_path.path(), None).unwrap();
         let config = ConversionConfig {
-            input: PathBuf::from("input.txt"),
             input_format: crate::input::InputFormat::Dtc,
-            input_origin: String::from("input.txt"),
             reference_fasta: Some(fasta_path.path().to_path_buf()),
-            reference_origin: Some(fasta_path.path().to_string_lossy().to_string()),
-            reference_fai: None,
-            reference_fai_origin: None,
-            output: PathBuf::from("out.vcf"),
-            output_dir: None,
-            output_format: OutputFormat::Vcf,
-            sample_id: String::from("sample"),
-            assembly: String::from("GRCh38"),
-            include_reference_sites: true,
-            set_failed_calls_missing: false,
-            sex: Some(Sex::Female),
-            par_boundaries: None,
-            standardize: false,
-            panel: None,
-            input_build: None,
-            min_emitted_variants: 0,
-            min_build_confidence: 0.0,
-            max_parse_error_ratio: 1.0,
+            ..ConversionConfig::new(PathBuf::from("input.txt"), PathBuf::from("out.vcf"))
         };
 
         let header = build_header(&config, Some(&reference), None).unwrap();
@@ -2121,28 +1805,9 @@ mod tests {
         .parse()
         .unwrap();
         let config = ConversionConfig {
-            input: PathBuf::from("input.bcf"),
             input_format: crate::input::InputFormat::Bcf,
-            input_origin: String::from("input.bcf"),
-            reference_fasta: None,
-            reference_origin: None,
-            reference_fai: None,
-            reference_fai_origin: None,
-            output: PathBuf::from("out.bcf"),
-            output_dir: None,
             output_format: OutputFormat::Bcf,
-            sample_id: String::from("S1"),
-            assembly: String::from("GRCh38"),
-            include_reference_sites: true,
-            set_failed_calls_missing: false,
-            sex: Some(Sex::Female),
-            par_boundaries: None,
-            standardize: false,
-            panel: None,
-            input_build: None,
-            min_emitted_variants: 0,
-            min_build_confidence: 0.0,
-            max_parse_error_ratio: 1.0,
+            ..ConversionConfig::new(PathBuf::from("input.bcf"), PathBuf::from("out.bcf"))
         };
 
         let header = build_header(&config, None, Some(&input_header)).unwrap();
@@ -2175,34 +1840,9 @@ mod tests {
         );
     }
 
-    /// A config whose safety gates are all set to the production defaults, so
-    /// the gate unit tests exercise the real thresholds rather than placeholder
-    /// values. Paths are dummies; `enforce_clinical_safety_gates` does no I/O.
+    /// The safety gates at the production defaults. The gates do no I/O, so the paths are dummies.
     fn config_with_default_gates() -> ConversionConfig {
-        ConversionConfig {
-            input: PathBuf::from("dummy.txt"),
-            input_format: crate::input::InputFormat::Dtc,
-            input_origin: "dummy".into(),
-            reference_fasta: None,
-            reference_origin: None,
-            reference_fai: None,
-            reference_fai_origin: None,
-            output: PathBuf::from("out.vcf"),
-            output_dir: None,
-            output_format: OutputFormat::Vcf,
-            sample_id: "SAMPLE".into(),
-            assembly: "GRCh38".into(),
-            include_reference_sites: true,
-            set_failed_calls_missing: false,
-            sex: Some(Sex::Female),
-            par_boundaries: None,
-            standardize: false,
-            panel: None,
-            input_build: None,
-            min_emitted_variants: DEFAULT_MIN_EMITTED_VARIANTS,
-            min_build_confidence: DEFAULT_MIN_BUILD_CONFIDENCE,
-            max_parse_error_ratio: DEFAULT_MAX_PARSE_ERROR_RATIO,
-        }
+        ConversionConfig::new(PathBuf::from("dummy.txt"), PathBuf::from("out.vcf"))
     }
 
     fn summary_with(
@@ -2210,11 +1850,12 @@ mod tests {
         total: usize,
         parse_errors: usize,
     ) -> ConversionSummary {
-        let mut s = ConversionSummary::default();
-        s.variant_records = variant_records;
-        s.total_records = total;
-        s.parse_errors = parse_errors;
-        s
+        ConversionSummary {
+            variant_records,
+            total_records: total,
+            parse_errors,
+            ..Default::default()
+        }
     }
 
     #[test]

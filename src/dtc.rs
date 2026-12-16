@@ -1,10 +1,11 @@
 use std::{
-    fmt,
     io::{self, BufRead},
     num::ParseIntError,
 };
 
 use thiserror::Error;
+
+use crate::harmonize::complement_seq;
 
 /// Optional per-sample array metrics carried alongside a genotype.
 ///
@@ -25,12 +26,9 @@ pub struct ArrayMetrics {
 }
 
 impl ArrayMetrics {
-    /// True when every metric is absent (nothing worth carrying).
-    pub fn is_empty(&self) -> bool {
-        self.baf.is_none()
-            && self.lrr.is_none()
-            && self.gencall.is_none()
-            && self.gentrain.is_none()
+    /// `None` when every metric is absent.
+    pub(crate) fn or_none(self) -> Option<Self> {
+        (self != Self::default()).then_some(self)
     }
 }
 
@@ -52,13 +50,6 @@ impl Record {
         parse_genotype(&self.genotype)
             .iter()
             .all(|allele| *allele == Allele::Missing)
-    }
-
-    pub fn parse_alleles(&self) -> Result<Vec<Allele>, crate::conversion::RecordConversionError> {
-        // We return Vec<Allele>. Error type?
-        // Logic currently doesn't fail, just returns Missing for garbage.
-        // So Ok(...) always?
-        Ok(parse_genotype(&self.genotype))
     }
 }
 
@@ -128,10 +119,6 @@ where
             has_warned_build: false,
         }
     }
-
-    pub fn into_inner(self) -> R {
-        self.inner
-    }
 }
 
 impl<R> Iterator for Reader<R>
@@ -143,58 +130,33 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             self.buf.clear();
-            match self.inner.read_line(&mut self.buf) {
-                Ok(0) => return None,
+            let read = self.inner.read_line(&mut self.buf);
+            if matches!(read, Ok(0)) {
+                return None;
+            }
+            let line = self.buf.trim();
+            let parsed = match read {
+                Err(e) => Err(ParseErrorKind::Io(e)),
                 Ok(_) => {
                     self.line += 1;
-                    // Sanitize input: remove quotes which are common in CSV formats (MyHeritage)
-                    let trimmed = self.buf.trim_end_matches(&['\n', '\r'][..]).trim();
-
-                    if trimmed.is_empty() {
+                    if line.starts_with('#') && !self.has_warned_build {
+                        self.has_warned_build = warn_of_old_build(line);
+                    }
+                    // A CSV export quotes its header too.
+                    let is_header = line.trim_matches('"').get(..4).is_some_and(|start| {
+                        start.eq_ignore_ascii_case("rsid") || start.eq_ignore_ascii_case("loid")
+                    });
+                    if line.is_empty() || line.starts_with('#') || is_header {
                         continue;
                     }
-
-                    if trimmed.starts_with('#') {
-                        if !self.has_warned_build {
-                            if trimmed.contains("Build 36") || trimmed.contains("NCBI36") {
-                                tracing::warn!(
-                                    "Input file appears to be Build 36/NCBI36! Coordinate mismatches with GRCh38 are likely."
-                                );
-                                self.has_warned_build = true;
-                            } else if trimmed.contains("Build 37") || trimmed.contains("GRCh37") {
-                                tracing::warn!(
-                                    "Input file appears to be Build 37/GRCh37. Ensure you are using a compatible reference."
-                                );
-                                self.has_warned_build = true;
-                            }
-                        }
-                        continue;
-                    }
-
-                    // Check for header by sanitizing quotes first (handling "RSID" in CSVs)
-                    // Use safe slicing to avoid panic on multi-byte UTF-8 characters
-                    let header_check = trimmed.trim_matches('"');
-                    if let Some(prefix) = header_check.get(..4)
-                        && (prefix.eq_ignore_ascii_case("rsid")
-                            || prefix.eq_ignore_ascii_case("loid"))
-                    {
-                        continue;
-                    }
-
-                    return Some(parse_record(trimmed).map_err(|kind| ParseError {
-                        line: self.line,
-                        raw: trimmed.to_string(),
-                        kind,
-                    }));
+                    parse_record(line)
                 }
-                Err(e) => {
-                    return Some(Err(ParseError {
-                        line: self.line,
-                        raw: String::new(),
-                        kind: ParseErrorKind::Io(e),
-                    }));
-                }
-            }
+            };
+            return Some(parsed.map_err(|kind| ParseError {
+                line: self.line,
+                raw: line.to_string(),
+                kind,
+            }));
         }
     }
 }
@@ -239,8 +201,6 @@ pub enum ParseErrorKind {
     InvalidChromosome,
     #[error("invalid position: {0}")]
     InvalidPosition(ParseIntError),
-    #[error("missing genotype field")]
-    MissingGenotype,
     #[error(
         "invalid variant ID {0:?}: must not contain whitespace (forbidden in the VCF ID field)"
     )]
@@ -255,117 +215,70 @@ pub(crate) fn is_valid_vcf_id(id: &str) -> bool {
     !id.contains(char::is_whitespace)
 }
 
+/// Warn when a comment names an older build than GRCh38. True when it did.
+fn warn_of_old_build(comment: &str) -> bool {
+    if comment.contains("Build 36") || comment.contains("NCBI36") {
+        tracing::warn!(
+            "Input file appears to be Build 36/NCBI36! Coordinate mismatches with GRCh38 are likely."
+        );
+    } else if comment.contains("Build 37") || comment.contains("GRCh37") {
+        tracing::warn!(
+            "Input file appears to be Build 37/GRCh37. Ensure you are using a compatible reference."
+        );
+    } else {
+        return false;
+    }
+    true
+}
+
 fn parse_record(line: &str) -> Result<Record, ParseErrorKind> {
-    // Determine delimiter (Comma for MyHeritage/FTDNA, Whitespace for others)
-    // and strip quotes from fields lazily to avoid allocation. A comma in a line
-    // with tabs belongs to an ID that joins two names.
+    // A comma in a line with tabs belongs to an ID that joins two names.
     let fields: Vec<&str> = if line.contains(',') && !line.contains('\t') {
         line.split(',')
-            .map(|s| s.trim().trim_matches('"'))
+            .map(|field| field.trim().trim_matches('"'))
             .collect()
     } else {
         line.split_whitespace()
-            .map(|s| s.trim_matches('"'))
+            .map(|field| field.trim_matches('"'))
             .collect()
     };
-
-    let count = fields.len();
-
-    // 3. Heuristic column mapping based on field count
-    let (id_idx, chr_idx, pos_idx, geno_val) = match count {
-        4 => {
-            // Standard / 23andMe
-            // ID, Chr, Pos, Genotype
-            (0, 1, 2, fields[3].to_string())
+    let (id, chromosome, position, genotype) = match fields[..] {
+        // 23andMe, MyHeritage
+        [id, chromosome, position, genotype] => (id, chromosome, position, genotype.to_string()),
+        // AncestryDNA
+        [id, chromosome, position, a, b] => (id, chromosome, position, format!("{a}/{b}")),
+        // deCODEme, whose second field names the variation
+        [id, _, chromosome, position, strand, genotype] => {
+            let genotype = match strand {
+                "-" => complement_seq(genotype),
+                _ => genotype.to_string(),
+            };
+            (id, chromosome, position, genotype)
         }
-        5 => {
-            // AncestryDNA
-            // ID, Chr, Pos, A1, A2
-            (0, 1, 2, format!("{}/{}", fields[3], fields[4]))
-        }
-        6 => {
-            // deCODEme
-            // ID, Variation, Chr, Pos, Strand, Genotype
-            let strand = fields[4];
-            let mut g = fields[5].to_string();
-            if strand == "-" {
-                g = flip_genotype(&g);
-            }
-            (0, 2, 3, g)
-        }
-        _ => return Err(ParseErrorKind::FieldCount(count)),
+        _ => return Err(ParseErrorKind::FieldCount(fields.len())),
     };
-
-    let id_str = fields[id_idx];
-    let chromosome = fields[chr_idx];
-    let position_str = fields[pos_idx];
-
     if chromosome.is_empty() {
         return Err(ParseErrorKind::InvalidChromosome);
     }
-
-    let position = position_str
+    let position = position
         .parse::<u64>()
         .map_err(ParseErrorKind::InvalidPosition)?;
-
-    let id = if id_str.is_empty() || id_str == "0" || id_str == "." {
-        None
-    } else if is_valid_vcf_id(id_str) {
-        Some(id_str.to_string())
-    } else {
-        return Err(ParseErrorKind::InvalidId(id_str.to_string()));
+    let id = match id {
+        "" | "0" | "." => None,
+        id if is_valid_vcf_id(id) => Some(id.to_string()),
+        id => return Err(ParseErrorKind::InvalidId(id.to_string())),
     };
-
     Ok(Record {
         id,
         chromosome: chromosome.to_string(),
         position,
-        genotype: geno_val,
+        genotype,
         metrics: None,
     })
 }
 
-fn flip_genotype(g: &str) -> String {
-    g.chars()
-        .map(|c| match c {
-            'A' => 'T',
-            'T' => 'A',
-            'C' => 'G',
-            'G' => 'C',
-            'a' => 't',
-            't' => 'a',
-            'c' => 'g',
-            'g' => 'c',
-            other => other,
-        })
-        .collect()
-}
-
-impl fmt::Display for Record {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}\t{}\t{}\t{}",
-            self.id.as_deref().unwrap_or("."),
-            self.chromosome,
-            self.position,
-            self.genotype
-        )
-    }
-}
-
-/// Lossless on-disk spill codec for external sorting.
-///
-/// This is deliberately *separate* from the lenient input parser
-/// ([`parse_record`]): the spill format is a fixed, self-describing 8-column
-/// tab-delimited line that round-trips every field — including optional
-/// [`ArrayMetrics`] — exactly. Decoupling it means the external sorter never
-/// re-runs the field-count heuristics meant for heterogeneous DTC inputs, and
-/// metrics survive a spill to disk.
-///
-/// Columns: `id, chr, pos, genotype, baf, lrr, gencall, gentrain`. A missing
-/// id is `.`; a missing numeric metric is the empty string. When all four
-/// metric columns are empty the record's `metrics` is reconstituted as `None`.
+/// Lossless on-disk form for the external sorter: a tab-separated line of every field, unlike
+/// the input formats, which [`parse_record`] tells apart by their number of fields.
 impl Record {
     pub fn to_spill_line(&self) -> String {
         fn num(v: Option<f32>) -> String {
@@ -385,47 +298,35 @@ impl Record {
         )
     }
 
+    /// `None` when the line is not one that `to_spill_line` writes: the spill file is corrupt.
     pub fn from_spill_line(line: &str) -> Option<Record> {
-        // Strict: a spill line is exactly 8 tab-separated fields. Anything else
-        // means the internal spill file is corrupt; reject rather than silently
-        // reshaping the record (every field is tab-free by construction).
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() != 8 {
-            return None;
-        }
-        let id_str = cols[0];
-        let chromosome = cols[1];
-        let position: u64 = cols[2].parse().ok()?;
-        let genotype = cols[3];
-
-        fn num(s: &str) -> Option<f32> {
-            if s.is_empty() {
-                None
-            } else {
-                s.parse::<f32>().ok().filter(|v| v.is_finite())
-            }
-        }
-        let metrics = ArrayMetrics {
-            baf: num(cols[4]),
-            lrr: num(cols[5]),
-            gencall: num(cols[6]),
-            gentrain: num(cols[7]),
-        };
-
-        Some(Record {
-            id: if id_str == "." || id_str.is_empty() {
-                None
-            } else {
-                Some(id_str.to_string())
-            },
-            chromosome: chromosome.to_string(),
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [
+            id,
+            chromosome,
             position,
+            genotype,
+            baf,
+            lrr,
+            gencall,
+            gentrain,
+        ] = fields[..]
+        else {
+            return None;
+        };
+        let metric = |text: &str| text.parse().ok().filter(|value: &f32| value.is_finite());
+        Some(Record {
+            id: (!matches!(id, "." | "")).then(|| id.to_string()),
+            chromosome: chromosome.to_string(),
+            position: position.parse().ok()?,
             genotype: genotype.to_string(),
-            metrics: if metrics.is_empty() {
-                None
-            } else {
-                Some(metrics)
-            },
+            metrics: ArrayMetrics {
+                baf: metric(baf),
+                lrr: metric(lrr),
+                gencall: metric(gencall),
+                gentrain: metric(gentrain),
+            }
+            .or_none(),
         })
     }
 }

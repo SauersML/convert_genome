@@ -1,8 +1,5 @@
 /target
-Cargo.lock
 build
-fuzz/target/
-Cargo.lock
 *.rmeta
 
 # maturin-built native extension (build artifact)

@@ -2,11 +2,10 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use noodles::vcf::variant::record::Ids;
 use noodles::vcf::variant::record::samples::keys::key;
 use noodles::vcf::variant::record_buf::RecordBuf;
 use noodles::vcf::variant::record_buf::samples::sample::Value;
-// Import traits for RecordBuf methods
-use noodles::vcf::variant::record::Ids;
 
 use crate::cli::Sex;
 
@@ -18,6 +17,9 @@ pub fn prefix(output: &Path) -> PathBuf {
         _ => output.to_path_buf(),
     }
 }
+
+/// The code of a missing genotype in a .bed file.
+const MISSING: u8 = 0b01;
 
 /// PLINK 1.9 Writer for .bed, .bim, .fam files
 pub struct PlinkWriter {
@@ -72,8 +74,48 @@ impl PlinkWriter {
         Ok(())
     }
 
+    /// Write one row per ALT allele of `record`.
     pub fn write_variant(&mut self, record: &RecordBuf) -> io::Result<()> {
-        write_plink_row(record, &mut self.bim, &mut self.bed)
+        let chrom = record.reference_sequence_name();
+        let pos = record.variant_start().map_or(0, usize::from);
+        let ids = record.ids().iter().collect::<Vec<_>>().join(";");
+        // A site without an ALT, such as a homozygous reference call, has one known allele.
+        let unknown = [String::from("0")];
+        let alts: &[String] = match record.alternate_bases().as_ref() {
+            [] => &unknown,
+            alts => alts,
+        };
+        for (alt_index, alt) in (1..).zip(alts) {
+            let id = match (ids.as_str(), alts.len()) {
+                ("" | ".", 1) => ".".to_string(),
+                ("" | ".", _) => format!("{chrom}:{pos}_ALT{alt_index}"),
+                (ids, 1) => ids.to_string(),
+                (ids, _) => format!("{ids}_ALT{alt_index}"),
+            };
+            let reference = record.reference_bases();
+            writeln!(self.bim, "{chrom}\t{id}\t0\t{pos}\t{reference}\t{alt}")?;
+
+            // Two bits per sample, four samples to a byte.
+            let mut row = Vec::new();
+            for (index, sample) in record.samples().values().enumerate() {
+                let bits: u8 = match sample.get(key::GENOTYPE) {
+                    Some(Some(Value::String(gt))) => match parse_gt_indices(gt) {
+                        (Some(a), Some(b)) => {
+                            let copies = usize::from(a == alt_index) + usize::from(b == alt_index);
+                            [0b00, 0b10, 0b11][copies]
+                        }
+                        _ => MISSING,
+                    },
+                    _ => MISSING,
+                };
+                if index % 4 == 0 {
+                    row.push(0);
+                }
+                row[index / 4] |= bits << (2 * (index % 4));
+            }
+            self.bed.write_all(&row)?;
+        }
+        Ok(())
     }
 
     /// Flush all three files, reporting a write that failed in a buffer.
@@ -84,152 +126,13 @@ impl PlinkWriter {
     }
 }
 
-/// Emit the PLINK rows for one variant record, one per ALT allele.
-fn write_plink_row<B: Write, D: Write>(
-    record: &RecordBuf,
-    bim: &mut B,
-    bed: &mut D,
-) -> io::Result<()> {
-    // A site without an ALT, such as a homozygous reference call, has one known allele.
-    let unknown = [String::from("0")];
-    let alt_bases: &[String] = match record.alternate_bases().as_ref() {
-        [] => &unknown,
-        alts => alts,
-    };
-
-    for (i, alt_allele) in alt_bases.iter().enumerate() {
-        let alt_idx = i + 1;
-
-        let suffix = if alt_bases.len() > 1 {
-            Some(format!("_ALT{}", alt_idx))
-        } else {
-            None
-        };
-
-        write_biallelic_variant(record, alt_idx, suffix, alt_allele, bim, bed)?;
-    }
-
-    Ok(())
-}
-
-fn write_biallelic_variant<B: Write, D: Write>(
-    record: &RecordBuf,
-    target_alt_idx: usize,
-    id_suffix: Option<String>,
-    alt_allele_str: &str,
-    bim: &mut B,
-    bed: &mut D,
-) -> io::Result<()> {
-    let chrom = record.reference_sequence_name();
-
-    let mut id = if record.ids().is_empty() {
-        ".".to_string()
-    } else {
-        record
-            .ids()
-            .iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<_>>()
-            .join(";")
-    };
-
-    if let Some(suffix) = id_suffix {
-        if id == "." {
-            let pos = record.variant_start().map(usize::from).unwrap_or(0);
-            id = format!("{}:{}{}", chrom, pos, suffix);
-        } else {
-            id.push_str(&suffix);
-        }
-    }
-
-    let pos = record.variant_start().map(usize::from).unwrap_or(0);
-    let ref_base = record.reference_bases();
-
-    writeln!(
-        bim,
-        "{}\t{}\t0\t{}\t{}\t{}",
-        chrom, id, pos, ref_base, alt_allele_str
-    )?;
-
-    let mut byte = 0u8;
-    let mut count = 0;
-
-    for sample in record.samples().values() {
-        let genotype_val = sample.get(key::GENOTYPE);
-
-        let bits: u8 = match genotype_val {
-            Some(Some(Value::String(s))) => {
-                let (a1, a2) = parse_gt_indices(s);
-                let mut copies = 0;
-                let mut missing = false;
-
-                let check = |idx_opt: Option<usize>| {
-                    if let Some(idx) = idx_opt {
-                        if idx == target_alt_idx { 1 } else { 0 }
-                    } else {
-                        2
-                    }
-                };
-
-                let c1 = check(a1);
-                let c2 = check(a2);
-
-                if c1 == 2 || c2 == 2 {
-                    missing = true;
-                } else {
-                    copies = c1 + c2;
-                }
-
-                if missing {
-                    1
-                } else {
-                    match copies {
-                        0 => 0,
-                        1 => 2,
-                        2 => 3,
-                        _ => 1,
-                    }
-                }
-            }
-            _ => 1,
-        };
-
-        byte |= bits << (2 * count);
-        count += 1;
-
-        if count == 4 {
-            bed.write_all(&[byte])?;
-            byte = 0;
-            count = 0;
-        }
-    }
-
-    if count > 0 {
-        bed.write_all(&[byte])?;
-    }
-
-    Ok(())
-}
-
-/// Helper to parse GT string into two indices.
-/// Returns (Option<usize>, Option<usize>). None means missing ('.').
+/// The two allele indices of a GT string, `None` where missing. A haploid call counts twice.
 pub fn parse_gt_indices(gt: &str) -> (Option<usize>, Option<usize>) {
-    // Split by '/' or '|'
-    let alleles: Vec<&str> = gt.split(['/', '|']).collect();
-
-    // Handle haploid (1 allele) or diploid (2 alleles)
-    match alleles.len() {
-        1 => {
-            let a1 = alleles[0].parse::<usize>().ok();
-            // Create homozygous diploid equivalent for PLINK
-            (a1, a1)
-        }
-        2 => {
-            let a1 = alleles[0].parse::<usize>().ok();
-            let a2 = alleles[1].parse::<usize>().ok();
-            (a1, a2)
-        }
-        _ => (None, None), // Empty or complex >2 ploidy
+    let mut alleles = gt.split(['/', '|']).map(|allele| allele.parse().ok());
+    match (alleles.next(), alleles.next(), alleles.next()) {
+        (Some(only), None, _) => (only, only),
+        (Some(first), Some(second), None) => (first, second),
+        _ => (None, None),
     }
 }
 

@@ -22,9 +22,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_RETRY: "10"
-  # build.rs runs a "manual lint self-check" needing a `grep` extern artifact
-  # that fails in the maturin/cross build; release.yml skips it the same way.
-  GNOMON_SKIP_LINT_CHECKS: "1"
 
 jobs:
   linux:
@@ -49,11 +46,13 @@ jobs:
           working-directory: python
           manylinux: auto
           # static-ssl builds OpenSSL from source -> needs perl IPC::Cmd in the
-          # manylinux container; and GNOMON_SKIP_LINT_CHECKS must be passed INTO
-          # the docker container (job env does not propagate there).
+          # manylinux container.
           before-script-linux: |
             yum install -y perl-IPC-Cmd perl-core || true
-          docker-options: -e GNOMON_SKIP_LINT_CHECKS=1
+      - name: Test the wheel
+        run: |
+          pip install pytest python/dist/*.whl
+          pytest python/tests
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-linux-${{ matrix.platform.target }}

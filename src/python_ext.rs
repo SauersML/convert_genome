@@ -1,15 +1,6 @@
-//! In-process Python bindings for the `convert_genome` core.
+//! The Python module `convert_genome._convert_genome`, built with the `python` feature.
 //!
-//! This module exposes the existing `convert_genome` library functions to
-//! Python as a native `#[pymodule]` (`_convert_genome`) that runs *in-process*:
-//! no fork/exec of the CLI binary and no `_report.json` sidecar round-trip.
-//! PyO3 loads the compiled `cdylib` directly into the host Python process, so
-//! `import convert_genome` runs the Rust engine in-process.
-//!
-//! Every function here is a thin adapter over a `pub` function in the
-//! `convert_genome` crate; no pipeline logic is reimplemented. Heavy work runs
-//! with the GIL released (`py.detach`) so other Python threads keep running,
-//! and Rust errors surface as Python exceptions.
+//! The work runs with the GIL released, so other Python threads go on.
 
 use std::path::PathBuf;
 
@@ -19,8 +10,9 @@ use crate::inference::{
     infer_sex_detail_from_variant_file,
 };
 use crate::input::InputFormat;
-use crate::{ConversionConfig, OutputFormat, convert_dtc_file};
+use crate::{ConversionConfig, convert_dtc_file};
 
+use clap::ValueEnum;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -29,31 +21,17 @@ fn to_py_err(e: anyhow::Error) -> PyErr {
     PyRuntimeError::new_err(format!("{e:#}"))
 }
 
-fn parse_output_format(s: &str) -> PyResult<OutputFormat> {
-    match s.to_lowercase().as_str() {
-        "vcf" => Ok(OutputFormat::Vcf),
-        "bcf" => Ok(OutputFormat::Bcf),
-        "plink" => Ok(OutputFormat::Plink),
-        other => Err(PyValueError::new_err(format!(
-            "unknown output format: {other}"
-        ))),
-    }
+/// The option called `value` on the command line.
+fn choice<T: ValueEnum>(option: &str, value: &str) -> PyResult<T> {
+    T::from_str(value, true)
+        .map_err(|_| PyValueError::new_err(format!("unknown {option}: {value}")))
 }
 
 fn resolve_input_format(path: &std::path::Path, hint: Option<&str>) -> PyResult<InputFormat> {
-    let fmt = match hint.map(|h| h.to_lowercase()).as_deref() {
-        None | Some("auto") => InputFormat::detect(path),
-        Some("dtc") => InputFormat::Dtc,
-        Some("vcf") => InputFormat::Vcf,
-        Some("bcf") => InputFormat::Bcf,
-        Some("genomestudio" | "genome-studio") => InputFormat::GenomeStudio,
-        Some(other) => {
-            return Err(PyValueError::new_err(format!(
-                "unknown input format: {other}"
-            )));
-        }
-    };
-    Ok(fmt)
+    match hint.map(|hint| choice("input_format", hint)).transpose()? {
+        None | Some(InputFormat::Auto) => Ok(InputFormat::detect(path)),
+        Some(format) => Ok(format),
+    }
 }
 
 fn sex_to_str(sex: crate::cli::Sex) -> &'static str {
@@ -64,14 +42,12 @@ fn sex_to_str(sex: crate::cli::Sex) -> &'static str {
     }
 }
 
-/// Run a full DTC->VCF/BCF/PLINK conversion *in process* and return the
-/// summary statistics as a dict. Unlike the subprocess wrapper, this does
-/// not write or parse a `_report.json` sidecar.
+/// Convert a file and return the counts of its records as a dict.
 #[pyfunction]
 #[pyo3(signature = (input, output, *, assembly="GRCh38", input_format=None,
                     output_format="vcf", sample=None, reference=None,
                     reference_fai=None, panel=None, input_build=None,
-                    variants_only=false, standardize=false,
+                    sex=None, variants_only=false, standardize=false,
                     set_failed_calls_missing=false))]
 #[allow(clippy::too_many_arguments)]
 fn convert(
@@ -86,44 +62,34 @@ fn convert(
     reference_fai: Option<PathBuf>,
     panel: Option<PathBuf>,
     input_build: Option<String>,
+    sex: Option<&str>,
     variants_only: bool,
     standardize: bool,
     set_failed_calls_missing: bool,
 ) -> PyResult<Py<PyDict>> {
-    let in_fmt = resolve_input_format(&input, input_format)?;
-    let out_fmt = parse_output_format(output_format)?;
-    let sample_id = sample.unwrap_or_else(|| "sample".to_string());
-
+    // The clinical-safety gates keep the defaults of the command line, so an
+    // empty, malformed or wrong-build input fails here too.
     let config = ConversionConfig {
-        input: input.clone(),
-        input_format: in_fmt,
-        input_origin: input.to_string_lossy().to_string(),
-        reference_fasta: reference.clone(),
+        input_format: resolve_input_format(&input, input_format)?,
+        output_format: choice("output_format", output_format)?,
+        sex: sex.map(|sex| choice("sex", sex)).transpose()?,
+        sample_id: sample.unwrap_or_else(|| "sample".to_string()),
         reference_origin: reference.as_ref().map(|p| p.to_string_lossy().to_string()),
-        reference_fai: reference_fai.clone(),
+        reference_fasta: reference,
         reference_fai_origin: reference_fai
             .as_ref()
             .map(|p| p.to_string_lossy().to_string()),
-        output,
-        output_dir: None,
-        output_format: out_fmt,
-        sample_id,
+        reference_fai,
         assembly: assembly.to_string(),
         include_reference_sites: !variants_only,
         set_failed_calls_missing,
-        sex: None,
         par_boundaries: crate::reference::ParBoundaries::new(assembly),
         standardize,
         panel,
         input_build,
-        // Clinical-safety gates use the same production defaults as the CLI so
-        // empty/malformed/wrong-build inputs fail loud here too.
-        min_emitted_variants: crate::conversion::DEFAULT_MIN_EMITTED_VARIANTS,
-        min_build_confidence: crate::conversion::DEFAULT_MIN_BUILD_CONFIDENCE,
-        max_parse_error_ratio: crate::conversion::DEFAULT_MAX_PARSE_ERROR_RATIO,
+        ..ConversionConfig::new(input, output)
     };
 
-    // Heavy work: release the GIL so other Python threads can run.
     let summary = py.detach(|| convert_dtc_file(config)).map_err(to_py_err)?;
 
     let d = PyDict::new(py);
@@ -153,13 +119,8 @@ fn convert(
     Ok(d.into())
 }
 
-/// Infer biological sex from a genome file, returning the call plus the
-/// underlying evidence metrics (which the subprocess wrapper cannot expose
-/// — it never surfaces these from a standalone call).
-// Named `infer_sex_py` (not `infer_sex`) so the `#[pyfunction]`-generated
-// helper module does not collide with the `infer_sex` *crate* dependency
-// (`--extern infer_sex`) once this binding lives in-tree. `#[pyo3(name = ...)]`
-// keeps the Python-facing name `infer_sex`.
+/// Infer the sex from a genome file, and return it with the measures behind it.
+// `#[pyfunction]` makes a module of the function's name, which would hide the crate `infer_sex`.
 #[pyfunction]
 #[pyo3(name = "infer_sex", signature = (input, *, input_format=None, build="GRCh38"))]
 fn infer_sex_py(
@@ -231,13 +192,10 @@ fn detect_build(
     Ok(d.into())
 }
 
-/// The native `convert_genome` extension module. Registered under the name
-/// `_convert_genome` (see `python/pyproject.toml` `module-name`) and
-/// re-exported by the Python package's `__init__.py`.
 #[pymodule]
 #[pyo3(name = "_convert_genome")]
 fn convert_genome_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("__doc__", "Native in-process convert_genome core (PyO3).")?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(convert, m)?)?;
     m.add_function(wrap_pyfunction!(infer_sex_py, m)?)?;
     m.add_function(wrap_pyfunction!(detect_build, m)?)?;

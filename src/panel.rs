@@ -5,12 +5,11 @@
 //! to represent novel alleles from user data.
 
 use std::collections::HashMap;
-use std::io::BufReader;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use noodles::vcf;
-use noodles::vcf::variant::record::AlternateBases as _;
+use noodles::vcf::variant::record::{AlternateBases as _, ReferenceBases as _};
+use noodles::{bcf, vcf};
 
 /// A site definition from the reference panel.
 #[derive(Debug, Clone)]
@@ -56,20 +55,9 @@ impl PanelSite {
     /// Find the index of an allele (0 = REF, 1+ = ALT).
     /// Returns None if allele is not present.
     pub fn allele_index(&self, allele: &str) -> Option<usize> {
-        if allele.eq_ignore_ascii_case(&self.ref_allele) {
-            return Some(0);
-        }
-        for (i, alt) in self.alt_alleles.iter().enumerate() {
-            if allele.eq_ignore_ascii_case(alt) {
-                return Some(i + 1);
-            }
-        }
-        None
-    }
-
-    /// Check if this site contains the given allele.
-    pub fn has_allele(&self, allele: &str) -> bool {
-        self.allele_index(allele).is_some()
+        std::iter::once(&self.ref_allele)
+            .chain(&self.alt_alleles)
+            .position(|known| known.eq_ignore_ascii_case(allele))
     }
 }
 
@@ -155,179 +143,51 @@ impl CompactRecord {
 pub struct PanelIndex {
     /// Chromosome name (panel naming) -> its records, sorted by position.
     records: HashMap<String, Vec<CompactRecord>>,
-    /// Chromosome order from the panel header for sorting output
-    chrom_order: Vec<String>,
     record_count: usize,
 }
 
 impl PanelIndex {
-    /// Load a panel index from a VCF file.
-    /// Only loads site definitions (chrom, pos, ref, alt), not genotypes.
+    /// Load the sites (chrom, pos, ref, alt and allele counts, not genotypes) of a VCF or BCF.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-
-        if ext == "bcf" {
-            Self::load_bcf(path)
-        } else {
-            Self::load_vcf(path)
-        }
-    }
-
-    fn load_vcf<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref();
-        let reader = crate::smart_reader::open_input(path)
-            .with_context(|| format!("failed to open panel {}", path.display()))?;
-
-        let mut vcf_reader = vcf::io::Reader::new(reader);
-        let header = vcf_reader.read_header()?;
-
-        // Extract chromosome order from header contigs
-        let chrom_order: Vec<String> = header.contigs().keys().map(|k| k.to_string()).collect();
-
-        let mut index = Self {
-            chrom_order,
-            ..Self::default()
-        };
-        let mut record_count = 0u64;
-
-        let mut record = vcf::Record::default();
-        loop {
-            if vcf_reader.read_record(&mut record)? == 0 {
-                break;
-            }
-            record_count += 1;
-
-            let chrom = record.reference_sequence_name().to_string();
-            let pos = record
-                .variant_start()
-                .transpose()?
-                .map(|p| usize::from(p) as u64)
-                .unwrap_or(0);
-
-            let ref_allele = record.reference_bases().to_string();
-            let alt_alleles: Vec<String> = record
-                .alternate_bases()
-                .iter()
-                .map(|a| a.map(|s| s.to_string()))
-                .collect::<std::io::Result<Vec<_>>>()?;
-
-            let (alt_counts, allele_number) =
-                allele_counts(&record.info(), &header, alt_alleles.len());
-
-            index.insert(PanelSite {
-                chrom,
-                pos,
-                id: None,
-                ref_allele,
-                alt_alleles,
-                alt_counts,
-                allele_number,
-            });
-
-            if record_count.is_multiple_of(1_000_000) {
-                tracing::info!("Loaded {} panel sites...", record_count);
-            }
-        }
-
-        index.finish();
-        tracing::info!("Loaded {} panel sites total", index.len());
-
-        Ok(index)
-    }
-
-    fn load_bcf<P: AsRef<Path>>(path: P) -> Result<Self> {
-        use noodles::bcf;
-
-        let file = std::fs::File::open(path.as_ref())
-            .with_context(|| format!("failed to open panel {}", path.as_ref().display()))?;
-
-        let mut bcf_reader = bcf::io::Reader::new(BufReader::new(file));
-        let header = bcf_reader.read_header()?;
-
-        let chrom_order: Vec<String> = header.contigs().keys().map(|k| k.to_string()).collect();
-
-        let mut index = Self {
-            chrom_order,
-            ..Self::default()
-        };
-        let mut record_count = 0u64;
-
-        let string_maps = vcf::header::StringMaps::try_from(&header)?;
-        let mut record = bcf::Record::default();
-        loop {
-            if bcf_reader.read_record(&mut record)? == 0 {
-                break;
-            }
-            record_count += 1;
-
-            let chrom = record.reference_sequence_name(&string_maps)?.to_string();
-            let pos = record
-                .variant_start()
-                .transpose()?
-                .map(|p| usize::from(p) as u64)
-                .unwrap_or(0);
-
-            let ref_allele = std::str::from_utf8(record.reference_bases().as_ref())?.to_string();
-            let alt_alleles: Vec<String> = record
-                .alternate_bases()
-                .iter()
-                .map(|a| a.map(|s| s.to_string()))
-                .collect::<std::io::Result<Vec<_>>>()?;
-
-            let (alt_counts, allele_number) =
-                allele_counts(&record.info(), &header, alt_alleles.len());
-
-            index.insert(PanelSite {
-                chrom,
-                pos,
-                id: None,
-                ref_allele,
-                alt_alleles,
-                alt_counts,
-                allele_number,
-            });
-
-            if record_count.is_multiple_of(1_000_000) {
-                tracing::info!("Loaded {} panel sites...", record_count);
-            }
-        }
-
-        index.finish();
-        tracing::info!("Loaded {} panel sites total", index.len());
-
-        Ok(index)
-    }
-
-    /// Build an index from records (tests and library callers).
-    pub fn from_sites(sites: impl IntoIterator<Item = PanelSite>) -> Self {
         let mut index = Self::default();
-        for site in sites {
-            if !index.chrom_order.contains(&site.chrom) {
-                index.chrom_order.push(site.chrom.clone());
+        let input = crate::smart_reader::open_input(path)
+            .with_context(|| format!("failed to open panel {}", path.display()))?;
+        if is_bcf(path) {
+            let mut reader = bcf::io::Reader::from(input);
+            let header = reader.read_header()?;
+            let mut record = bcf::Record::default();
+            while reader.read_record(&mut record)? != 0 {
+                index.insert(read_site(&record, &header)?);
             }
-            index.insert(site);
+        } else {
+            let mut reader = vcf::io::Reader::new(input);
+            let header = reader.read_header()?;
+            let mut record = vcf::Record::default();
+            while reader.read_record(&mut record)? != 0 {
+                index.insert(read_site(&record, &header)?);
+            }
         }
-        index.finish();
-        index
+        for records in index.records.values_mut() {
+            // Stable: records at one position keep their file order.
+            records.sort_by_key(|r| r.pos);
+            records.shrink_to_fit();
+        }
+        tracing::info!("Loaded {} panel sites total", index.len());
+        Ok(index)
     }
 
     fn insert(&mut self, site: PanelSite) {
         self.record_count += 1;
+        if self.record_count.is_multiple_of(1_000_000) {
+            tracing::info!("Loaded {} panel sites...", self.record_count);
+        }
         let compact = CompactRecord::from_site(&site);
         match self.records.get_mut(site.chrom.as_str()) {
             Some(records) => records.push(compact),
             None => {
                 self.records.insert(site.chrom, vec![compact]);
             }
-        }
-    }
-
-    fn finish(&mut self) {
-        for records in self.records.values_mut() {
-            // Stable: records at one position keep their file order.
-            records.sort_by_key(|r| r.pos);
-            records.shrink_to_fit();
         }
     }
 
@@ -387,11 +247,6 @@ impl PanelIndex {
     /// Check if the index is empty.
     pub fn is_empty(&self) -> bool {
         self.record_count == 0
-    }
-
-    /// Get chromosome order from the panel header.
-    pub fn chrom_order(&self) -> &[String] {
-        &self.chrom_order
     }
 }
 
@@ -476,7 +331,7 @@ pub struct PaddedPanel {
     /// Additional ALTs added to existing sites: (chrom, pos) -> new ALTs to append
     added_alts: HashMap<(String, u64), Vec<String>>,
     /// Entirely novel sites not in original panel
-    novel_sites: Vec<PanelSite>,
+    novel_sites: HashMap<(String, u64), PanelSite>,
     /// Harmonization outcome counts.
     pub qc: PanelQc,
     /// Per-chromosome claims, keyed by the panel's chromosome name.
@@ -489,7 +344,7 @@ impl PaddedPanel {
         Self {
             original,
             added_alts: HashMap::new(),
-            novel_sites: Vec::new(),
+            novel_sites: HashMap::new(),
             qc: PanelQc::default(),
             claims: HashMap::new(),
         }
@@ -506,13 +361,8 @@ impl PaddedPanel {
         Some(claims)
     }
 
-    /// Get the original panel site, if any.
-    pub fn get_original(&self, chrom: &str, pos: u64) -> Option<PanelSite> {
-        self.original.get(chrom, pos)
-    }
-
-    /// Get allele index for a base at a position.
-    /// If the allele is novel, adds it to the padded panel and returns the new index.
+    /// Index of an allele at a position (0 = REF), after adding what the panel lacks: the allele to
+    /// its site, or a whole novel site.
     pub fn get_or_add_allele_index(
         &mut self,
         chrom: &str,
@@ -521,81 +371,27 @@ impl PaddedPanel {
         ref_base: &str,
     ) -> usize {
         if let Some(site) = self.original.get(chrom, pos) {
-            // Site exists in panel - USE CANONICAL CHROM NAME FROM SITE
-            // This ensures added_alts is keyed by "chr1" even if user passed "1"
-            let canonical_key = (site.chrom.clone(), pos);
-
-            if let Some(idx) = site.allele_index(allele) {
-                return idx;
+            if let Some(index) = site.allele_index(allele) {
+                return index;
             }
-
-            // Allele not in panel - add it
-            let added = self.added_alts.entry(canonical_key).or_default();
-
-            // Check if we already added this allele
-            for (i, added_alt) in added.iter().enumerate() {
-                if added_alt.eq_ignore_ascii_case(allele) {
-                    return site.alt_alleles.len() + 1 + i;
-                }
-            }
-
-            // Add new allele
-            added.push(allele.to_string());
-            tracing::debug!(
-                "Adding novel ALT {} to panel site {}:{} (index {})",
-                allele,
-                chrom,
-                pos,
-                site.alt_alleles.len() + added.len()
-            );
-            site.alt_alleles.len() + added.len()
-        } else {
-            // Site not in panel - create novel site
-            // Check if we already have this novel site
-            for site in &mut self.novel_sites {
-                if site.chrom == chrom && site.pos == pos {
-                    if let Some(idx) = site.allele_index(allele) {
-                        return idx;
-                    }
-                    // Add allele to existing novel site
-                    site.alt_alleles.push(allele.to_string());
-                    return site.alt_alleles.len();
-                }
-            }
-
-            // Create entirely new site
-            let alt_alleles = if allele.eq_ignore_ascii_case(ref_base) {
-                vec![]
-            } else {
-                vec![allele.to_string()]
-            };
-
-            let site = PanelSite {
-                chrom: chrom.to_string(),
-                pos,
-                id: None,
-                ref_allele: ref_base.to_string(),
-                alt_alleles,
-                alt_counts: Vec::new(),
-                allele_number: None,
-            };
-
-            tracing::debug!(
-                "Adding novel site {}:{} REF={} ALT={:?}",
-                chrom,
-                pos,
-                ref_base,
-                site.alt_alleles
-            );
-
-            let idx = if allele.eq_ignore_ascii_case(ref_base) {
-                0
-            } else {
-                1
-            };
-            self.novel_sites.push(site);
-            idx
+            // Keyed by the panel's name for the contig, whatever the input calls it.
+            let added = self.added_alts.entry((site.chrom, pos)).or_default();
+            let known = added.iter().position(|a| a.eq_ignore_ascii_case(allele));
+            let index = known.unwrap_or_else(|| {
+                added.push(allele.to_string());
+                added.len() - 1
+            });
+            return site.alt_alleles.len() + 1 + index;
         }
+
+        let site = self
+            .novel_sites
+            .entry((chrom.to_string(), pos))
+            .or_insert_with(|| PanelSite::new(chrom, pos, ref_base, &[]));
+        site.allele_index(allele).unwrap_or_else(|| {
+            site.alt_alleles.push(allele.to_string());
+            site.alt_alleles.len()
+        })
     }
 
     /// Get count of sites with added ALTs.
@@ -634,18 +430,47 @@ impl PaddedPanel {
         self.added_alts.get(&(alternate_chrom_name(chrom), pos))
     }
 
-    /// Iterate over all novel sites.
+    /// Iterate over all novel sites, in no particular order.
     pub fn novel_sites(&self) -> impl Iterator<Item = &PanelSite> {
-        self.novel_sites.iter()
+        self.novel_sites.values()
     }
 }
 
+pub(crate) fn is_bcf(panel: &Path) -> bool {
+    panel
+        .extension()
+        .is_some_and(|extension| extension == "bcf")
+}
+
 /// `chr1` <-> `1`.
-fn alternate_chrom_name(chrom: &str) -> String {
+pub(crate) fn alternate_chrom_name(chrom: &str) -> String {
     match chrom.strip_prefix("chr") {
         Some(bare) => bare.to_string(),
         None => format!("chr{chrom}"),
     }
+}
+
+fn read_site(record: &dyn vcf::variant::Record, header: &vcf::Header) -> Result<PanelSite> {
+    let start = record.variant_start().transpose()?;
+    let ref_bases = record
+        .reference_bases()
+        .iter()
+        .collect::<std::io::Result<_>>()?;
+    let alt_alleles = record
+        .alternate_bases()
+        .iter()
+        .map(|alt| alt.map(str::to_string))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let (alt_counts, allele_number) = allele_counts(&record.info(), header, alt_alleles.len());
+    Ok(PanelSite {
+        chrom: record.reference_sequence_name(header)?.to_string(),
+        pos: start.map_or(0, usize::from) as u64,
+        id: None,
+        ref_allele: String::from_utf8(ref_bases)?,
+        alt_alleles,
+        alt_counts,
+        allele_number,
+    })
 }
 
 /// Read INFO/AC (one per ALT) and INFO/AN from a panel record, when present.
@@ -696,15 +521,6 @@ mod tests {
         assert_eq!(site.allele_index("G"), Some(1));
         assert_eq!(site.allele_index("T"), Some(2));
         assert_eq!(site.allele_index("C"), None);
-    }
-
-    #[test]
-    fn panel_site_has_allele() {
-        let site = PanelSite::new("1", 1000, "A", &["G"]);
-
-        assert!(site.has_allele("A"));
-        assert!(site.has_allele("G"));
-        assert!(!site.has_allele("T"));
     }
 
     #[test]

@@ -9,7 +9,6 @@ use std::{
 use anyhow::Result;
 use convert_genome::cli::Sex;
 use convert_genome::input::InputFormat;
-use convert_genome::reference::ParBoundaries;
 use convert_genome::source_ref::load_source_reference;
 use convert_genome::{ConversionConfig, ConversionSummary, OutputFormat, convert_dtc_file};
 use serial_test::serial;
@@ -44,28 +43,14 @@ fn config(
     format: OutputFormat,
 ) -> ConversionConfig {
     ConversionConfig {
-        input: input.to_path_buf(),
         input_format: InputFormat::Vcf,
-        input_origin: "input.vcf".into(),
-        reference_fasta: None,
-        reference_origin: None,
-        reference_fai: None,
-        reference_fai_origin: None,
-        output: output.to_path_buf(),
-        output_dir: None,
         output_format: format,
-        sample_id: "S1".into(),
-        assembly: "GRCh38".into(),
-        include_reference_sites: true,
-        set_failed_calls_missing: false,
         sex: Some(Sex::Female),
-        par_boundaries: ParBoundaries::new("GRCh38"),
-        standardize: false,
-        panel: None,
         input_build: Some(input_build.into()),
         min_emitted_variants: 0,
         min_build_confidence: 0.0,
         max_parse_error_ratio: 0.0,
+        ..ConversionConfig::new(input.to_path_buf(), output.to_path_buf())
     }
 }
 

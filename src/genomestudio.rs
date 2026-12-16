@@ -36,19 +36,6 @@ use thiserror::Error;
 
 use crate::dtc::{ArrayMetrics, Record as DtcRecord};
 
-/// Metadata captured from the `[Header]` block of a Final Report.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReportMetadata {
-    /// `GSGT Version` value, e.g. `2.0.5`.
-    pub gsgt_version: Option<String>,
-    /// The manifest (`.bpm`) the chip was processed against, from `Content`.
-    pub manifest: Option<String>,
-    /// `Num SNPs` value, if present and parseable.
-    pub num_snps: Option<u64>,
-    /// `Num Samples` value, if present and parseable.
-    pub num_samples: Option<u64>,
-}
-
 /// Errors that can arise while reading a GenomeStudio Final Report.
 #[derive(Debug, Error)]
 pub enum GsError {
@@ -171,9 +158,7 @@ pub struct Reader<R> {
     buf: String,
     /// The first `Sample ID` we observed; rows from other samples are skipped.
     locked_sample: Option<String>,
-    /// Count of rows skipped because they belonged to a second/third sample.
-    pub skipped_other_sample: u64,
-    metadata: ReportMetadata,
+    num_samples: Option<u64>,
 }
 
 impl<R> Reader<R>
@@ -185,158 +170,112 @@ where
     /// Returns an error if the stream is not a Final Report or lacks the
     /// required columns (including `Plus`-strand alleles).
     pub fn new(mut inner: R) -> Result<Self, GsError> {
-        let mut metadata = ReportMetadata::default();
+        let mut num_samples = None;
+        let mut in_data = false;
         let mut line: u64 = 0;
         let mut buf = String::new();
-
-        // 1. Walk the [Header] block, capturing metadata, until [Data].
-        loop {
+        let columns = loop {
             buf.clear();
-            let n = inner.read_line(&mut buf)?;
-            if n == 0 {
-                return Err(GsError::MissingDataSection);
+            if inner.read_line(&mut buf)? == 0 {
+                return Err(if in_data {
+                    GsError::MissingColumnHeader
+                } else {
+                    GsError::MissingDataSection
+                });
             }
             line += 1;
-            let trimmed = strip_bom(buf.trim_end_matches(['\n', '\r']).trim());
-
-            if trimmed.is_empty() {
-                continue;
+            let text = buf.trim();
+            if in_data && !text.is_empty() {
+                break ColumnMap::from_header(&text.split(',').collect::<Vec<_>>())?;
             }
-            if trimmed.eq_ignore_ascii_case("[data]") {
-                break;
-            }
-            if trimmed.eq_ignore_ascii_case("[header]") {
-                continue;
-            }
-            // Header metadata lines are "Key,Value" (Content uses "Key,,Value").
-            absorb_metadata(trimmed, &mut metadata);
-        }
-
-        // 2. Next non-empty line is the column header.
-        let header_line = loop {
-            buf.clear();
-            let n = inner.read_line(&mut buf)?;
-            if n == 0 {
-                return Err(GsError::MissingColumnHeader);
-            }
-            line += 1;
-            let trimmed = buf.trim_end_matches(['\n', '\r']).trim();
-            if !trimmed.is_empty() {
-                break trimmed.to_string();
+            let text = strip_bom(text);
+            in_data |= text.eq_ignore_ascii_case("[data]");
+            if let Some((key, value)) = text.split_once(',')
+                && key.trim().eq_ignore_ascii_case("num samples")
+            {
+                num_samples = value.trim().trim_start_matches(',').trim().parse().ok();
             }
         };
-
-        let header_fields: Vec<&str> = header_line.split(',').collect();
-        let columns = ColumnMap::from_header(&header_fields)?;
 
         Ok(Self {
             inner,
             columns,
             line,
-            buf: String::new(),
+            buf,
             locked_sample: None,
-            skipped_other_sample: 0,
-            metadata,
+            num_samples,
         })
     }
 
-    /// Metadata parsed from the `[Header]` block.
-    pub fn metadata(&self) -> &ReportMetadata {
-        &self.metadata
+    /// `Num Samples` in the `[Header]` block.
+    pub fn num_samples(&self) -> Option<u64> {
+        self.num_samples
     }
 
     fn parse_data_line(&mut self, raw: &str) -> Result<Option<DtcRecord>, GsError> {
-        let fields: Vec<&str> = raw.split(',').map(|s| s.trim()).collect();
-        // Require the exact column count. A short row means truncation; a long
-        // row means an embedded delimiter shifted every column (GenomeStudio
-        // Final Reports are unquoted CSV, so a stray comma silently misaligns
-        // SNP/chr/pos/genotype). Either way we refuse to emit a misread record.
-        // A single trailing empty field (stray terminal comma) is tolerated.
-        let n = fields.len();
-        let width = self.columns.width;
-        let acceptable = n == width || (n == width + 1 && fields[n - 1].is_empty());
-        if !acceptable {
+        let line = self.line;
+        let columns = self.columns;
+        let fields: Vec<&str> = raw.split(',').map(str::trim).collect();
+        // The report is unquoted CSV, so a row of another width was cut short or has a comma in
+        // a field, and its columns cannot be told apart. One trailing comma does no harm.
+        let is_whole = fields.len() == columns.width
+            || (fields.len() == columns.width + 1 && fields[columns.width].is_empty());
+        if !is_whole {
             return Err(GsError::FieldCount {
-                line: self.line,
-                expected: width,
-                found: n,
+                line,
+                expected: columns.width,
+                found: fields.len(),
             });
         }
 
-        // Single-sample lock: convert_genome emits one sample. Process the
-        // first Sample ID we see; skip rows belonging to later samples.
-        if let Some(idx) = self.columns.sample_id {
-            let sample = fields[idx];
-            match &self.locked_sample {
-                None => self.locked_sample = Some(sample.to_string()),
-                Some(locked) if locked != sample => {
-                    self.skipped_other_sample += 1;
-                    return Ok(None);
-                }
-                Some(_) => {}
-            }
+        // The output has one sample: the first one in the report.
+        if let Some(sample) = columns.sample_id.map(|column| fields[column])
+            && self.locked_sample.get_or_insert_with(|| sample.to_string()) != sample
+        {
+            return Ok(None);
         }
 
-        let chromosome = fields[self.columns.chr].trim();
+        let chromosome = fields[columns.chr];
         if chromosome.is_empty() {
-            // No useful coordinate; skip silently (intensity-only probes).
+            // An intensity-only probe.
             return Ok(None);
         }
-
-        let position_str = fields[self.columns.position].trim();
-        let position = position_str
-            .parse::<u64>()
-            .map_err(|_| GsError::InvalidPosition {
-                line: self.line,
-                value: position_str.to_string(),
-            })?;
+        let value = fields[columns.position];
+        let position = value.parse::<u64>().map_err(|_| GsError::InvalidPosition {
+            line,
+            value: value.to_string(),
+        })?;
         if position == 0 {
-            // Unmapped probe (Position 0); nothing to emit.
+            // An unmapped probe.
             return Ok(None);
         }
-
-        let a1 = fields[self.columns.allele1_plus].trim();
-        let a2 = fields[self.columns.allele2_plus].trim();
-        let genotype = join_alleles(a1, a2);
-
-        let snp_name = fields[self.columns.snp_name].trim();
-        let id = if snp_name.is_empty() || snp_name == "." {
-            None
-        } else if crate::dtc::is_valid_vcf_id(snp_name) {
-            Some(snp_name.to_string())
-        } else {
-            return Err(GsError::InvalidId {
-                line: self.line,
-                value: snp_name.to_string(),
-            });
-        };
-
-        let num = |idx: Option<usize>| -> Option<f32> {
-            let s = fields[idx?].trim();
-            // Empty and non-finite values (GenomeStudio writes `NaN` for
-            // intensity-only loci) become missing, not invalid VCF floats.
-            if s.is_empty() {
-                return None;
+        let id = match fields[columns.snp_name] {
+            "" | "." => None,
+            name if crate::dtc::is_valid_vcf_id(name) => Some(name.to_string()),
+            name => {
+                return Err(GsError::InvalidId {
+                    line,
+                    value: name.to_string(),
+                });
             }
-            s.parse::<f32>().ok().filter(|v| v.is_finite())
         };
-        let metrics = ArrayMetrics {
-            baf: num(self.columns.baf),
-            lrr: num(self.columns.lrr),
-            gencall: num(self.columns.gencall),
-            gentrain: num(self.columns.gentrain),
+        // `NaN`, which marks an intensity-only locus, is a missing value.
+        let metric = |column: Option<usize>| {
+            let value: f32 = fields[column?].parse().ok()?;
+            value.is_finite().then_some(value)
         };
-
         Ok(Some(DtcRecord {
             id,
             chromosome: chromosome.to_string(),
             position,
-            genotype,
-            metrics: if metrics.is_empty() {
-                None
-            } else {
-                Some(metrics)
-            },
+            genotype: join_alleles(fields[columns.allele1_plus], fields[columns.allele2_plus]),
+            metrics: ArrayMetrics {
+                baf: metric(columns.baf),
+                lrr: metric(columns.lrr),
+                gencall: metric(columns.gencall),
+                gentrain: metric(columns.gentrain),
+            }
+            .or_none(),
         }))
     }
 }
@@ -349,29 +288,24 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            self.buf.clear();
-            match self.inner.read_line(&mut self.buf) {
+            // Taken out, so that a line of it can be read while `self` changes.
+            let mut buf = std::mem::take(&mut self.buf);
+            buf.clear();
+            match self.inner.read_line(&mut buf) {
                 Ok(0) => return None,
-                Ok(_) => {
-                    self.line += 1;
-                    let trimmed = self.buf.trim_end_matches(['\n', '\r']).trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    // Some exports append a trailing "[Data]"-less footer? None
-                    // known, but guard against stray section markers.
-                    if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                        continue;
-                    }
-                    // Take ownership so we don't borrow self.buf while &mut self.
-                    let owned = trimmed.to_string();
-                    match self.parse_data_line(&owned) {
-                        Ok(Some(rec)) => return Some(Ok(rec)),
-                        Ok(None) => continue,
-                        Err(e) => return Some(Err(e)),
-                    }
-                }
+                Ok(_) => self.line += 1,
                 Err(e) => return Some(Err(GsError::Io(e))),
+            }
+            let line = buf.trim();
+            let is_marker = line.starts_with('[') && line.ends_with(']');
+            let record = if line.is_empty() || is_marker {
+                Ok(None)
+            } else {
+                self.parse_data_line(line)
+            };
+            self.buf = buf;
+            if let Some(record) = record.transpose() {
+                return Some(record);
             }
         }
     }
@@ -390,22 +324,6 @@ fn join_alleles(a1: &str, a2: &str) -> String {
     }
 }
 
-/// Parse a `"Key,Value"` (or `"Key,,Value"`) header line into metadata.
-fn absorb_metadata(line: &str, meta: &mut ReportMetadata) {
-    let mut parts = line.splitn(2, ',');
-    let key = parts.next().unwrap_or("").trim();
-    let rest = parts.next().unwrap_or("").trim();
-    // `Content` uses an empty middle field: "Content,,Manifest.bpm".
-    let value = rest.trim_start_matches(',').trim();
-    match key.to_ascii_lowercase().as_str() {
-        "gsgt version" => meta.gsgt_version = Some(value.to_string()),
-        "content" => meta.manifest = Some(value.to_string()),
-        "num snps" => meta.num_snps = value.parse().ok(),
-        "num samples" => meta.num_samples = value.parse().ok(),
-        _ => {}
-    }
-}
-
 fn strip_bom(s: &str) -> &str {
     s.strip_prefix('\u{feff}').unwrap_or(s)
 }
@@ -414,30 +332,17 @@ fn strip_bom(s: &str) -> &str {
 /// Report? True when the first non-empty, non-BOM content is the `[Header]`
 /// (or `[Data]`) section marker, or mentions `GSGT Version`.
 pub fn looks_like_genome_studio(buf: &[u8]) -> bool {
-    // Inspect only the first few non-empty lines.
-    let text = match std::str::from_utf8(buf) {
-        Ok(t) => t,
-        Err(_) => {
-            // Fall back to lossy on the valid prefix.
-            let valid = buf.iter().take_while(|&&b| b.is_ascii()).count();
-            std::str::from_utf8(&buf[..valid]).unwrap_or("")
-        }
-    };
-    for line in text.lines().take(8) {
-        let t = strip_bom(line.trim());
-        if t.is_empty() {
-            continue;
-        }
-        if t.eq_ignore_ascii_case("[header]") || t.eq_ignore_ascii_case("[data]") {
-            return true;
-        }
-        if t.to_ascii_lowercase().starts_with("gsgt version") {
-            return true;
-        }
-        // First meaningful line is something else → not a Final Report.
-        return false;
-    }
-    false
+    let text = std::str::from_utf8(buf).unwrap_or_else(|_| {
+        let ascii = buf.iter().take_while(|byte| byte.is_ascii()).count();
+        std::str::from_utf8(&buf[..ascii]).unwrap_or_default()
+    });
+    text.lines()
+        .take(8)
+        .map(|line| strip_bom(line.trim()).to_ascii_lowercase())
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| {
+            line == "[header]" || line == "[data]" || line.starts_with("gsgt version")
+        })
 }
 
 #[cfg(test)]
@@ -464,16 +369,10 @@ S1,rs400,2,0,0.00,0.50,C,C,C,C
     }
 
     #[test]
-    fn parses_header_metadata() {
-        let r = reader(SAMPLE);
-        let m = r.metadata();
-        assert_eq!(m.gsgt_version.as_deref(), Some("2.0.5"));
-        assert_eq!(
-            m.manifest.as_deref(),
-            Some("GxGComprehensiveGSAv2-2_20031858_A2.bpm")
-        );
-        assert_eq!(m.num_snps, Some(4));
-        assert_eq!(m.num_samples, Some(1));
+    fn reads_the_number_of_samples() {
+        assert_eq!(reader(SAMPLE).num_samples(), Some(1));
+        let padded = SAMPLE.replace("Num Samples,1", "Num Samples,,2");
+        assert_eq!(reader(&padded).num_samples(), Some(2));
     }
 
     #[test]
@@ -526,10 +425,7 @@ rs1,1,100,-0.12,0.48,0.97,0.81,A,G
 
     #[test]
     fn rejects_snp_name_with_forbidden_chars() {
-        // Whitespace is forbidden in the VCF ID field. It must be rejected at parse
-        // time as GsError::InvalidId so the row is skipped with a counted warning,
-        // instead of surviving into the RecordBuf and crashing the whole conversion
-        // deep in the serializer.
+        // Whitespace in an ID would stop the whole conversion when the record is written.
         let report = "\
 [Data]
 SNP Name,Chr,Position,Allele1 - Plus,Allele2 - Plus
@@ -575,12 +471,10 @@ S2,rs1,1,100,C,C
 S1,rs2,1,200,G,T
 S2,rs2,1,200,T,T
 ";
-        let mut r = Reader::new(multi.as_bytes()).unwrap();
-        let recs: Vec<_> = (&mut r).map(|x| x.unwrap()).collect();
+        let recs: Vec<_> = reader(multi).map(|r| r.unwrap()).collect();
         assert_eq!(recs.len(), 2);
         assert_eq!(recs[0].genotype, "AA");
         assert_eq!(recs[1].genotype, "GT");
-        assert_eq!(r.skipped_other_sample, 2);
     }
 
     #[test]

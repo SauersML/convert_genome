@@ -1,6 +1,8 @@
 use anyhow::Context;
 use noodles::vcf::variant::record_buf::samples::sample::Value;
-use noodles::vcf::variant::record_buf::{AlternateBases, RecordBuf, Samples, samples::Keys};
+use noodles::vcf::variant::record_buf::{
+    AlternateBases, Info, RecordBuf, Samples, info::field::Value as InfoValue, samples::Keys,
+};
 use noodles::{bcf, vcf};
 use std::io::{self, BufRead};
 use std::path::Path;
@@ -13,16 +15,10 @@ use crate::dtc::{Allele as DtcAllele, ReadError, Record as DtcRecord};
 use crate::external_sort::{
     DtcExternalSorter, DtcOrder, RecordExternalSorter, RecordOrder, SortFormat, SortedRecordIter,
 };
+use crate::harmonize::complement;
+use crate::panel_apply::{ABSENT_GENOTYPES_KEY, InputQcMeta};
 use crate::reference::{ReferenceGenome, UCSC_HG19_CHRM_LENGTH, canonical_key};
 use clap::ValueEnum;
-
-/// Get optional max records limit from environment variable.
-/// Set `CONVERT_GENOME_MAX_RECORDS=N` to limit buffered records (for OOM protection).
-pub fn get_max_records_limit() -> Option<usize> {
-    std::env::var("CONVERT_GENOME_MAX_RECORDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
 pub enum InputFormat {
@@ -47,43 +43,30 @@ impl InputFormat {
         matches!(self, Self::Dtc | Self::GenomeStudio)
     }
 
+    /// By content under any compression, or else by file name. Other text is taken for an array.
     pub fn detect(path: &Path) -> Self {
-        // Use smart reader to peel off compression layers (GZIP, ZIP, etc.)
-        if let Ok(mut reader) = crate::smart_reader::open_input(path) {
-            // Peek at the beginning of the stream
-            if let Ok(buf) = reader.fill_buf() {
-                if buf.len() >= 3 && &buf[..3] == b"BCF" {
-                    return Self::Bcf;
-                }
-                // Illumina GenomeStudio Final Report: starts with a [Header]
-                // (or [Data]) section marker, or a "GSGT Version" line.
-                if crate::genomestudio::looks_like_genome_studio(buf) {
-                    return Self::GenomeStudio;
-                }
-                // VCF files typically start with '#' (0x23) for header
-                if !buf.is_empty() && buf[0] == b'#' {
-                    // It could be a comment in DTC, but usually VCF starts with ##fileformat=VCF
-                    // We only confidently return VCF if we see the strict header.
-                    if buf.starts_with(b"##fileformat=VCF") {
-                        return Self::Vcf;
-                    }
-                    // If it starts with '#' but not the strict header, it might be DTC with comments.
-                    // We fall through to extension check or DTC default.
-                }
-            }
-        }
-
-        // Fallback: Check file extension if content detection failed or ambiguous
-        // (Though smart_reader failure usually means file error)
-        if let Some(filename) = path.file_name().map(|n| n.to_string_lossy().to_lowercase()) {
-            if filename.ends_with(".vcf.gz") || filename.ends_with(".vcf") {
-                return Self::Vcf;
-            } else if filename.ends_with(".bcf") || filename.ends_with(".bcf.gz") {
+        // An unreadable file is reported when it is opened for conversion.
+        if let Ok(mut reader) = crate::smart_reader::open_input(path)
+            && let Ok(start) = reader.fill_buf()
+        {
+            if start.starts_with(b"BCF") {
                 return Self::Bcf;
             }
+            if crate::genomestudio::looks_like_genome_studio(start) {
+                return Self::GenomeStudio;
+            }
+            // A single `#` also starts the comments of array exports.
+            if start.starts_with(b"##fileformat=VCF") {
+                return Self::Vcf;
+            }
         }
-
-        Self::Dtc // Default fallback for text formats
+        let name = path.file_name().unwrap_or_default();
+        let name = name.to_string_lossy().to_lowercase();
+        match name.strip_suffix(".gz").unwrap_or(&name) {
+            name if name.ends_with(".vcf") => Self::Vcf,
+            name if name.ends_with(".bcf") => Self::Bcf,
+            _ => Self::Dtc,
+        }
     }
 }
 
@@ -153,32 +136,14 @@ impl DtcSource {
             vec![String::from("GT")].into_iter().collect()
         };
 
-        // Get optional limit from environment
-        let max_records = get_max_records_limit();
-
-        let order = if let Some(ref r) = reference {
-            DtcOrder::from_reference(r)
-        } else {
-            DtcOrder::Natural
-        };
+        let order = reference
+            .as_ref()
+            .map_or(DtcOrder::Natural, DtcOrder::from_reference);
         let mut sorter = DtcExternalSorter::new(order);
-
-        // Read records (with optional limit for OOM protection)
         let mut parse_errors = 0;
-        let mut records_read = 0;
-
-        for res in records {
-            if let Some(limit) = max_records
-                && records_read >= limit
-            {
-                tracing::warn!(limit, "reached max_records limit, output is incomplete");
-                break;
-            }
-            match res {
-                Ok(rec) => {
-                    sorter.push(rec)?;
-                    records_read += 1;
-                }
+        for record in records {
+            match record {
+                Ok(record) => sorter.push(record)?,
                 Err(e) if e.is_read_failure() => return Err(io::Error::other(e)),
                 Err(e) => {
                     parse_errors += 1;
@@ -186,7 +151,6 @@ impl DtcSource {
                 }
             }
         }
-
         let records = sorter.finish()?;
 
         Ok(Self {
@@ -263,21 +227,11 @@ impl DtcSource {
             'N'
         };
 
-        // Parse alleles
-        let mut allele_states = match record.parse_alleles() {
-            Ok(states) => states,
-            Err(e) => {
-                summary.invalid_genotypes += 1;
-                tracing::warn!("invalid alleles for {}:{}: {}", canonical_name, position, e);
-                return None;
-            }
-        };
-
-        // Apply Strand Lock
+        let mut allele_states = crate::dtc::parse_genotype(&record.genotype);
         if self.inferred_strand == crate::source_ref::InferredStrand::Reverse {
             for allele in &mut allele_states {
-                if let DtcAllele::Base(s) = allele {
-                    *s = reverse_complement(s);
+                if let DtcAllele::Base(bases) = allele {
+                    *bases = bases.chars().rev().map(complement).collect();
                 }
             }
         }
@@ -297,50 +251,30 @@ impl DtcSource {
                 return None;
             }
             Ploidy::Haploid => {
-                let unique: Vec<_> = allele_states
-                    .iter()
-                    .filter(|&a| *a != DtcAllele::Missing)
-                    .cloned()
+                let called: Vec<_> = allele_states
+                    .into_iter()
+                    .filter(|allele| *allele != DtcAllele::Missing)
                     .collect();
-
-                let mut uniq_vals = unique.clone();
-                uniq_vals.dedup();
-
-                if uniq_vals.is_empty() {
-                    vec![DtcAllele::Missing]
-                } else if uniq_vals.len() == 1 {
-                    vec![uniq_vals[0].clone()]
-                } else {
-                    vec![DtcAllele::Missing]
+                match called.split_first() {
+                    Some((first, rest)) if rest.iter().all(|a| a == first) => vec![first.clone()],
+                    _ => vec![DtcAllele::Missing],
                 }
             }
             Ploidy::Diploid => allele_states,
         };
 
-        // Build Alt Bases
-        let mut alt_bases = Vec::new();
-        for allele in normalized_alleles.iter() {
-            match allele {
-                DtcAllele::Base(base) => {
-                    let b = base.to_uppercase();
-                    let r = reference_base.to_string().to_uppercase();
-                    if b != r && !alt_bases.contains(&b) {
-                        alt_bases.push(b);
-                    }
-                }
-                DtcAllele::Deletion => {
-                    let del = String::from("DEL");
-                    if !alt_bases.contains(&del) {
-                        alt_bases.push(del);
-                    }
-                }
-                DtcAllele::Insertion => {
-                    let ins = String::from("INS");
-                    if !alt_bases.contains(&ins) {
-                        alt_bases.push(ins);
-                    }
-                }
-                DtcAllele::Missing => {}
+        // `format_genotype` looks symbolic alleles up by these bare names.
+        let mut alt_bases: Vec<String> = Vec::new();
+        for allele in &normalized_alleles {
+            let alt = match allele {
+                DtcAllele::Base(base) if *base == reference_base.to_string() => continue,
+                DtcAllele::Base(base) => base.as_str(),
+                DtcAllele::Deletion => "DEL",
+                DtcAllele::Insertion => "INS",
+                DtcAllele::Missing => continue,
+            };
+            if !alt_bases.iter().any(|known| known == alt) {
+                alt_bases.push(alt.to_string());
             }
         }
 
@@ -349,20 +283,21 @@ impl DtcSource {
             return None;
         }
 
-        // Formatted Alts (add < > if needed)
         let formatted_alts: Vec<String> = alt_bases
             .iter()
-            .map(|a| {
-                if a == "DEL" || a == "INS" {
-                    format!("<{}>", a)
-                } else {
-                    a.clone()
-                }
+            .map(|alt| match alt.as_str() {
+                "DEL" | "INS" => format!("<{alt}>"),
+                _ => alt.clone(),
             })
             .collect();
 
-        let alternate_bases = AlternateBases::from(formatted_alts);
-
+        let ids = record
+            .id
+            .iter()
+            .flat_map(|ids| ids.split(';'))
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
         let genotype_string = match format_genotype(&normalized_alleles, reference_base, &alt_bases)
         {
             Ok(s) => s,
@@ -372,14 +307,6 @@ impl DtcSource {
                 return None;
             }
         };
-
-        // Build RecordBuf with IDs
-        let ids = record.id.as_deref().map(|ids| {
-            ids.split(';')
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
-                .collect::<noodles::vcf::variant::record_buf::Ids>()
-        });
 
         // Genotype first, then the array metrics (when this is a GenomeStudio
         // source). Order must match `header_keys` / `ARRAY_METRIC_KEYS`.
@@ -394,40 +321,27 @@ impl DtcSource {
         }
         let samples = Samples::new(self.header_keys.clone(), vec![sample_values]);
 
-        // Build info section
-        let mut info_map: noodles::vcf::variant::record_buf::Info = Default::default();
-
-        let has_del = alt_bases.iter().any(|b| b == "DEL");
-        let has_ins = alt_bases.iter().any(|b| b == "INS");
-
-        if has_del || has_ins {
-            // Mark as imprecise structural variant
-            info_map.insert(
-                String::from("IMPRECISE"),
-                Some(noodles::vcf::variant::record_buf::info::field::Value::Flag),
-            );
-            // Set structural variant type
-            let svtype = if has_del && has_ins {
-                "COMPLEX"
-            } else if has_del {
-                "DEL"
-            } else {
-                "INS"
-            };
-            info_map.insert(
-                String::from("SVTYPE"),
-                Some(noodles::vcf::variant::record_buf::info::field::Value::String(svtype.into())),
-            );
+        let mut info = Info::default();
+        let has = |name: &str| alt_bases.iter().any(|alt| alt == name);
+        let svtype = match (has("DEL"), has("INS")) {
+            (true, true) => Some("COMPLEX"),
+            (true, false) => Some("DEL"),
+            (false, true) => Some("INS"),
+            (false, false) => None,
+        };
+        if let Some(svtype) = svtype {
+            info.insert("IMPRECISE".to_string(), Some(InfoValue::Flag));
+            info.insert("SVTYPE".to_string(), Some(InfoValue::String(svtype.into())));
         }
 
         Some(
             RecordBuf::builder()
                 .set_reference_sequence_name(canonical_name)
                 .set_variant_start(start)
-                .set_ids(ids.unwrap_or_default())
+                .set_ids(ids)
                 .set_reference_bases(reference_base.to_string())
-                .set_alternate_bases(alternate_bases)
-                .set_info(info_map)
+                .set_alternate_bases(AlternateBases::from(formatted_alts))
+                .set_info(info)
                 .set_samples(samples)
                 .build(),
         )
@@ -529,21 +443,27 @@ impl VariantFile {
 
     /// Visit the records in file order until `visit` returns `false`.
     ///
-    /// A malformed record is skipped. A failing read, such as a truncated file, is an error,
-    /// because the records after it are lost.
+    /// A malformed record is skipped, but is an error in a file that says it is complete: its site
+    /// would count as homozygous reference. A failing read, such as a truncated file, is always an
+    /// error, because the records after it are lost.
     pub fn for_each(
         self,
         mut visit: impl FnMut(RecordBuf) -> io::Result<bool>,
     ) -> io::Result<ReadCounts> {
         let Self { header, mut reader } = self;
+        let is_complete = InputQcMeta::from_header(&header).absent_hom_ref;
         let mut calls_without_reads = 0;
         let visit = |mut record: RecordBuf| {
             calls_without_reads += usize::from(set_calls_without_reads_missing(&mut record));
             visit(record)
         };
         let malformed = match &mut reader {
-            VariantFileReader::Vcf(reader) => visit_records(reader.record_bufs(&header), visit),
-            VariantFileReader::Bcf(reader) => visit_records(reader.record_bufs(&header), visit),
+            VariantFileReader::Vcf(reader) => {
+                visit_records(reader.record_bufs(&header), is_complete, visit)
+            }
+            VariantFileReader::Bcf(reader) => {
+                visit_records(reader.record_bufs(&header), is_complete, visit)
+            }
         }?;
         Ok(ReadCounts {
             malformed,
@@ -554,10 +474,11 @@ impl VariantFile {
 
 fn visit_records(
     records: impl Iterator<Item = io::Result<RecordBuf>>,
+    is_complete: bool,
     mut visit: impl FnMut(RecordBuf) -> io::Result<bool>,
 ) -> io::Result<usize> {
     let mut malformed = 0;
-    for result in records {
+    for (number, result) in (1..).zip(records) {
         match result {
             Ok(record) => {
                 if !visit(record)? {
@@ -565,6 +486,11 @@ fn visit_records(
                 }
             }
             Err(e) if crate::dtc::is_truncating(&e) => return Err(e),
+            Err(e) if is_complete => {
+                return Err(io::Error::other(format!(
+                    "record {number} cannot be read ({e}). The header says ##{ABSENT_GENOTYPES_KEY}=HomRef, so its site would count as homozygous reference. Correct the record, or remove that header line."
+                )));
+            }
             Err(e) => {
                 malformed += 1;
                 tracing::warn!("skipping malformed record: {}", e);
@@ -597,19 +523,10 @@ impl VariantFileSource {
         let mut undescribed = Undescribed::default();
         let mut has_blocks = false;
 
-        let max_records = get_max_records_limit();
-        let mut records_read = 0;
         let counts = file.for_each(|record| {
-            if let Some(limit) = max_records
-                && records_read >= limit
-            {
-                tracing::warn!(limit, "reached max_records limit, output is incomplete");
-                return Ok(false);
-            }
             undescribed.add_from(&record, &header);
             has_blocks |= crate::panel_apply::block_end(&record).is_some();
             sorter.push(record)?;
-            records_read += 1;
             Ok(true)
         })?;
         let records = sorter.finish()?;
@@ -663,23 +580,4 @@ pub fn natural_contig_order(name: &str) -> (u32, String) {
         "M" | "MT" => (25, String::new()),
         other => (1000, other.to_string()), // Other contigs sorted alphabetically after standard ones
     }
-}
-
-fn reverse_complement(s: &str) -> String {
-    s.chars()
-        .rev()
-        .map(|c| match c {
-            'A' => 'T',
-            'T' => 'A',
-            'C' => 'G',
-            'G' => 'C',
-            'a' => 't',
-            't' => 'a',
-            'c' => 'g',
-            'g' => 'c',
-            'N' => 'N',
-            'n' => 'n',
-            _ => c,
-        })
-        .collect()
 }

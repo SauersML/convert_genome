@@ -113,86 +113,53 @@ struct Cli {
 
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
-    init_logging(&cli.log_level)?;
+    init_logging(&cli.log_level);
 
-    // Validate output arguments
-    let output = match (&cli.output, &cli.output_dir) {
-        (Some(output), None) => output.clone(),
+    let output = match (cli.output, &cli.output_dir) {
+        (Some(output), _) => output,
         (None, Some(dir)) => {
-            // Directory mode - create output directory and use genotypes.vcf as output
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("failed to create output directory: {}", dir.display()))?;
             dir.join("genotypes.vcf")
         }
-        (None, None) => {
-            anyhow::bail!("Either --output or --output-dir is required");
-        }
-        _ => unreachable!(), // conflicts_with handles other cases
+        (None, None) => anyhow::bail!("Either --output or --output-dir is required"),
     };
-
-    let sample_id = cli
-        .sample
-        .clone()
-        .or_else(|| derive_sample_name(&cli.input))
-        .unwrap_or_else(|| String::from("sample"));
-
-    let mut resources = ResourceManager::new();
-    let input_origin = cli.input.to_string_lossy().to_string();
-    let reference_origin = cli
-        .reference
-        .as_ref()
-        .map(|path| path.to_string_lossy().to_string());
-    let reference_fai_origin = cli
-        .reference_fai
-        .as_ref()
-        .map(|path| path.to_string_lossy().to_string());
-
-    let resolved_input = resources.resolve(&cli.input)?;
     if cli.reference.is_none() && cli.reference_fai.is_some() {
         anyhow::bail!("--reference-fai requires --reference");
     }
 
-    let resolved_reference = match &cli.reference {
-        Some(path) => Some(resources.resolve(path)?),
-        None => None,
-    };
-    let resolved_reference_fai = match &cli.reference_fai {
-        Some(path) => Some(resources.resolve(path)?),
-        None => None,
-    };
+    let origin = |path: &PathBuf| path.to_string_lossy().to_string();
+    let input_origin = origin(&cli.input);
+    let reference_origin = cli.reference.as_ref().map(origin);
+    let reference_fai_origin = cli.reference_fai.as_ref().map(origin);
+    let sample_id = cli
+        .sample
+        .or_else(|| derive_sample_name(&cli.input))
+        .unwrap_or_else(|| String::from("sample"));
 
-    // Resolve panel if provided
-    let resolved_panel = match &cli.panel {
-        Some(path) => Some(resources.resolve(path)?),
-        None => None,
-    };
-
-    let input_format = if matches!(cli.input_format, InputFormat::Auto) {
-        InputFormat::detect(&resolved_input)
-    } else {
-        cli.input_format
-    };
-
+    // Downloads are deleted when this is dropped.
+    let mut downloads = Vec::new();
+    let mut local = |path: PathBuf| local_path(path, &mut downloads);
     let config = ConversionConfig {
-        input: resolved_input,
-        input_format,
+        input: local(cli.input)?,
+        input_format: cli.input_format,
         input_origin,
-        reference_fasta: resolved_reference,
+        reference_fasta: cli.reference.map(&mut local).transpose()?,
         reference_origin,
-        reference_fai: resolved_reference_fai,
+        reference_fai: cli.reference_fai.map(&mut local).transpose()?,
         reference_fai_origin,
-        output: output.clone(),
-        output_dir: cli.output_dir.clone(),
+        output,
+        output_dir: cli.output_dir,
         output_format: cli.format,
         sample_id,
-        assembly: cli.assembly.clone(),
+        par_boundaries: crate::reference::ParBoundaries::new(&cli.assembly),
+        assembly: cli.assembly,
         include_reference_sites: !cli.variants_only,
         set_failed_calls_missing: cli.set_failed_calls_missing,
         sex: cli.sex,
-        par_boundaries: crate::reference::ParBoundaries::new(&cli.assembly),
         standardize: cli.standardize,
-        panel: resolved_panel,
-        input_build: cli.input_build.clone(),
+        panel: cli.panel.map(&mut local).transpose()?,
+        input_build: cli.input_build,
         min_emitted_variants: cli.min_emitted_variants,
         min_build_confidence: cli.min_build_confidence,
         max_parse_error_ratio: cli.max_parse_error_ratio,
@@ -230,68 +197,39 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-fn init_logging(level: &str) -> Result<()> {
+fn init_logging(level: &str) {
     let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
     fmt()
         .with_env_filter(filter)
         .with_target(false)
         .try_init()
         .ok();
-    Ok(())
 }
 
+/// The file's name without its last extension.
 fn derive_sample_name(path: &Path) -> Option<String> {
-    if let Some(raw) = path.to_str()
-        && raw.contains("://")
-        && let Ok(url) = Url::parse(raw)
-    {
-        return url
-            .path_segments()
-            .and_then(|mut segments| segments.next_back())
-            .filter(|segment| !segment.is_empty())
-            .map(|segment| segment.replace('.', "_"));
-    }
-
-    path.file_stem()
-        .map(|s| s.to_string_lossy().replace('.', "_"))
-        .filter(|s| !s.is_empty())
+    let name = match parse_url(path) {
+        Some(url) => url.path_segments()?.next_back()?.to_string(),
+        None => path.file_stem()?.to_string_lossy().to_string(),
+    };
+    (!name.is_empty()).then(|| name.replace('.', "_"))
 }
 
-struct ResourceManager {
-    remotes: Vec<RemoteResource>,
+/// `path` itself, or for a URL a downloaded copy, kept for as long as `downloads`.
+fn local_path(path: PathBuf, downloads: &mut Vec<RemoteResource>) -> Result<PathBuf> {
+    let Some(url) = parse_url(&path) else {
+        return Ok(path);
+    };
+    let download =
+        remote::fetch_remote_resource(&url).with_context(|| format!("failed to fetch {url}"))?;
+    let local = download.local_path().to_path_buf();
+    downloads.push(download);
+    Ok(local)
 }
 
-impl ResourceManager {
-    fn new() -> Self {
-        Self {
-            remotes: Vec::new(),
-        }
-    }
-
-    fn resolve<P>(&mut self, path: P) -> Result<PathBuf>
-    where
-        P: AsRef<Path>,
-    {
-        let path = path.as_ref();
-        let raw = path.to_string_lossy();
-        if let Some(url) = parse_url(&raw) {
-            let resource = remote::fetch_remote_resource(&url)
-                .with_context(|| format!("failed to fetch {url}"))?;
-            let local_path = resource.local_path().to_path_buf();
-            self.remotes.push(resource);
-            Ok(local_path)
-        } else {
-            Ok(path.to_path_buf())
-        }
-    }
-}
-
-fn parse_url(raw: &str) -> Option<Url> {
-    if raw.contains("://") {
-        Url::parse(raw).ok()
-    } else {
-        None
-    }
+fn parse_url(path: &Path) -> Option<Url> {
+    let raw = path.to_string_lossy();
+    raw.contains("://").then(|| Url::parse(&raw).ok()).flatten()
 }
 
 fn print_summary(summary: &ConversionSummary) {
@@ -368,7 +306,7 @@ fn print_summary(summary: &ConversionSummary) {
 
     if summary.calls_without_reads > 0 {
         println!(
-            "Read {count} reference calls as missing, because their depth is 0.",
+            "Read {count} reference calls as missing: a depth of 0, or a GP of only zeros, means that there was no data.",
             count = summary.calls_without_reads
         );
     }
