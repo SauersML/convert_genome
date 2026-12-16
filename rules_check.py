@@ -71,6 +71,8 @@ def of_rule(version, found, rule):
 
 
 failed = False
+# The old script only lints when this is set while it runs, which Cargo does not do.
+FORCED = {"old": {"CARGO_PRIMARY_PACKAGE": "1"}, "new": {}}
 print("BEGIN")
 reports = {}
 for version in VERSIONS:
@@ -88,9 +90,11 @@ for version in VERSIONS:
                 (home / f"src/c{number}_{kind}{index}.rs").write_text(example + "\n")
         nested += bad
     (home / "nested/build.rs").write_text("\n".join(nested) + "\n")
-    code, output = build(home)
+    print(version, "on the examples, as Cargo runs it: exit", build(home)[0])
+    code, output = build(home, **FORCED[version])
     reports[version] = findings(version, output)
-    print(version, "on the examples: exit", code, "findings", len(reports[version]))
+    failed |= code == 0
+    print(version, "on the examples, made to run: exit", code, "findings", len(reports[version]))
     user = ROOT / (version + "-user")
     (user / "src").mkdir(parents=True, exist_ok=True)
     (user / "src/lib.rs").write_text("")
@@ -121,7 +125,7 @@ changes = {
 }
 for name, change in changes.items():
     for version in VERSIONS:
-        code, output = build(crate(version, change))
+        code, output = build(crate(version, change), **FORCED[version])
         said = re.findall(r"unused variable: `forgotten`|function `never_called` is never used|unused import: `std::net::Ipv4Addr`", output)
         print("  ", name, version, "exit", code, said[:1])
         failed |= code == 0 or not said
@@ -133,7 +137,7 @@ for environment in ({}, {"GNOMON_FORCE_TOTAL_MEMORY_BYTES": "1000", "GNOMON_RELE
     lines = []
     for version in VERSIONS:
         home = crate(version)
-        output = build(home, **environment)[1]
+        output = build(home, **environment, **FORCED[version])[1]
         lines.append(sorted(set(re.sub(r"(TIMESTAMP=)\d+", r"\1N", line) for line in re.findall(r"cargo:\S.*", output))))
     print("  ", environment, "same" if lines[0] == lines[1] else "DIFFERENT", *(lines[:1] if lines[0] == lines[1] else lines))
     failed |= lines[0] != lines[1]
@@ -152,8 +156,9 @@ for name, source in (("this repository", pathlib.Path(".")), ("the dependencies"
                 shutil.copyfile(path, target)
                 files += 1
         start = time.time()
-        code, output = build(home)
+        code, output = build(home, **FORCED[version])
         reports[version] = findings(version, output)
+        failed |= version == "new" and (code == 0) != (name == "this repository")
         print(f"\n{version} on {name}: {files} files, exit {code}, {len(reports[version])} findings, {time.time() - start:.1f} s")
     print("rule: both / only old / only new")
     for rule in RULES:
