@@ -606,8 +606,8 @@ def infer_sex(
 
     Thin convenience over :func:`convert`: runs a throwaway conversion into a
     temp dir (which is where convert_genome computes sex) and returns just the
-    typed :class:`SexCall` (sex + confidence + metrics). pgsEngine can ask
-    "what sex?" without managing output files itself.
+    typed :class:`SexCall` (sex + confidence + metrics), so
+    the caller has no output files to manage.
 
     A ``reference`` (and optionally ``reference_fai``) may be required by the
     underlying conversion for VCF/BCF inputs; pass them through if so.
