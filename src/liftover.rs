@@ -530,13 +530,20 @@ impl<S> LiftoverAdapter<S> {
 
         // VCF positions are 1-based, chain positions 0-based.
         let start = record.variant_start().ok_or(LiftoverError::Unmapped)?;
-        let (contig, lifted, strand) = self.lift_span(
-            record.reference_sequence_name(),
-            usize::from(start) as u64 - 1,
-            alleles[0].len() as u64,
-        )?;
+        let source_contig = record.reference_sequence_name().to_string();
+        let source_start = usize::from(start) as u64 - 1;
+        let ref_len = alleles[0].len() as u64;
+        let (contig, lifted, strand) = self.lift_span(&source_contig, source_start, ref_len)?;
         let mut position = lifted + 1;
-        let contig = self
+        let lifts_to = |target: u64| {
+            let source = match strand {
+                Strand::Forward => (source_start + target).checked_sub(lifted),
+                Strand::Reverse => (source_start + ref_len + lifted).checked_sub(target + 1),
+            };
+            let place = (contig.clone(), target, strand);
+            source.is_some_and(|at| self.lift_span(&source_contig, at, 1) == Ok(place))
+        };
+        let target_contig = self
             .target_reference
             .resolve_contig_name(&contig)
             .ok_or(LiftoverError::ContigNotFound)?
@@ -549,16 +556,30 @@ impl<S> LiftoverAdapter<S> {
         }
 
         if alleles[0] == "N" {
-            self.resolve_placeholder(&mut record, &mut alleles, &contig, position)?;
+            self.resolve_placeholder(&mut record, &mut alleles, &target_contig, position)?;
         } else {
-            self.match_reference(&mut record, &mut alleles, &contig, &mut position, strand)?;
+            self.match_reference(
+                &mut record,
+                &mut alleles,
+                &target_contig,
+                &mut position,
+                strand,
+            )?;
+            // Where the builds differ in length, the target may have the inserted bases already,
+            // or lack the deleted ones.
+            for alt in alleles[1..].iter().filter(|a| a.len() != alleles[0].len()) {
+                let (first, last) = self.indel_reach(&alleles[0], alt, &target_contig, position);
+                if first == 0 || !lifts_to(first - 1) || !lifts_to(last - 1) {
+                    return Err(LiftoverError::Straddled);
+                }
+            }
         }
 
         let start = usize::try_from(position)
             .ok()
             .and_then(noodles::core::Position::new)
             .ok_or(LiftoverError::Unmapped)?;
-        *record.reference_sequence_name_mut() = contig;
+        *record.reference_sequence_name_mut() = target_contig;
         *record.variant_start_mut() = Some(start);
         *record.reference_bases_mut() = alleles.remove(0);
         *record.alternate_bases_mut() = alleles.into();
@@ -633,6 +654,48 @@ impl<S> LiftoverAdapter<S> {
             .collect();
         *record.samples_mut() = remap_sample_genotypes(record.samples(), &mapping);
         Ok(())
+    }
+
+    /// The 1-based target positions right before and after an indel and all places in a repeat
+    /// where it would mean the same.
+    fn indel_reach(&self, reference: &str, alt: &str, contig: &str, position: u64) -> (u64, u64) {
+        let (reference, alt) = (reference.as_bytes(), alt.as_bytes());
+        let shorter = reference.len().min(alt.len());
+        let prefix = (0..shorter)
+            .take_while(|&i| reference[i] == alt[i])
+            .count();
+        let suffix = (1..=shorter - prefix)
+            .take_while(|&i| reference[reference.len() - i] == alt[alt.len() - i])
+            .count();
+        if prefix + suffix < shorter {
+            // More than an insertion or a deletion.
+            return (position, position + reference.len() as u64);
+        }
+        let longer = if reference.len() > alt.len() {
+            reference
+        } else {
+            alt
+        };
+        let moved = &longer[prefix..longer.len() - suffix];
+        let reads = |at: u64, base: u8| {
+            let known = self.target_reference.base(contig, at);
+            known.is_ok_and(|known| known == char::from(base))
+        };
+        let mut last = position + prefix as u64;
+        let mut first = last - 1;
+        for base in moved.iter().cycle() {
+            if !reads(last, *base) {
+                break;
+            }
+            last += 1;
+        }
+        for base in moved.iter().rev().cycle() {
+            if !reads(first, *base) {
+                break;
+            }
+            first -= 1;
+        }
+        (first, last)
     }
 
     /// Whether the target reference reads `bases` from the 1-based `position`.
@@ -1024,6 +1087,34 @@ mod tests {
             lift_to_chr1(INVERTED, 9, ("A", &["AG"]), "1/1").unwrap(),
             "chr1:11 A>AC 1/1"
         );
+    }
+
+    #[test]
+    fn an_indel_is_dropped_where_the_target_already_has_it() {
+        // The target reads ACGTTTGACC... The source has one T less or one more, and the chain puts
+        // the difference on either side of the run, where the record isn't.
+        for (chain, alleles) in [
+            ("19 + 0 19 chr1 20 + 0 20 1\n3 0 1\n16\n", ("G", "GT")),
+            ("19 + 0 19 chr1 20 + 0 20 1\n5 0 1\n14\n", ("G", "GT")),
+            ("21 + 0 21 chr1 20 + 0 20 1\n3 1 0\n17\n", ("GT", "G")),
+            ("21 + 0 21 chr1 20 + 0 20 1\n6 1 0\n14\n", ("GT", "G")),
+        ] {
+            let chain = format!("chain 1000 chr1 {chain}");
+            let (reference, alt) = alleles;
+            let summary = lift_to_chr1(&chain, 3, (reference, &[alt]), "1/1").unwrap_err();
+            assert_eq!(summary.liftover_straddled, 1, "{chain}");
+        }
+        // The same on an inverted segment: the source reads ...GGTCAACGT, one A less than the
+        // target's complement.
+        for blocks in ["14 0 1\n5", "16 0 1\n3"] {
+            let chain = format!("chain 1000 chr1 19 + 0 19 chr1 20 - 0 20 1\n{blocks}\n");
+            let summary = lift_to_chr1(&chain, 14, ("C", &["CA"]), "1/1").unwrap_err();
+            assert_eq!(summary.liftover_straddled, 1, "{blocks}");
+            assert_eq!(
+                lift_to_chr1(&chain, 9, ("A", &["AG"]), "1/1").unwrap(),
+                "chr1:11 A>AC 1/1"
+            );
+        }
     }
 
     #[test]

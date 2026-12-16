@@ -52,7 +52,7 @@ The conversion pipeline uses a specific logic flow to ensure coordinates are cor
     *   Required chain files (e.g., `hg19ToHg38.over.chain.gz`) are automatically downloaded from UCSC to a local cache.
     *   Coordinates are remapped. Records on inverted segments are reverse-complemented, and indels there are re-anchored and left-aligned.
     *   Mitochondrial positions on the revised Cambridge sequence (`MT`, and every DTC export) are the same in both builds and pass through unchanged.
-    *   **Fail-Closed Behavior**: Variants that map to multiple locations (ambiguous), do not map at all, or "straddle" chain boundaries (split indels) are discarded to preserve data integrity. If no chain file can be loaded for the pair of builds, the run fails.
+    *   **Fail-Closed Behavior**: Variants that map to multiple locations (ambiguous), do not map at all, or "straddle" chain boundaries (split indels) are discarded, and so are indels where the two builds differ in length, because the new build may already have the inserted or deleted bases. This is done to preserve data integrity. If no chain file can be loaded for the pair of builds, the run fails.
 
 ### Sex Inference & Ploidy
 Unless explicitly overridden via flags, the tool infers sex to ensure correct VCF representation:
