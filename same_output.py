@@ -1,6 +1,7 @@
 """Run two builds of convert_genome on the same made-up inputs and compare every output file."""
 import gzip, hashlib, itertools, json, os, random, re, shutil, subprocess, sys
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from difference import tell
 
@@ -216,7 +217,15 @@ def run(binary, side, args):
             data = open(os.path.join(folder, f), "rb").read()
             if f.endswith(".json"): data = re.sub(rb'"timestamp": "[^"]*"', b'"timestamp": ""', data)
             results[os.path.relpath(os.path.join(folder, f), cwd)] = data
+    shutil.rmtree(cwd)
     return results
+
+def three(numbered):
+    """The old build twice, to see what it repeats, and the new one."""
+    number, (label, args) = numbered
+    tag = "" if args else "-closed"
+    args = args or [arrays["quoted.csv"], "--sex", "male"]
+    return label, args, *(run(binary, f"{number}-{side}{tag}", args) for binary, side in ((OLD, "old"), (OLD, "again"), (NEW, "new")))
 
 def refused(old, new, key):
     how = key.removesuffix("warnings")
@@ -228,10 +237,11 @@ def malformed(old, new):
 where = {}
 print("BEGIN")
 tally, distinct, records, bad, reasons, worked = Counter(), set(), Counter(), 0, {}, set()
-for label, args in cases:
-    if args is None: args, tag = [arrays["quoted.csv"], "--sex", "male"], "-closed"
-    else: tag = ""
-    old, again, new = run(OLD, "old" + tag, args), run(OLD, "old" + tag, args), run(NEW, "new" + tag, args)
+def results():
+    """In order, and only some at a time in memory."""
+    with ThreadPoolExecutor(int(os.environ.get("AT_ONCE", 8))) as pool:
+        for at in range(0, len(cases), 32): yield from pool.map(three, enumerate(cases[at:at + 32], at))
+for label, args, old, again, new in results():
     tally["runs"] += 2
     for how in ("out", "--output-dir dir"):
         if not old[how + " exit"]: worked.add(label.split()[0])
