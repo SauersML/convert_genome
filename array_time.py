@@ -41,25 +41,43 @@ ARRAY = "# rsid\tchromosome\tposition\tgenotype\n"
 VCF = '##fileformat=VCFv4.2\n##FORMAT=<ID=GT,Number=1,Type=String,Description="g">\n##FORMAT=<ID=DP,Number=1,Type=Integer,Description="d">\n##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="q">\n##contig=<ID=1>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n'
 
 
+# A child starts with the peak of the process that forks it, and this one holds a whole input. So a
+# small process in between starts the program and reads its peak.
+BETWEEN = "import os, subprocess, sys; child = subprocess.Popen(sys.argv[1:]); _, status, used = os.wait4(child.pid, 0); print('peak', used.ru_maxrss, status)"
+
+
+def measured(command, **more):
+    """How it ended, and its peak memory in MiB."""
+    done = subprocess.run([sys.executable, "-I", "-c", BETWEEN, *command], capture_output=True, text=True, **more)
+    text, _, last = done.stdout.rpartition("peak ")
+    peak, status = map(int, last.split())
+    return status, peak / 1024, text + done.stderr
+
+
 def run(binary, source, args):
     out = WORK / "out"
     start = time.monotonic()
-    with open(WORK / "log.txt", "w") as log:
-        child = subprocess.Popen([binary, str(source), str(out), "--reference", str(WORK / "ref.fa"), "--input-build", "GRCh38", "--sex", "female", "--log-level", "error", *args], cwd=WORK, stdout=log, stderr=log)
-        _, status, used = os.wait4(child.pid, 0)
+    status, peak, log = measured([binary, str(source), str(out), "--reference", str(WORK / "ref.fa"), "--input-build", "GRCh38", "--sex", "female", "--log-level", "error", *args], cwd=WORK)
     seconds = time.monotonic() - start
     if status:
-        sys.exit(f"FAILED {(WORK / 'log.txt').read_text()[-900:]}")
+        sys.exit(f"FAILED {log[-900:]}")
     data = out.read_bytes()
     data = gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data
     data = re.sub(rb"(?m)^##(fileDate|reference|source|convert).*\n", b"", data)
-    return seconds, used.ru_maxrss / 1024, hashlib.sha256(data).hexdigest(), len(data)
+    return seconds, peak, hashlib.sha256(data).hexdigest(), len(data)
 
 
 print("processors:", sorted(os.sched_getaffinity(0)), next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?"), flush=True)
+ballast = bytearray(b"x" * 900_000_000)
+small, large = (measured([sys.executable, "-I", "-c", f"x = b'x' * {size}"])[1] for size in (1, 500_000_000))
+print(f"memory check, beside a parent with 900 MB: {small:.0f} MiB for nothing, {large:.0f} MiB for 477 MiB", flush=True)
+if small > 100 or not 477 < large < 577:
+    sys.exit("MEMORY IS NOT MEASURED RIGHT")
+del ballast
 bad = 0
 source = WORK / "input"
-for count, vcf, order, extra in [
+CHOSEN = sys.argv[6] if len(sys.argv) > 6 else "0123456"
+CASES = [
     (700_000, False, "shuffled", []),
     (700_000, False, "in order", []),
     (4_000_000, False, "shuffled", []),
@@ -67,7 +85,8 @@ for count, vcf, order, extra in [
     (2_000_000, True, "in order", ["--standardize"]),
     (2_000_000, True, "in order", ["--standardize", "--format", "bcf"]),
     (2_000_000, True, "in order", []),
-]:
+]
+for count, vcf, order, extra in (case for number, case in enumerate(CASES) if str(number) in CHOSEN):
     lines = list(rows(int(count * SHARE), vcf))
     if order == "shuffled":
         R.shuffle(lines)
@@ -77,6 +96,6 @@ for count, vcf, order, extra in [
         runs[name].append(run({"old": OLD, "new": NEW}[name], source, extra))
     same = len({r[2] for each in runs.values() for r in each}) == 1
     bad += not same
-    print(f"{len(lines)} {'VCF records' if vcf else 'array rows'} {order} {' '.join(extra)}:", *(f"{name} {' '.join(f'{r[0]:.2f}' for r in each)} s, {max(r[1] for r in each):.0f} MiB;" for name, each in runs.items()), runs["new"][0][3], "bytes,", "same output" if same else "DIFFERENT OUTPUT", flush=True)
+    print(f"{len(lines)} {'VCF records' if vcf else 'array rows'} {order} {' '.join(extra)}:", *(f"{name} {' '.join(f'{r[0]:.2f}' for r in each)} s, {' '.join(f'{r[1]:.0f}' for r in each)} MiB;" for name, each in runs.items()), runs["new"][0][3], "bytes,", "same output" if same else "DIFFERENT OUTPUT", flush=True)
 print("TIMING", "failed" if bad else "passed")
 sys.exit(bool(bad))
