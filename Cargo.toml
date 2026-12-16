@@ -31,7 +31,6 @@ thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 time = { version = "0.3", features = ["formatting", "macros"] }
-curl = { version = "0.4", features = ["static-curl", "static-ssl"] }
 # Before 1.1.10, a ZIP entry that is cut off read like a complete one.
 flate2 = "1.1.10"
 lru = "0.16"
@@ -50,6 +49,14 @@ directories = "6.0.0"
 # Both features are enabled via the `python` feature, not here, so a default
 # `cargo build` never pulls pyo3 in.
 pyo3 = { version = "0.26", optional = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+curl = { version = "0.4", features = ["static-curl", "static-ssl"] }
+
+# The system's curl trusts the certificates in the keychain. A built-in OpenSSL reads
+# /etc/ssl/cert.pem, which misses some of them, the one behind UCSC's server included.
+[target.'cfg(target_os = "macos")'.dependencies]
+curl = { version = "0.4", default-features = false }
 
 [build-dependencies]
 grep = "0.4"
