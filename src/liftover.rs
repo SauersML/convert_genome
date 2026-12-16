@@ -657,14 +657,6 @@ impl<S> LiftoverAdapter<S> {
         let ref_len = alleles[0].len() as u64;
         let (contig, lifted, strand) = self.lift_span(&source_contig, source_start, ref_len)?;
         let mut position = lifted + 1;
-        let lifts_to = |target: u64| {
-            let source = match strand {
-                Strand::Forward => (source_start + target).checked_sub(lifted),
-                Strand::Reverse => (source_start + ref_len + lifted).checked_sub(target + 1),
-            };
-            let place = (contig.clone(), target, strand);
-            source.is_some_and(|at| self.lift_span(&source_contig, at, 1) == Ok(place))
-        };
         let target_contig = self
             .target_reference
             .resolve_contig_name(&contig)
@@ -692,6 +684,14 @@ impl<S> LiftoverAdapter<S> {
             let named = alleles[1..].iter().filter(|a| !is_unnamed(a));
             for alt in named.filter(|a| a.len() != alleles[0].len()) {
                 let (first, last) = self.indel_reach(&alleles[0], alt, &target_contig, position);
+                let mut lifts_to = |target: u64| {
+                    let source = match strand {
+                        Strand::Forward => (source_start + target).checked_sub(lifted),
+                        Strand::Reverse => (source_start + ref_len + lifted).checked_sub(target + 1),
+                    };
+                    let place = (contig.clone(), target, strand);
+                    source.is_some_and(|at| self.lift_span(&source_contig, at, 1) == Ok(place))
+                };
                 if first == 0 || !lifts_to(first - 1) || !lifts_to(last - 1) {
                     return Err(LiftoverError::Straddled);
                 }
