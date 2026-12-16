@@ -1291,6 +1291,7 @@ fn dtc_strand_is_judged_on_the_whole_file() -> Result<()> {
     let temp = TempDir::new()?;
     let reference = write_reference_with_base(&temp, 'A', 2000)?;
     let convert = |rows: &dyn Fn(usize) -> &'static str, name: &str| -> Result<PathBuf> {
+        let as_written = name == "as_written.vcf";
         let dtc: String = (1..=100)
             .map(|pos| format!("rs{pos}\t1\t{pos}\t{}\n", rows(pos)))
             .collect();
@@ -1298,6 +1299,7 @@ fn dtc_strand_is_judged_on_the_whole_file() -> Result<()> {
         let out = temp.child(name).path().to_path_buf();
         let mut config = base_config(input, reference.clone(), out.clone());
         config.input_build = Some("GRCh38".into());
+        config.alleles_as_written = as_written;
         convert_dtc_file(config)?;
         Ok(out)
     };
@@ -1317,11 +1319,19 @@ fn dtc_strand_is_judged_on_the_whole_file() -> Result<()> {
     }
 
     // Half on each strand: no single answer, so no output that guesses one.
-    let mixed = convert(&|pos| if pos % 2 == 0 { "TT" } else { "AA" }, "mixed.vcf");
-    let error = format!("{:#}", mixed.unwrap_err());
+    let half = |pos: usize| if pos.is_multiple_of(2) { "TT" } else { "AA" };
+    let error = format!("{:#}", convert(&half, "mixed.vcf").unwrap_err());
     assert!(
         error.contains("Inconsistent strand orientation"),
         "unexpected: {error}"
     );
+
+    // Unless the caller asks for what the file says, for each marker.
+    let rows = vcf_rows(&convert(&half, "as_written.vcf")?)?;
+    assert_eq!(rows.len(), 100);
+    for (row, pos) in rows.iter().zip(1..) {
+        let expected = if half(pos) == "TT" { ("T", "1/1") } else { (".", "0/0") };
+        assert_eq!((row[4].as_str(), row[9].as_str()), expected, "{pos}");
+    }
     Ok(())
 }

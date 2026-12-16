@@ -48,7 +48,7 @@ fn sex_to_str(sex: crate::cli::Sex) -> &'static str {
                     output_format="vcf", sample=None, reference=None,
                     reference_fai=None, panel=None, input_build=None,
                     sex=None, variants_only=false, standardize=false,
-                    set_failed_calls_missing=false))]
+                    set_failed_calls_missing=false, alleles_as_written=false))]
 #[allow(clippy::too_many_arguments)]
 fn convert(
     py: Python<'_>,
@@ -66,6 +66,7 @@ fn convert(
     variants_only: bool,
     standardize: bool,
     set_failed_calls_missing: bool,
+    alleles_as_written: bool,
 ) -> PyResult<Py<PyDict>> {
     // The clinical-safety gates keep the defaults of the command line, so an
     // empty, malformed or wrong-build input fails here too.
@@ -83,6 +84,7 @@ fn convert(
         assembly: assembly.to_string(),
         include_reference_sites: !variants_only,
         set_failed_calls_missing,
+        alleles_as_written,
         par_boundaries: crate::reference::ParBoundaries::new(assembly),
         standardize,
         panel,

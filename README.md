@@ -137,6 +137,7 @@ convert_genome INPUT --output-dir DIR [OPTIONS]
 *   `--panel`: Path to a VCF/BCF reference panel for harmonization.
 *   `--variants-only`: Output only sites where the sample differs from the reference.
 *   `--set-failed-calls-missing`: Write genotypes that failed a filter as missing.
+*   `--alleles-as-written`: Take an array file's alleles as they are written, also if its markers are on both strands, as in reports that have only Forward alleles. Markers on the minus strand come out with the wrong bases, so use it only if a later step settles the strand of each marker.
 
 **Calls that failed a filter:** A record has failed when its FILTER names anything but `PASS`; `.` means that it was not filtered. Failed calls are used like all others, and the run says how many there were and which filters they failed. With `--set-failed-calls-missing` their genotypes come out as missing. VCF and BCF output keep the FILTER in both cases. PLINK files have no place for it, so a failed call that was used looks like any other there. Use the option for a single genome from a sequencing lab, where a failed filter marks calls that are often wrong. A name that the input's header does not describe gets a header line, and the run names it.
 

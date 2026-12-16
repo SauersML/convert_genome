@@ -37,3 +37,4 @@ Options of `convert`, all by keyword:
 | `standardize` | normalise chromosome names, positions and alleles |
 | `variants_only` | leave out sites that equal the reference |
 | `set_failed_calls_missing` | write calls that failed a filter as missing |
+| `alleles_as_written` | take an array's alleles as written, also if its markers are on both strands |
