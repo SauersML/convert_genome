@@ -51,17 +51,6 @@ pub fn complement_seq(seq: &str) -> String {
     seq.chars().map(complement).collect()
 }
 
-/// Check if a base pair is ambiguous (A/T or C/G).
-/// These cannot be strand-flipped reliably.
-pub fn is_ambiguous_snp(allele1: &str, allele2: &str) -> bool {
-    if allele1.len() != 1 || allele2.len() != 1 {
-        return false;
-    }
-    let a = allele1.chars().next().unwrap().to_ascii_uppercase();
-    let b = allele2.chars().next().unwrap().to_ascii_uppercase();
-    matches!((a, b), ('A', 'T') | ('T', 'A') | ('C', 'G') | ('G', 'C'))
-}
-
 /// What to do with the sample's called alleles at one SNV site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resolution {
@@ -230,17 +219,6 @@ mod tests {
     fn test_complement_seq() {
         assert_eq!(complement_seq("ATCG"), "TAGC");
         assert_eq!(complement_seq("atcg"), "TAGC");
-    }
-
-    #[test]
-    fn test_is_ambiguous_snp() {
-        assert!(is_ambiguous_snp("A", "T"));
-        assert!(is_ambiguous_snp("T", "A"));
-        assert!(is_ambiguous_snp("C", "G"));
-        assert!(is_ambiguous_snp("G", "C"));
-        assert!(!is_ambiguous_snp("A", "G"));
-        assert!(!is_ambiguous_snp("A", "C"));
-        assert!(!is_ambiguous_snp("AT", "TA")); // Not SNPs
     }
 
     #[test]

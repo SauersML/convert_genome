@@ -47,10 +47,7 @@ impl BuildDetectionResult {
 
 /// Sex call plus the metrics the `infer_sex` library computed to make it.
 ///
-/// The thresholded `sex` was previously the *only* thing returned from sex
-/// inference; the underlying density/ratio/composite metrics were logged and
-/// then discarded. This struct surfaces them so the conversion report can
-/// carry a confidence and the raw evidence.
+/// The conversion report carries them as a confidence and the raw evidence.
 #[derive(Debug, Clone)]
 pub struct SexInference {
     pub sex: Sex,
@@ -62,16 +59,7 @@ pub struct SexInference {
     pub x_autosome_het_ratio: Option<f64>,
 }
 
-/// Infer sex from DTC records.
-///
-/// This function processes DTC records and uses the infer_sex library
-/// to determine biological sex based on X/Y chromosome variant patterns.
-pub fn infer_sex_from_records(records: &[DtcRecord], build: &str) -> Result<Sex> {
-    Ok(infer_sex_detail_from_records(records, build)?.sex)
-}
-
-/// Like [`infer_sex_from_records`] but returns the full [`SexInference`]
-/// (call + composite index + density/ratio metrics) instead of just the call.
+/// Infer the sex, with its evidence, from array records.
 pub fn infer_sex_detail_from_records(records: &[DtcRecord], build: &str) -> Result<SexInference> {
     let mut evidence = SexEvidence::new(build);
     for rec in records {
@@ -260,11 +248,7 @@ pub fn detect_build_from_variant_file(
     detect_build_from_variants(&variants)
 }
 
-pub fn infer_sex_from_variant_file(path: &Path, format: InputFormat, build: &str) -> Result<Sex> {
-    Ok(infer_sex_detail_from_variant_file(path, format, build)?.sex)
-}
-
-/// Like [`infer_sex_from_variant_file`] but returns the full [`SexInference`].
+/// Infer the sex, with its evidence, from the first sample of a VCF or BCF.
 pub fn infer_sex_detail_from_variant_file(
     path: &Path,
     format: InputFormat,
@@ -433,7 +417,9 @@ mod tests {
             },
         ];
 
-        let sex = infer_sex_from_records(&records, "GRCh38").unwrap();
+        let sex = infer_sex_detail_from_records(&records, "GRCh38")
+            .unwrap()
+            .sex;
         assert_eq!(sex, Sex::Unknown);
     }
 
@@ -468,7 +454,9 @@ mod tests {
     fn slash_separated_y_no_calls_are_not_y_calls() {
         // AncestryDNA writes a no-call as two zeros, read here as 0/0.
         let sex = |x_is_diploid, y| {
-            infer_sex_from_records(&sex_records(x_is_diploid, Some(y)), "GRCh37").unwrap()
+            infer_sex_detail_from_records(&sex_records(x_is_diploid, Some(y)), "GRCh37")
+                .unwrap()
+                .sex
         };
         assert_eq!(sex(true, "0/0"), Sex::Female);
         assert_eq!(sex(true, "--"), Sex::Female);
@@ -478,7 +466,9 @@ mod tests {
     #[test]
     fn a_file_without_y_sites_is_female_only_when_x_is_diploid() {
         let sex = |x_is_diploid| {
-            infer_sex_from_records(&sex_records(x_is_diploid, None), "GRCh37").unwrap()
+            infer_sex_detail_from_records(&sex_records(x_is_diploid, None), "GRCh37")
+                .unwrap()
+                .sex
         };
         assert_eq!(sex(true), Sex::Female);
         assert_eq!(sex(false), Sex::Unknown);

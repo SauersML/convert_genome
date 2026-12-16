@@ -3,13 +3,20 @@
 //! This module handles writing the modified (padded) reference panel
 //! that includes novel alleles from user data.
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use noodles::vcf::{self, variant::io::Write as VariantWrite};
+use noodles::core::Position;
+use noodles::vcf::{
+    self,
+    variant::io::Write as VariantWrite,
+    variant::record_buf::{AlternateBases, RecordBuf, Samples, samples::Keys},
+};
 
-use crate::panel::{PaddedPanel, PanelSite};
+use crate::panel::{PaddedPanel, PanelSite, alternate_chrom_name};
 
 /// Write the padded panel to a VCF file.
 ///
@@ -51,232 +58,129 @@ pub fn write_padded_panel<P: AsRef<Path>>(
     vcf_writer.write_header(&header)?;
 
     let mut records_written = 0u64;
-
-    let chrom_rank = header
-        .contigs()
-        .keys()
-        .enumerate()
-        .map(|(i, c)| (c.to_string(), i))
-        .collect::<std::collections::HashMap<_, _>>();
-
-    let mut novel_sites: Vec<&PanelSite> = padded.novel_sites().collect();
-    novel_sites.sort_by(|a, b| compare_sites(a, b, &chrom_rank));
-    let mut next_novel_idx = 0usize;
-
-    // Stream through original panel records
-    for result in vcf_reader.record_bufs(&header) {
-        let mut record = result?;
-
-        let chrom = record.reference_sequence_name().to_string();
-        let pos = record.variant_start().map(usize::from).unwrap_or(0) as u64;
-
-        // Emit novel sites that should come before this record
-        while let Some(site) = novel_sites.get(next_novel_idx) {
-            if compare_site_to_record(site, &chrom, pos, &chrom_rank) == std::cmp::Ordering::Less {
-                let mut novel_record = site_to_record(site)?;
-                if let Some(samples) = build_missing_samples(&header)? {
-                    *novel_record.samples_mut() = samples;
-                }
-                vcf_writer.write_variant_record(&header, &novel_record)?;
-                records_written += 1;
-                next_novel_idx += 1;
-            } else {
-                break;
-            }
-        }
-
-        // Check if we need to add alleles to this site
-        if let Some(added_alts) = padded.added_alts(&chrom, pos) {
-            // Modify the record's ALT alleles
-            let mut new_alts: Vec<_> = record
-                .alternate_bases()
-                .as_ref()
-                .iter()
-                .map(|a| a.to_string())
-                .collect();
-            new_alts.extend(added_alts.iter().cloned());
-
-            // Create new AlternateBases from the allele strings
-            let alt_bases = vcf::variant::record_buf::AlternateBases::from(new_alts);
-            *record.alternate_bases_mut() = alt_bases;
-
-            tracing::debug!(
-                "Padded site {}:{} with {} new alleles",
-                chrom,
-                pos,
-                added_alts.len()
-            );
-        }
-
-        if header.sample_names().len() > 0 && record.samples().values().count() == 0 {
-            if let Some(samples) = build_missing_samples(&header)? {
-                *record.samples_mut() = samples;
-            }
-        }
-
-        vcf_writer.write_variant_record(&header, &record)?;
+    let mut write = |record: &RecordBuf| -> Result<()> {
+        vcf_writer.write_variant_record(&header, record)?;
         records_written += 1;
-
         if records_written.is_multiple_of(1_000_000) {
             tracing::info!("Written {} panel records...", records_written);
         }
-    }
+        Ok(())
+    };
 
-    // Write novel sites at the end
-    let novel_count = padded.novel_site_count();
-    if novel_count > 0 {
-        tracing::info!("Writing {} novel sites...", novel_count);
+    let chrom_rank: HashMap<&str, usize> = header
+        .contigs()
+        .keys()
+        .enumerate()
+        .map(|(rank, chrom)| (chrom.as_str(), rank))
+        .collect();
+    let mut novel_sites: Vec<&PanelSite> = padded.novel_sites().collect();
+    novel_sites.sort_by(|a, b| compare_places(&chrom_rank, (&a.chrom, a.pos), (&b.chrom, b.pos)));
+    let mut novel_sites = novel_sites.into_iter().peekable();
 
-        for site in novel_sites.iter().skip(next_novel_idx) {
-            let mut record = site_to_record(site)?;
-            if let Some(samples) = build_missing_samples(&header)? {
-                *record.samples_mut() = samples;
-            }
-            vcf_writer.write_variant_record(&header, &record)?;
-            records_written += 1;
+    for result in vcf_reader.record_bufs(&header) {
+        let mut record = result?;
+        let chrom = record.reference_sequence_name().to_string();
+        let pos = record.variant_start().map_or(0, usize::from) as u64;
+
+        while let Some(site) = novel_sites.next_if(|site| {
+            compare_places(&chrom_rank, (&site.chrom, site.pos), (&chrom, pos)) == Ordering::Less
+        }) {
+            write(&site_to_record(site, build_missing_samples(&header)?)?)?;
         }
+
+        if let Some(added_alts) = padded.added_alts(&chrom, pos) {
+            let mut alts = record.alternate_bases().as_ref().to_vec();
+            alts.extend(added_alts.iter().cloned());
+            *record.alternate_bases_mut() = AlternateBases::from(alts);
+        }
+        if record.samples().values().next().is_none()
+            && let Some(samples) = build_missing_samples(&header)?
+        {
+            *record.samples_mut() = samples;
+        }
+        write(&record)?;
+    }
+    for site in novel_sites {
+        write(&site_to_record(site, build_missing_samples(&header)?)?)?;
     }
 
     tracing::info!(
         "Padded panel complete: {} records, {} modified sites, {} novel sites",
         records_written,
         padded.modified_site_count(),
-        novel_count
+        padded.novel_site_count()
     );
 
     Ok(())
 }
 
 fn is_gzip_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| {
-            let lower = ext.to_ascii_lowercase();
-            lower == "gz" || lower == "bgz" || lower == "bgzf"
-        })
-        .unwrap_or(false)
+    path.extension().is_some_and(|extension| {
+        ["gz", "bgz", "bgzf"]
+            .iter()
+            .any(|gzip| extension.eq_ignore_ascii_case(gzip))
+    })
 }
 
-fn compare_sites(
-    a: &PanelSite,
-    b: &PanelSite,
-    chrom_rank: &std::collections::HashMap<String, usize>,
-) -> std::cmp::Ordering {
-    let a_rank = contig_rank(&a.chrom, chrom_rank);
-    let b_rank = contig_rank(&b.chrom, chrom_rank);
-    match a_rank.cmp(&b_rank) {
-        std::cmp::Ordering::Equal => match a.chrom.cmp(&b.chrom) {
-            std::cmp::Ordering::Equal => a.pos.cmp(&b.pos),
-            other => other,
-        },
-        other => other,
-    }
+/// Orders by the header's contigs, then by contig name and position.
+fn compare_places(
+    chrom_rank: &HashMap<&str, usize>,
+    (a_chrom, a_pos): (&str, u64),
+    (b_chrom, b_pos): (&str, u64),
+) -> Ordering {
+    contig_rank(a_chrom, chrom_rank)
+        .cmp(&contig_rank(b_chrom, chrom_rank))
+        .then_with(|| (a_chrom, a_pos).cmp(&(b_chrom, b_pos)))
 }
 
-fn compare_site_to_record(
-    site: &PanelSite,
-    chrom: &str,
-    pos: u64,
-    chrom_rank: &std::collections::HashMap<String, usize>,
-) -> std::cmp::Ordering {
-    let site_rank = contig_rank(&site.chrom, chrom_rank);
-    let record_rank = contig_rank(chrom, chrom_rank);
-    match site_rank.cmp(&record_rank) {
-        std::cmp::Ordering::Equal => match site.chrom.as_str().cmp(chrom) {
-            std::cmp::Ordering::Equal => site.pos.cmp(&pos),
-            other => other,
-        },
-        other => other,
-    }
+fn contig_rank(chrom: &str, chrom_rank: &HashMap<&str, usize>) -> usize {
+    chrom_rank
+        .get(chrom)
+        .or_else(|| chrom_rank.get(alternate_chrom_name(chrom).as_str()))
+        .copied()
+        .unwrap_or(usize::MAX)
 }
 
-fn contig_rank(chrom: &str, chrom_rank: &std::collections::HashMap<String, usize>) -> usize {
-    if let Some(rank) = chrom_rank.get(chrom) {
-        return *rank;
-    }
-    if chrom.starts_with("chr") {
-        if let Some(rank) = chrom_rank.get(chrom.trim_start_matches("chr")) {
-            return *rank;
-        }
-    } else {
-        let alt = format!("chr{}", chrom);
-        if let Some(rank) = chrom_rank.get(&alt) {
-            return *rank;
-        }
-    }
-    usize::MAX
-}
-
-fn build_missing_samples(
-    header: &vcf::Header,
-) -> Result<Option<vcf::variant::record_buf::Samples>> {
-    use vcf::variant::record_buf::Samples;
-    use vcf::variant::record_buf::samples::{Keys, sample::Value};
-
+/// A missing value for every FORMAT field of every sample; `None` when the panel has no samples.
+fn build_missing_samples(header: &vcf::Header) -> Result<Option<Samples>> {
     let sample_count = header.sample_names().len();
     if sample_count == 0 {
         return Ok(None);
     }
 
-    let header_formats = header.formats();
-    let mut format_keys = Vec::with_capacity(header_formats.len());
-    if header_formats.contains_key("GT") {
-        format_keys.push("GT".to_string());
-    }
-    for key in header_formats.keys() {
-        let key_str = key.to_string();
-        if key_str != "GT" {
-            format_keys.push(key_str);
-        }
-    }
-    if format_keys.is_empty() {
+    // GT comes first in a record that has it.
+    let (gt, others): (Vec<String>, Vec<String>) = header
+        .formats()
+        .keys()
+        .cloned()
+        .partition(|key| key == "GT");
+    let keys: Keys = gt.into_iter().chain(others).collect();
+    let key_count = keys.as_ref().len();
+    if key_count == 0 {
         anyhow::bail!("panel header has samples but no FORMAT definitions");
     }
-
-    let keys: Keys = format_keys.into_iter().collect();
-    let keys_len = keys.as_ref().len();
-    let empty_sample: Vec<Option<Value>> = vec![None; keys_len];
-    let values = vec![empty_sample; sample_count];
-
+    let values = vec![vec![None; key_count]; sample_count];
     Ok(Some(Samples::new(keys, values)))
 }
 
-/// Convert a PanelSite to a VCF RecordBuf.
-fn site_to_record(site: &PanelSite) -> Result<vcf::variant::record_buf::RecordBuf> {
-    use noodles::core::Position;
-    use vcf::variant::record_buf::{AlternateBases, Ids, RecordBuf};
-
+fn site_to_record(site: &PanelSite, samples: Option<Samples>) -> Result<RecordBuf> {
     let pos = Position::try_from(site.pos as usize)
         .map_err(|e| anyhow::anyhow!("invalid position {}: {}", site.pos, e))?;
-
-    // Create AlternateBases from the allele strings
-    let alt_bases = AlternateBases::from(site.alt_alleles.clone());
-
-    let ids: Ids = if let Some(id) = &site.id {
-        vec![id.clone()].into_iter().collect()
-    } else {
-        // Generate synthetic ID: chr:pos:ref:alt
-        let alt_str = if site.alt_alleles.is_empty() {
-            ".".to_string()
-        } else {
-            site.alt_alleles.join(",")
+    let id = site.id.clone().unwrap_or_else(|| {
+        let alts = match site.alt_alleles.as_slice() {
+            [] => ".".to_string(),
+            alts => alts.join(","),
         };
-        let synthetic_id = format!(
-            "{}:{}:{}:{}",
-            site.chrom, site.pos, site.ref_allele, alt_str
-        );
-        vec![synthetic_id].into_iter().collect()
-    };
-
-    let record = RecordBuf::builder()
+        format!("{}:{}:{}:{}", site.chrom, site.pos, site.ref_allele, alts)
+    });
+    Ok(RecordBuf::builder()
         .set_reference_sequence_name(site.chrom.clone())
         .set_variant_start(pos)
-        .set_ids(ids)
+        .set_ids([id].into_iter().collect())
         .set_reference_bases(site.ref_allele.clone())
-        .set_alternate_bases(alt_bases)
-        .build();
-
-    Ok(record)
+        .set_alternate_bases(AlternateBases::from(site.alt_alleles.clone()))
+        .set_samples(samples.unwrap_or_default())
+        .build())
 }
 
 #[cfg(test)]
@@ -292,7 +196,7 @@ mod tests {
             ..PanelSite::new("1", 1000, "A", &["G"])
         };
 
-        let record = site_to_record(&site).unwrap();
+        let record = site_to_record(&site, None).unwrap();
         assert_eq!(record.reference_sequence_name(), "1");
         assert_eq!(record.reference_bases().to_string(), "A");
     }

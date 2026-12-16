@@ -1,6 +1,8 @@
 use anyhow::Context;
 use noodles::vcf::variant::record_buf::samples::sample::Value;
-use noodles::vcf::variant::record_buf::{AlternateBases, RecordBuf, Samples, samples::Keys};
+use noodles::vcf::variant::record_buf::{
+    AlternateBases, Info, RecordBuf, Samples, info::field::Value as InfoValue, samples::Keys,
+};
 use noodles::{bcf, vcf};
 use std::io::{self, BufRead};
 use std::path::Path;
@@ -11,6 +13,7 @@ use crate::dtc::{Allele as DtcAllele, ReadError, Record as DtcRecord};
 use crate::external_sort::{
     DtcExternalSorter, DtcOrder, RecordExternalSorter, RecordOrder, SortFormat, SortedRecordIter,
 };
+use crate::harmonize::complement;
 use crate::reference::{ReferenceGenome, UCSC_HG19_CHRM_LENGTH, canonical_key};
 use clap::ValueEnum;
 
@@ -261,21 +264,11 @@ impl DtcSource {
             'N'
         };
 
-        // Parse alleles
-        let mut allele_states = match record.parse_alleles() {
-            Ok(states) => states,
-            Err(e) => {
-                summary.invalid_genotypes += 1;
-                tracing::warn!("invalid alleles for {}:{}: {}", canonical_name, position, e);
-                return None;
-            }
-        };
-
-        // Apply Strand Lock
+        let mut allele_states = crate::dtc::parse_genotype(&record.genotype);
         if self.inferred_strand == crate::source_ref::InferredStrand::Reverse {
             for allele in &mut allele_states {
-                if let DtcAllele::Base(s) = allele {
-                    *s = reverse_complement(s);
+                if let DtcAllele::Base(bases) = allele {
+                    *bases = bases.chars().rev().map(complement).collect();
                 }
             }
         }
@@ -295,50 +288,30 @@ impl DtcSource {
                 return None;
             }
             Ploidy::Haploid => {
-                let unique: Vec<_> = allele_states
-                    .iter()
-                    .filter(|&a| *a != DtcAllele::Missing)
-                    .cloned()
+                let called: Vec<_> = allele_states
+                    .into_iter()
+                    .filter(|allele| *allele != DtcAllele::Missing)
                     .collect();
-
-                let mut uniq_vals = unique.clone();
-                uniq_vals.dedup();
-
-                if uniq_vals.is_empty() {
-                    vec![DtcAllele::Missing]
-                } else if uniq_vals.len() == 1 {
-                    vec![uniq_vals[0].clone()]
-                } else {
-                    vec![DtcAllele::Missing]
+                match called.split_first() {
+                    Some((first, rest)) if rest.iter().all(|a| a == first) => vec![first.clone()],
+                    _ => vec![DtcAllele::Missing],
                 }
             }
             Ploidy::Diploid => allele_states,
         };
 
-        // Build Alt Bases
-        let mut alt_bases = Vec::new();
-        for allele in normalized_alleles.iter() {
-            match allele {
-                DtcAllele::Base(base) => {
-                    let b = base.to_uppercase();
-                    let r = reference_base.to_string().to_uppercase();
-                    if b != r && !alt_bases.contains(&b) {
-                        alt_bases.push(b);
-                    }
-                }
-                DtcAllele::Deletion => {
-                    let del = String::from("DEL");
-                    if !alt_bases.contains(&del) {
-                        alt_bases.push(del);
-                    }
-                }
-                DtcAllele::Insertion => {
-                    let ins = String::from("INS");
-                    if !alt_bases.contains(&ins) {
-                        alt_bases.push(ins);
-                    }
-                }
-                DtcAllele::Missing => {}
+        // `format_genotype` looks symbolic alleles up by these bare names.
+        let mut alt_bases: Vec<String> = Vec::new();
+        for allele in &normalized_alleles {
+            let alt = match allele {
+                DtcAllele::Base(base) if *base == reference_base.to_string() => continue,
+                DtcAllele::Base(base) => base.as_str(),
+                DtcAllele::Deletion => "DEL",
+                DtcAllele::Insertion => "INS",
+                DtcAllele::Missing => continue,
+            };
+            if !alt_bases.iter().any(|known| known == alt) {
+                alt_bases.push(alt.to_string());
             }
         }
 
@@ -347,36 +320,23 @@ impl DtcSource {
             return None;
         }
 
-        // Formatted Alts (add < > if needed)
         let formatted_alts: Vec<String> = alt_bases
             .iter()
-            .map(|a| {
-                if a == "DEL" || a == "INS" {
-                    format!("<{}>", a)
-                } else {
-                    a.clone()
-                }
+            .map(|alt| match alt.as_str() {
+                "DEL" | "INS" => format!("<{alt}>"),
+                _ => alt.clone(),
             })
             .collect();
 
-        let alternate_bases = AlternateBases::from(formatted_alts);
-
-        let genotype_string =
-            match format_genotype(&normalized_alleles, reference_base, &alt_bases) {
-                Ok(s) => s,
-                Err(e) => {
-                    summary.invalid_genotypes += 1;
-                    tracing::warn!("genotype formatting failed: {}", e);
-                    return None;
-                }
-            };
-
-        // Build RecordBuf with IDs
-        let ids = record.id.as_ref().map(|id| {
-            [id.clone()]
-                .into_iter()
-                .collect::<noodles::vcf::variant::record_buf::Ids>()
-        });
+        let genotype_string = match format_genotype(&normalized_alleles, reference_base, &alt_bases)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                summary.invalid_genotypes += 1;
+                tracing::warn!("genotype formatting failed: {}", e);
+                return None;
+            }
+        };
 
         // Genotype first, then the array metrics (when this is a GenomeStudio
         // source). Order must match `header_keys` / `ARRAY_METRIC_KEYS`.
@@ -391,40 +351,27 @@ impl DtcSource {
         }
         let samples = Samples::new(self.header_keys.clone(), vec![sample_values]);
 
-        // Build info section
-        let mut info_map: noodles::vcf::variant::record_buf::Info = Default::default();
-
-        let has_del = alt_bases.iter().any(|b| b == "DEL");
-        let has_ins = alt_bases.iter().any(|b| b == "INS");
-
-        if has_del || has_ins {
-            // Mark as imprecise structural variant
-            info_map.insert(
-                String::from("IMPRECISE"),
-                Some(noodles::vcf::variant::record_buf::info::field::Value::Flag),
-            );
-            // Set structural variant type
-            let svtype = if has_del && has_ins {
-                "COMPLEX"
-            } else if has_del {
-                "DEL"
-            } else {
-                "INS"
-            };
-            info_map.insert(
-                String::from("SVTYPE"),
-                Some(noodles::vcf::variant::record_buf::info::field::Value::String(svtype.into())),
-            );
+        let mut info = Info::default();
+        let has = |name: &str| alt_bases.iter().any(|alt| alt == name);
+        let svtype = match (has("DEL"), has("INS")) {
+            (true, true) => Some("COMPLEX"),
+            (true, false) => Some("DEL"),
+            (false, true) => Some("INS"),
+            (false, false) => None,
+        };
+        if let Some(svtype) = svtype {
+            info.insert("IMPRECISE".to_string(), Some(InfoValue::Flag));
+            info.insert("SVTYPE".to_string(), Some(InfoValue::String(svtype.into())));
         }
 
         Some(
             RecordBuf::builder()
                 .set_reference_sequence_name(canonical_name)
                 .set_variant_start(start)
-                .set_ids(ids.unwrap_or_default())
+                .set_ids(record.id.into_iter().collect())
                 .set_reference_bases(reference_base.to_string())
-                .set_alternate_bases(alternate_bases)
-                .set_info(info_map)
+                .set_alternate_bases(AlternateBases::from(formatted_alts))
+                .set_info(info)
                 .set_samples(samples)
                 .build(),
         )
@@ -492,10 +439,7 @@ impl VariantFile {
     ///
     /// A malformed record is skipped; the number of those is returned. A failing read, such as a
     /// truncated file, is an error, because the records after it are lost.
-    pub fn for_each(
-        self,
-        visit: impl FnMut(RecordBuf) -> io::Result<bool>,
-    ) -> io::Result<usize> {
+    pub fn for_each(self, visit: impl FnMut(RecordBuf) -> io::Result<bool>) -> io::Result<usize> {
         let Self { header, mut reader } = self;
         match &mut reader {
             VariantFileReader::Vcf(reader) => visit_records(reader.record_bufs(&header), visit),
@@ -603,23 +547,4 @@ pub fn natural_contig_order(name: &str) -> (u32, String) {
         "M" | "MT" => (25, String::new()),
         other => (1000, other.to_string()), // Other contigs sorted alphabetically after standard ones
     }
-}
-
-fn reverse_complement(s: &str) -> String {
-    s.chars()
-        .rev()
-        .map(|c| match c {
-            'A' => 'T',
-            'T' => 'A',
-            'C' => 'G',
-            'G' => 'C',
-            'a' => 't',
-            't' => 'a',
-            'c' => 'g',
-            'g' => 'c',
-            'N' => 'N',
-            'n' => 'n',
-            _ => c,
-        })
-        .collect()
 }

@@ -133,12 +133,6 @@ impl ReferenceGenome {
             .map(|&idx| &self.contigs[idx])
     }
 
-    /// Returns the index of the contig matching the query, if found.
-    pub fn contig_index(&self, query: &str) -> Option<usize> {
-        let key = canonical_key(query);
-        self.alias_to_index.get(key.as_ref()).copied()
-    }
-
     pub fn contig_index_map(&self) -> HashMap<String, usize> {
         self.alias_to_index.clone()
     }
@@ -372,7 +366,7 @@ mod tests {
 
         // chromosome 23 maps to X
         assert_eq!(reference.resolve_contig_name("23").unwrap(), "chrX");
-        assert_eq!(reference.contig_index("23"), reference.contig_index("chrX"));
+        assert_eq!(reference.contig("23").unwrap().name, "chrX");
 
         // chromosome 24 maps to Y
         assert_eq!(reference.resolve_contig_name("24").unwrap(), "chrY");

@@ -41,7 +41,10 @@ use crate::{
     liftover::{ChainMap, ChainRegistry, LiftoverAdapter},
     plink::PlinkWriter,
     reference::{ReferenceError, ReferenceGenome},
-    report::BuildDetection,
+    report::{
+        BuildDetection, InputInfo, OutputInfo, PanelInfo, ReferenceInfo, RunReport, SampleInfo,
+        format_name, sex_name,
+    },
     source_ref::{InferredStrand, StrandInferenceError, canonical_build, load_source_reference},
     vcf_utils::remap_sample_genotypes,
 };
@@ -118,19 +121,39 @@ pub struct ConversionConfig {
     pub max_parse_error_ratio: f64,
 }
 
+impl ConversionConfig {
+    /// A conversion to a GRCh38 VCF that detects the input's format, build and sex, with the
+    /// defaults of the command line.
+    pub fn new(input: PathBuf, output: PathBuf) -> Self {
+        Self {
+            input_format: crate::input::InputFormat::Auto,
+            input_origin: input.display().to_string(),
+            input,
+            reference_fasta: None,
+            reference_origin: None,
+            reference_fai: None,
+            reference_fai_origin: None,
+            output,
+            output_dir: None,
+            output_format: OutputFormat::Vcf,
+            sample_id: "sample".to_string(),
+            assembly: "GRCh38".to_string(),
+            include_reference_sites: true,
+            sex: None,
+            par_boundaries: ParBoundaries::new("GRCh38"),
+            standardize: false,
+            panel: None,
+            input_build: None,
+            min_emitted_variants: DEFAULT_MIN_EMITTED_VARIANTS,
+            min_build_confidence: DEFAULT_MIN_BUILD_CONFIDENCE,
+            max_parse_error_ratio: DEFAULT_MAX_PARSE_ERROR_RATIO,
+        }
+    }
+}
+
 /// Errors raised while converting an individual record.
 #[derive(Debug, Error)]
 pub enum RecordConversionError {
-    #[error("unknown contig {chromosome}")]
-    UnknownContig { chromosome: String },
-    #[error("missing genotype call at {chromosome}:{position}")]
-    MissingGenotype { chromosome: String, position: u64 },
-    #[error("invalid genotype '{genotype}' at {chromosome}:{position}")]
-    InvalidGenotype {
-        chromosome: String,
-        position: u64,
-        genotype: String,
-    },
     #[error("reference lookup failed for {chromosome}:{position}: {source}")]
     Reference {
         chromosome: String,
@@ -138,8 +161,6 @@ pub enum RecordConversionError {
         #[source]
         source: ReferenceError,
     },
-    #[error("failed to set genomic position: {0}")]
-    Position(#[from] noodles::core::position::TryFromIntError),
 }
 
 trait VariantWriter {
@@ -249,10 +270,7 @@ fn build_dtc_like_source(
         }
     }
 
-    let source = if matches!(
-        config.input_format,
-        crate::input::InputFormat::GenomeStudio
-    ) {
+    let source = if matches!(config.input_format, crate::input::InputFormat::GenomeStudio) {
         let gs_reader = crate::genomestudio::Reader::new(reader)
             .map_err(|e| anyhow!("failed to read GenomeStudio Final Report: {e}"))?;
         crate::input::DtcSource::new(gs_reader, dtc_reference, source_config, inferred_strand)
@@ -658,30 +676,15 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         }
     }
 
-    // Build and write the run report
-    let panel_info = padded_panel.as_ref().map(|p| {
-        let panel = p.lock();
-        crate::report::PanelInfo {
-            path: config
-                .panel
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            total_sites: panel.total_site_count(),
-            modified_sites: panel.modified_site_count(),
-            novel_sites: panel.novel_site_count(),
-        }
-    });
-
-    // Taken before `build_detection` moves into the report. A detection that found nothing to go
-    // on has no confidence, which is not the same as a build the caller declared.
+    // A detection that found nothing to go on has no confidence, which is not the same as a build
+    // the caller declared.
     let build_confidence = build_detection
         .as_ref()
         .and_then(|d| d.build_confidence)
         .unwrap_or(0.0);
 
-    let panel_qc = padded_panel.as_ref().map(|p| p.lock().qc.clone());
-    if let Some(qc) = &panel_qc {
+    let panel = padded_panel.as_ref().map(|panel| panel.lock());
+    if let Some(qc) = panel.as_ref().map(|panel| &panel.qc) {
         tracing::info!(
             snv_match = qc.snv_match,
             flip_resolved = qc.snv_flip_resolved,
@@ -697,31 +700,49 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         );
     }
 
-    let report_builder = crate::report::RunReportBuilder {
-        input_path: config.input.display().to_string(),
-        input_format: Some(config.input_format),
-        input_origin: config.input_origin.clone(),
-        output_path: config.output.display().to_string(),
-        output_format: Some(config.output_format),
-        reference_path: config
-            .reference_fasta
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default(),
-        reference_origin: config.reference_origin.clone().unwrap_or_default(),
-        assembly: config.assembly.clone(),
-        standardize: config.standardize,
-        panel: panel_info,
-        sample_id: config.sample_id.clone(),
-        sex: config.sex,
-        sex_inferred,
-        sex_confidence: sex_evidence.as_ref().and_then(|e| e.composite_sex_index),
-        sex_y_genome_density: sex_evidence.as_ref().and_then(|e| e.y_genome_density),
-        sex_x_autosome_het_ratio: sex_evidence.as_ref().and_then(|e| e.x_autosome_het_ratio),
-        build_detection,
-        panel_qc,
+    let path_text = |path: &Option<PathBuf>| {
+        path.as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default()
     };
-    let report = report_builder.build(&summary);
+    let report = RunReport {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        timestamp: OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| "unknown".to_string()),
+        input: InputInfo {
+            path: config.input.display().to_string(),
+            format: format_name(config.input_format),
+            origin: config.input_origin.clone(),
+        },
+        output: OutputInfo {
+            path: config.output.display().to_string(),
+            format: format_name(config.output_format),
+        },
+        reference: ReferenceInfo {
+            path: path_text(&config.reference_fasta),
+            origin: config.reference_origin.clone().unwrap_or_default(),
+            assembly: config.assembly.clone(),
+        },
+        standardize: config.standardize,
+        panel: panel.as_ref().map(|panel| PanelInfo {
+            path: path_text(&config.panel),
+            total_sites: panel.total_site_count(),
+            modified_sites: panel.modified_site_count(),
+            novel_sites: panel.novel_site_count(),
+        }),
+        sample: SampleInfo {
+            id: config.sample_id.clone(),
+            sex: sex_name(config.sex),
+            sex_inferred,
+            sex_confidence: sex_evidence.as_ref().and_then(|e| e.composite_sex_index),
+            y_genome_density: sex_evidence.as_ref().and_then(|e| e.y_genome_density),
+            x_autosome_het_ratio: sex_evidence.as_ref().and_then(|e| e.x_autosome_het_ratio),
+        },
+        build_detection,
+        statistics: summary.clone(),
+        panel_qc: panel.as_ref().map(|panel| panel.qc.clone()),
+    };
     if let Err(e) = report.write(&config.output) {
         tracing::warn!("Failed to write run report: {}", e);
     }
@@ -1175,56 +1196,34 @@ fn genotype_to_string(
     out
 }
 
+/// The GT string of `alleles`, or the first of them that is neither REF nor one of `alt_bases`.
 pub fn format_genotype(
     alleles: &[DtcAllele],
     reference_base: char,
     alt_bases: &[String],
 ) -> Result<String, String> {
     if alleles.is_empty() {
-        return Err(String::from(""));
+        return Err(String::new());
     }
-
     let codes: Vec<String> = alleles
         .iter()
-        .map(|allele| match allele {
-            DtcAllele::Missing => Ok(String::from(".")),
-            DtcAllele::Base(base) => {
-                if base == &reference_base.to_string() {
-                    Ok(String::from("0"))
-                } else if let Some((index, _)) =
-                    alt_bases.iter().enumerate().find(|(_, alt)| *alt == base)
-                {
-                    Ok((index + 1).to_string())
-                } else {
-                    Err(base.clone())
+        .map(|allele| {
+            let name = match allele {
+                DtcAllele::Missing => return Ok(".".to_string()),
+                DtcAllele::Base(base) if *base == reference_base.to_string() => {
+                    return Ok("0".to_string());
                 }
-            }
-            DtcAllele::Deletion => {
-                if let Some((index, _)) =
-                    alt_bases.iter().enumerate().find(|(_, alt)| *alt == "DEL")
-                {
-                    Ok((index + 1).to_string())
-                } else {
-                    Err(String::from("DEL"))
-                }
-            }
-            DtcAllele::Insertion => {
-                if let Some((index, _)) =
-                    alt_bases.iter().enumerate().find(|(_, alt)| *alt == "INS")
-                {
-                    Ok((index + 1).to_string())
-                } else {
-                    Err(String::from("INS"))
-                }
+                DtcAllele::Base(base) => base.as_str(),
+                DtcAllele::Deletion => "DEL",
+                DtcAllele::Insertion => "INS",
+            };
+            match alt_bases.iter().position(|alt| alt == name) {
+                Some(index) => Ok((index + 1).to_string()),
+                None => Err(name.to_string()),
             }
         })
         .collect::<Result<_, _>>()?;
-
-    if codes.len() == 1 {
-        Ok(codes[0].clone())
-    } else {
-        Ok(codes.join("/"))
-    }
+    Ok(codes.join("/"))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1240,40 +1239,13 @@ pub fn determine_ploidy(
     sex: Sex,
     boundaries: Option<&ParBoundaries>,
 ) -> Ploidy {
-    let chrom_upper = chrom.to_ascii_uppercase();
-    let short_chrom = chrom_upper.strip_prefix("CHR").unwrap_or(&chrom_upper);
-
-    if short_chrom == "MT" || short_chrom == "M" {
-        return Ploidy::Haploid;
-    }
-
-    match (short_chrom, sex) {
-        (c, _) if c != "X" && c != "Y" => Ploidy::Diploid,
-        ("X", Sex::Female) => Ploidy::Diploid,
+    let upper = chrom.to_ascii_uppercase();
+    let name = upper.strip_prefix("CHR").unwrap_or(&upper);
+    match (name, sex) {
+        ("MT" | "M", _) | ("Y", Sex::Unknown) => Ploidy::Haploid,
         ("Y", Sex::Female) => Ploidy::Zero,
-        ("X", Sex::Unknown) => Ploidy::Diploid,
-        ("Y", Sex::Unknown) => Ploidy::Haploid,
-        ("Y", Sex::Male) => {
-            if let Some(b) = boundaries {
-                if b.is_par(short_chrom, pos) {
-                    Ploidy::Diploid
-                } else {
-                    Ploidy::Haploid
-                }
-            } else {
-                Ploidy::Haploid
-            }
-        }
-        ("X", Sex::Male) => {
-            if let Some(b) = boundaries {
-                if b.is_par(short_chrom, pos) {
-                    Ploidy::Diploid
-                } else {
-                    Ploidy::Haploid
-                }
-            } else {
-                Ploidy::Haploid
-            }
+        ("X" | "Y", Sex::Male) if !boundaries.is_some_and(|b| b.is_par(name, pos)) => {
+            Ploidy::Haploid
         }
         _ => Ploidy::Diploid,
     }
@@ -1295,211 +1267,112 @@ pub fn standardize_record(
     use noodles::vcf::variant::record_buf::{AlternateBases, Ids};
 
     let chrom = record.reference_sequence_name();
-    let pos = record
-        .variant_start()
-        .map(|p| usize::from(p) as u64)
-        .unwrap_or(0);
-
-    // 1. Normalize chromosome name
-    let canonical_name = match reference.resolve_contig_name(chrom) {
-        Some(name) => name.to_string(),
-        None => {
-            summary.unknown_chromosomes += 1;
-            if warned_unknown_chroms.insert(chrom.to_string()) {
-                const WARN_LIMIT: usize = 5;
-                let unique = warned_unknown_chroms.len();
-                if unique <= WARN_LIMIT {
-                    tracing::warn!("chromosome not in reference: {}", chrom);
-                    if unique == WARN_LIMIT {
-                        tracing::warn!("additional unknown chromosomes will be suppressed");
-                    }
+    let Some(chrom) = reference.resolve_contig_name(chrom) else {
+        summary.unknown_chromosomes += 1;
+        if warned_unknown_chroms.insert(chrom.to_string()) {
+            const WARN_LIMIT: usize = 5;
+            let unique = warned_unknown_chroms.len();
+            if unique <= WARN_LIMIT {
+                tracing::warn!("chromosome not in reference: {}", chrom);
+                if unique == WARN_LIMIT {
+                    tracing::warn!("additional unknown chromosomes will be suppressed");
                 }
             }
-            return Ok(None);
         }
+        return Ok(None);
     };
-
-    // 2. Get reference base at this position
-    let ref_base = match reference.base(&canonical_name, pos) {
-        Ok(base) => base.to_ascii_uppercase(),
-        Err(e) => {
-            tracing::warn!(
-                "reference lookup failed at {}:{}: {}",
-                canonical_name,
-                pos,
-                e
-            );
+    let pos = record.variant_start().map_or(0, usize::from) as u64;
+    let reference_base = match reference.base(chrom, pos) {
+        Ok(base) => base.to_string(),
+        Err(source) => {
+            tracing::warn!("reference lookup failed at {chrom}:{pos}: {source}");
             return Err(RecordConversionError::Reference {
-                chromosome: canonical_name,
+                chromosome: chrom.to_string(),
                 position: pos,
-                source: e,
+                source,
             });
         }
     };
 
-    let input_ref = record.reference_bases().to_uppercase();
-    let ref_base_str = ref_base.to_string();
-
-    // 3. Check if allele polarization is needed
-    let (final_ref, final_alts, needs_remap) = if input_ref.len() == 1 && input_ref != ref_base_str
-    {
-        // Single-base REF doesn't match reference - need to polarize
-        let alt_bases: Vec<String> = record
-            .alternate_bases()
-            .as_ref()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-
+    let mut ref_bases = record.reference_bases().to_uppercase();
+    let mut alts = record.alternate_bases().as_ref().to_vec();
+    let mut samples = record.samples().clone();
+    if ref_bases.len() == 1 && ref_bases != reference_base {
         // An indel's ALT holds the bases next to REF, so it means nothing after REF is replaced.
-        if alt_bases
-            .iter()
-            .any(|a| a.len() > 1 && !a.starts_with('<'))
-        {
+        if alts.iter().any(|a| a.len() > 1 && !a.starts_with('<')) {
             tracing::warn!(
-                "Indel REF mismatch at {}:{}: input REF={} but reference={}. Skipping.",
-                canonical_name,
-                pos,
-                input_ref,
-                ref_base_str
+                "Indel REF mismatch at {chrom}:{pos}: input REF={ref_bases} but reference={reference_base}. Skipping."
             );
             summary.reference_failures += 1;
             return Ok(None);
         }
 
-        // Check if reference base is in ALTs
-        if let Some(flip_idx) = alt_bases.iter().position(|a| a == &ref_base_str) {
-            // Swap: new REF = ref_base, new ALTs = [old_ref] + (old_alts - ref_base)
-            let mut new_alts = vec![input_ref.clone()];
-            let mut mapping = std::collections::HashMap::new();
-
-            // Mapping Logic:
-            // Old REF (Index 0) -> New Index 1 (it becomes the first ALT)
-            mapping.insert(0, 1);
-
-            // Old ALT that matches Reference (Index flip_idx + 1) -> New Index 0 (REF)
-            mapping.insert(flip_idx + 1, 0);
-
-            let mut next_new_idx = 2;
-            for (i, alt) in alt_bases.iter().enumerate() {
-                if i != flip_idx {
-                    new_alts.push(alt.clone());
-                    // Old ALT index was i + 1. New index is next_new_idx.
-                    mapping.insert(i + 1, next_new_idx);
-                    next_new_idx += 1;
-                }
-            }
-
-            (ref_base_str.clone(), new_alts, Some(mapping))
+        if let Some(swapped) = alts.iter().position(|a| *a == reference_base) {
+            // REF becomes the first ALT, in place of the ALT that is the reference base.
+            let mapping = (0..=alts.len())
+                .map(|old| match old {
+                    0 => (old, 1),
+                    _ if old == swapped + 1 => (old, 0),
+                    _ if old <= swapped => (old, old + 1),
+                    _ => (old, old),
+                })
+                .collect();
+            samples = remap_sample_genotypes(&samples, &mapping);
+            alts.remove(swapped);
+            alts.insert(0, ref_bases);
+            ref_bases = reference_base;
         } else {
-            // Cannot polarize - REF/ALT don't contain reference base
             tracing::warn!(
-                "cannot polarize alleles at {}:{}: REF={} but reference={}, ALTs={:?}",
-                canonical_name,
-                pos,
-                input_ref,
-                ref_base_str,
-                alt_bases
+                "cannot polarize alleles at {chrom}:{pos}: REF={ref_bases} but reference={reference_base}, ALTs={alts:?}"
             );
-            (input_ref.clone(), alt_bases, None)
         }
-    } else {
-        // REF matches or is multi-base (indel), which has to match over its whole length.
-        let matches_reference = input_ref == ref_base_str
-            || input_ref.chars().zip(pos..).all(|(base, at)| {
-                base == 'N'
-                    || reference
-                        .base(&canonical_name, at)
-                        .is_ok_and(|b| b == base)
-            });
+    } else if ref_bases != reference_base {
+        // A longer REF has to match over its whole length.
+        let matches_reference = ref_bases
+            .chars()
+            .zip(pos..)
+            .all(|(base, at)| base == 'N' || reference.base(chrom, at).is_ok_and(|b| b == base));
         if !matches_reference {
             tracing::warn!(
-                "Indel REF mismatch at {}:{}: input REF={} is not the reference sequence. Skipping.",
-                canonical_name,
-                pos,
-                input_ref
+                "Indel REF mismatch at {chrom}:{pos}: input REF={ref_bases} is not the reference sequence. Skipping."
             );
             summary.reference_failures += 1;
             return Ok(None);
         }
+    }
 
-        let alt_bases: Vec<String> = record
-            .alternate_bases()
-            .as_ref()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        (input_ref.clone(), alt_bases, None)
+    // Haploid calls were enforced by the source for arrays; a VCF or BCF keeps its own ploidy.
+    let sex = config.sex.unwrap_or(Sex::Unknown);
+    if determine_ploidy(chrom, pos, sex, config.par_boundaries.as_ref()) == Ploidy::Zero {
+        return Ok(None);
+    }
+    let Some(start) = record.variant_start() else {
+        return Ok(None);
     };
 
-    // 4. Generate synthetic ID if missing
     let ids = if record.ids().as_ref().is_empty() {
-        let alt_str = if final_alts.is_empty() {
+        let alt_text = if alts.is_empty() {
             ".".to_string()
         } else {
-            final_alts.join(",")
+            alts.join(",")
         };
-        let synthetic_id = format!("{}:{}:{}:{}", canonical_name, pos, final_ref, alt_str);
-        Ids::from_iter(vec![synthetic_id])
+        Ids::from_iter([format!("{chrom}:{pos}:{ref_bases}:{alt_text}")])
     } else {
         record.ids().clone()
     };
 
-    // 5. Apply GT remapping if allele polarization occurred
-    let samples = if let Some(mapping) = needs_remap {
-        tracing::debug!(
-            chrom = %canonical_name, pos = pos,
-            "Allele polarization applied, remapping GT indices: {:?}", mapping
-        );
-        remap_sample_genotypes(record.samples(), &mapping)
-    } else {
-        record.samples().clone()
-    };
-
-    // 6. Check ploidy and enforce if needed
-    let ploidy = determine_ploidy(
-        &canonical_name,
-        pos,
-        config.sex.unwrap_or(Sex::Unknown),
-        config.par_boundaries.as_ref(),
-    );
-    if ploidy == Ploidy::Zero {
-        // Skip this record for this sex
-        return Ok(None);
-    }
-    // Note: Haploid enforcement is already handled by the source for DTC files.
-    // For VCF/BCF standardization, we preserve the original ploidy.
-
-    // Build standardized record
-    let pos_val = noodles::core::Position::new(pos as usize);
-    let pos_val = match pos_val {
-        Some(p) => p,
-        None => return Ok(None), // Invalid position
-    };
-
     let mut builder = RecordBuf::builder()
-        .set_reference_sequence_name(canonical_name)
-        .set_variant_start(pos_val)
+        .set_reference_sequence_name(chrom)
+        .set_variant_start(start)
         .set_ids(ids)
-        .set_reference_bases(final_ref)
-        .set_alternate_bases(AlternateBases::from(final_alts))
+        .set_reference_bases(ref_bases)
+        .set_alternate_bases(AlternateBases::from(alts))
         .set_filters(record.filters().clone())
         .set_samples(samples);
-
     if let Some(qual) = record.quality_score() {
         builder = builder.set_quality_score(qual);
     }
-
     Ok(Some(builder.build()))
-}
-
-#[doc(hidden)]
-pub fn format_genotype_for_tests(
-    alleles: &[DtcAllele],
-    reference_base: char,
-    alt_bases: &[String],
-) -> Result<String, String> {
-    format_genotype(alleles, reference_base, alt_bases)
 }
 
 fn build_header(
@@ -1507,101 +1380,60 @@ fn build_header(
     reference: Option<&ReferenceGenome>,
     input_header: Option<&vcf::Header>,
 ) -> Result<vcf::Header> {
-    let mut builder = vcf::Header::builder().set_file_format(FileFormat::new(4, 5));
-
-    let genotype_format = Map::<Format>::from(format_key::GENOTYPE);
-    builder = builder.add_format(format_key::GENOTYPE, genotype_format);
-
-    // Add FORMAT fields that may be preserved during standardization
     use noodles::vcf::header::record::value::map::format::{Number as FmtNumber, Type as FmtType};
-    builder = builder
-        .add_format(
-            "GQ",
-            Map::<Format>::new(FmtNumber::Count(1), FmtType::Integer, "Genotype Quality"),
-        )
-        .add_format(
-            "DP",
-            Map::<Format>::new(FmtNumber::Count(1), FmtType::Integer, "Read Depth"),
-        )
-        .add_format(
+
+    let mut formats = vec![
+        ("GQ", FmtType::Integer, "Genotype Quality"),
+        ("DP", FmtType::Integer, "Read Depth"),
+        (
             "MIN_DP",
-            Map::<Format>::new(
-                FmtNumber::Count(1),
-                FmtType::Integer,
-                "Minimum DP observed within the GVCF block",
-            ),
-        );
-
-    // GenomeStudio Final Reports carry per-sample array metrics; declare the
-    // FORMAT fields the DtcSource emits (see input::ARRAY_METRIC_KEYS) so the
-    // values it writes are valid. Descriptions follow Illumina's terminology.
+            FmtType::Integer,
+            "Minimum DP observed within the GVCF block",
+        ),
+    ];
     if matches!(config.input_format, crate::input::InputFormat::GenomeStudio) {
-        builder = builder
-            .add_format(
+        // The fields of `input::ARRAY_METRIC_KEYS`, described in Illumina's terms.
+        formats.extend([
+            (
                 "BAF",
-                Map::<Format>::new(
-                    FmtNumber::Count(1),
-                    FmtType::Float,
-                    "B Allele Frequency (Illumina GenomeStudio)",
-                ),
-            )
-            .add_format(
-                "LRR",
-                Map::<Format>::new(
-                    FmtNumber::Count(1),
-                    FmtType::Float,
-                    "Log R Ratio (Illumina GenomeStudio)",
-                ),
-            )
-            .add_format(
-                "IGC",
-                Map::<Format>::new(
-                    FmtNumber::Count(1),
-                    FmtType::Float,
-                    "Illumina GenCall confidence score",
-                ),
-            )
-            .add_format(
+                FmtType::Float,
+                "B Allele Frequency (Illumina GenomeStudio)",
+            ),
+            ("LRR", FmtType::Float, "Log R Ratio (Illumina GenomeStudio)"),
+            ("IGC", FmtType::Float, "Illumina GenCall confidence score"),
+            (
                 "GTS",
-                Map::<Format>::new(
-                    FmtNumber::Count(1),
-                    FmtType::Float,
-                    "Illumina GenTrain cluster-quality score",
-                ),
-            );
+                FmtType::Float,
+                "Illumina GenTrain cluster-quality score",
+            ),
+        ]);
     }
+    // A sample's MQ is an Integer in VCF 4.5; a site's, below, is a Float since VCF 4.3.
+    formats.push(("MQ", FmtType::Integer, "RMS mapping quality"));
 
-    // Add symbolic alleles for Indels as per VCF spec
+    let mut builder = vcf::Header::builder()
+        .set_file_format(FileFormat::new(4, 5))
+        .add_format(
+            format_key::GENOTYPE,
+            Map::<Format>::from(format_key::GENOTYPE),
+        );
+    for (id, ty, description) in formats {
+        let format = Map::<Format>::new(FmtNumber::Count(1), ty, description);
+        builder = builder.add_format(id, format);
+    }
     builder = builder
         .add_alternative_allele("DEL", Map::<AlternativeAllele>::new("Deletion"))
-        .add_alternative_allele("INS", Map::<AlternativeAllele>::new("Insertion"))
-        .add_info(
-            "IMPRECISE",
-            Map::<InfoMap>::new(
-                Number::Count(0),
-                Type::Flag,
-                "Imprecise structural variation",
-            ),
-        )
-        .add_info(
-            "SVTYPE",
-            Map::<InfoMap>::new(
-                Number::Count(1),
-                Type::String,
-                "Type of structural variation",
-            ),
-        )
-        // Explicitly define MQ fields to ensure consistency with strict VCF/BCF writers.
-        // As of VCF 4.3, site-level INFO MQ is defined as Float.
-        .add_info(
-            "MQ",
-            Map::<InfoMap>::new(Number::Count(1), Type::Float, "RMS mapping quality"),
-        )
-        // Sample-level FORMAT MQ is defined as Integer in VCF 4.5.
-        .add_format(
-            "MQ",
-            Map::<Format>::new(FmtNumber::Count(1), FmtType::Integer, "RMS mapping quality"),
+        .add_alternative_allele("INS", Map::<AlternativeAllele>::new("Insertion"));
+    for (id, count, ty, description) in [
+        ("IMPRECISE", 0, Type::Flag, "Imprecise structural variation"),
+        ("SVTYPE", 1, Type::String, "Type of structural variation"),
+        ("MQ", 1, Type::Float, "RMS mapping quality"),
+    ] {
+        builder = builder.add_info(
+            id,
+            Map::<InfoMap>::new(Number::Count(count), ty, description),
         );
+    }
 
     // Add contigs from reference if available
     if let Some(ref_genome) = reference {
@@ -1620,21 +1452,16 @@ fn build_header(
 
     if let Some(input_header) = input_header {
         for (id, format) in input_header.formats() {
-            if !header.formats().contains_key(id) {
-                header.formats_mut().insert(id.clone(), format.clone());
-            }
+            let entry = header.formats_mut().entry(id.clone());
+            entry.or_insert_with(|| format.clone());
         }
-
         for (id, info) in input_header.infos() {
-            if !header.infos().contains_key(id) {
-                header.infos_mut().insert(id.clone(), info.clone());
-            }
+            let entry = header.infos_mut().entry(id.clone());
+            entry.or_insert_with(|| info.clone());
         }
-
         for (id, filter) in input_header.filters() {
-            if !header.filters().contains_key(id) {
-                header.filters_mut().insert(id.clone(), filter.clone());
-            }
+            let entry = header.filters_mut().entry(id.clone());
+            entry.or_insert_with(|| filter.clone());
         }
 
         // The copied entries keep the input's IDX numbering, which a BCF writer would mix with
@@ -1652,19 +1479,10 @@ fn build_header(
         insert_other_record(&mut header, "assembly", config.assembly.clone())?;
     }
 
-    let reference_uri = if config
-        .reference_origin
-        .as_ref()
-        .map(|s| is_remote_source(s))
-        .unwrap_or(false)
-    {
-        config.reference_origin.clone().unwrap_or_default()
-    } else {
-        config
-            .reference_fasta
-            .as_ref()
-            .map(|p| format!("file://{}", p.display()))
-            .unwrap_or_else(|| "none".to_string())
+    let reference_uri = match (&config.reference_origin, &config.reference_fasta) {
+        (Some(origin), _) if origin.contains("://") => origin.clone(),
+        (_, Some(fasta)) => format!("file://{}", fasta.display()),
+        _ => "none".to_string(),
     };
     insert_other_record(&mut header, "reference", reference_uri)?;
 
@@ -1685,10 +1503,6 @@ fn insert_other_record(header: &mut vcf::Header, key: &str, value: String) -> Re
         .other_records_mut()
         .insert(key, Collection::Unstructured(vec![value]));
     Ok(())
-}
-
-fn is_remote_source(raw: &str) -> bool {
-    raw.contains("://")
 }
 
 #[cfg(test)]
@@ -1791,27 +1605,9 @@ mod tests {
 
         let reference = crate::reference::ReferenceGenome::open(&ref_path, None).unwrap();
         let config = ConversionConfig {
-            input: std::path::PathBuf::from("dummy.txt"),
             input_format: crate::input::InputFormat::Dtc,
-            input_origin: "test_input.txt".into(),
             reference_fasta: Some(ref_path.clone()),
-            reference_origin: Some("dummy_ref".to_string()),
-            reference_fai: None,
-            reference_fai_origin: None,
-            output: dir.path().join("out.vcf"),
-            output_dir: None,
-            output_format: OutputFormat::Vcf,
-            sample_id: "SAMPLE".to_string(),
-            assembly: "GRCh38".to_string(),
-            include_reference_sites: true,
-            sex: Some(Sex::Female),
-            par_boundaries: None,
-            standardize: false,
-            panel: None,
-            input_build: None,
-            min_emitted_variants: 0,
-            min_build_confidence: 0.0,
-            max_parse_error_ratio: 1.0,
+            ..ConversionConfig::new(PathBuf::from("dummy.txt"), PathBuf::from("out.vcf"))
         };
 
         let header = build_header(&config, Some(&reference), None).unwrap();
@@ -1834,27 +1630,9 @@ mod tests {
 
         let reference = ReferenceGenome::open(fasta_path.path(), None).unwrap();
         let config = ConversionConfig {
-            input: PathBuf::from("input.txt"),
             input_format: crate::input::InputFormat::Dtc,
-            input_origin: String::from("input.txt"),
             reference_fasta: Some(fasta_path.path().to_path_buf()),
-            reference_origin: Some(fasta_path.path().to_string_lossy().to_string()),
-            reference_fai: None,
-            reference_fai_origin: None,
-            output: PathBuf::from("out.vcf"),
-            output_dir: None,
-            output_format: OutputFormat::Vcf,
-            sample_id: String::from("sample"),
-            assembly: String::from("GRCh38"),
-            include_reference_sites: true,
-            sex: Some(Sex::Female),
-            par_boundaries: None,
-            standardize: false,
-            panel: None,
-            input_build: None,
-            min_emitted_variants: 0,
-            min_build_confidence: 0.0,
-            max_parse_error_ratio: 1.0,
+            ..ConversionConfig::new(PathBuf::from("input.txt"), PathBuf::from("out.vcf"))
         };
 
         let header = build_header(&config, Some(&reference), None).unwrap();
@@ -1877,27 +1655,9 @@ mod tests {
         .parse()
         .unwrap();
         let config = ConversionConfig {
-            input: PathBuf::from("input.bcf"),
             input_format: crate::input::InputFormat::Bcf,
-            input_origin: String::from("input.bcf"),
-            reference_fasta: None,
-            reference_origin: None,
-            reference_fai: None,
-            reference_fai_origin: None,
-            output: PathBuf::from("out.bcf"),
-            output_dir: None,
             output_format: OutputFormat::Bcf,
-            sample_id: String::from("S1"),
-            assembly: String::from("GRCh38"),
-            include_reference_sites: true,
-            sex: Some(Sex::Female),
-            par_boundaries: None,
-            standardize: false,
-            panel: None,
-            input_build: None,
-            min_emitted_variants: 0,
-            min_build_confidence: 0.0,
-            max_parse_error_ratio: 1.0,
+            ..ConversionConfig::new(PathBuf::from("input.bcf"), PathBuf::from("out.bcf"))
         };
 
         let header = build_header(&config, None, Some(&input_header)).unwrap();
@@ -1929,33 +1689,9 @@ mod tests {
         );
     }
 
-    /// A config whose safety gates are all set to the production defaults, so
-    /// the gate unit tests exercise the real thresholds rather than placeholder
-    /// values. Paths are dummies; `enforce_clinical_safety_gates` does no I/O.
+    /// The safety gates at the production defaults. The gates do no I/O, so the paths are dummies.
     fn config_with_default_gates() -> ConversionConfig {
-        ConversionConfig {
-            input: PathBuf::from("dummy.txt"),
-            input_format: crate::input::InputFormat::Dtc,
-            input_origin: "dummy".into(),
-            reference_fasta: None,
-            reference_origin: None,
-            reference_fai: None,
-            reference_fai_origin: None,
-            output: PathBuf::from("out.vcf"),
-            output_dir: None,
-            output_format: OutputFormat::Vcf,
-            sample_id: "SAMPLE".into(),
-            assembly: "GRCh38".into(),
-            include_reference_sites: true,
-            sex: Some(Sex::Female),
-            par_boundaries: None,
-            standardize: false,
-            panel: None,
-            input_build: None,
-            min_emitted_variants: DEFAULT_MIN_EMITTED_VARIANTS,
-            min_build_confidence: DEFAULT_MIN_BUILD_CONFIDENCE,
-            max_parse_error_ratio: DEFAULT_MAX_PARSE_ERROR_RATIO,
-        }
+        ConversionConfig::new(PathBuf::from("dummy.txt"), PathBuf::from("out.vcf"))
     }
 
     fn summary_with(
