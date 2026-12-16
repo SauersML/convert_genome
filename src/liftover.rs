@@ -1073,7 +1073,11 @@ mod tests {
         let registry = ChainRegistry {
             cache_dir: dir.path().to_path_buf(),
         };
-        for (source, target) in [("hg19", "GRCh38"), ("GRCh37", "hg38"), ("b37", "GRCh38.p14")] {
+        for (source, target) in [
+            ("hg19", "GRCh38"),
+            ("GRCh37", "hg38"),
+            ("b37", "GRCh38.p14"),
+        ] {
             let chain = registry.get_chain(source, target).unwrap();
             assert!(chain.lift("1", 5).is_ok(), "{source} -> {target}");
         }

@@ -192,9 +192,7 @@ pub fn load_source_reference(build: &str) -> Result<ReferenceGenome> {
 /// Why a file's strand could not be settled.
 #[derive(Debug, Error)]
 pub enum StrandInferenceError {
-    #[error(
-        "Too few informative SNPs ({tested}) for strand inference. Refusing to guess strand."
-    )]
+    #[error("Too few informative SNPs ({tested}) for strand inference. Refusing to guess strand.")]
     TooFewSnps { tested: usize },
     #[error(
         "Inconsistent strand orientation {place}: {plus:.1}% Plus vs {minus:.1}% Minus. File may be mixed or corrupted."
@@ -306,9 +304,7 @@ fn strand_informative_bases(rec: &DtcRecord) -> Option<Vec<char>> {
             _ => None,
         })
         .collect::<Option<Vec<char>>>()?;
-    let palindromic = bases
-        .iter()
-        .any(|base| bases.contains(&complement(*base)));
+    let palindromic = bases.iter().any(|base| bases.contains(&complement(*base)));
     (!bases.is_empty() && !palindromic).then_some(bases)
 }
 

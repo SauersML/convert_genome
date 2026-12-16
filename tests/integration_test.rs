@@ -1048,7 +1048,11 @@ fn dtc_strand_is_judged_on_the_whole_file() -> Result<()> {
     let rows = vcf_rows(&reverse)?;
     assert_eq!(rows.len(), 100);
     for row in rows {
-        let (alt, genotype) = if row[1] == "50" { ("C", "0/1") } else { (".", "0/0") };
+        let (alt, genotype) = if row[1] == "50" {
+            ("C", "0/1")
+        } else {
+            (".", "0/0")
+        };
         assert_eq!((row[3].as_str(), row[4].as_str()), ("A", alt), "{}", row[1]);
         assert_eq!(row[9], genotype, "{}", row[1]);
     }

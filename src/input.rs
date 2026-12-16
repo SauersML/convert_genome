@@ -520,10 +520,7 @@ impl VariantFile {
     ///
     /// A malformed record is skipped; the number of those is returned. A failing read, such as a
     /// truncated file, is an error, because the records after it are lost.
-    pub fn for_each(
-        self,
-        visit: impl FnMut(RecordBuf) -> io::Result<bool>,
-    ) -> io::Result<usize> {
+    pub fn for_each(self, visit: impl FnMut(RecordBuf) -> io::Result<bool>) -> io::Result<usize> {
         let Self { header, mut reader } = self;
         match &mut reader {
             VariantFileReader::Vcf(reader) => visit_records(reader.record_bufs(&header), visit),
