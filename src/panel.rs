@@ -11,12 +11,13 @@ use anyhow::{Context, Result};
 use noodles::vcf::variant::record::{AlternateBases as _, ReferenceBases as _};
 use noodles::{bcf, vcf};
 
+use crate::input::InputFormat;
+
 /// A site definition from the reference panel.
 #[derive(Debug, Clone)]
 pub struct PanelSite {
     pub chrom: String,
     pub pos: u64,
-    pub id: Option<String>,
     pub ref_allele: String,
     pub alt_alleles: Vec<String>,
     /// Panel ALT allele counts (INFO/AC, one per ALT), when the panel carries them.
@@ -31,7 +32,6 @@ impl PanelSite {
         Self {
             chrom: chrom.to_string(),
             pos,
-            id: None,
             ref_allele: ref_allele.to_string(),
             alt_alleles: alt_alleles.iter().map(|a| a.to_string()).collect(),
             alt_counts: Vec::new(),
@@ -119,7 +119,6 @@ impl CompactRecord {
         PanelSite {
             chrom: chrom.to_string(),
             pos: self.pos,
-            id: None,
             ref_allele: reference.to_string(),
             alt_alleles,
             alt_counts,
@@ -153,7 +152,7 @@ impl PanelIndex {
         let mut index = Self::default();
         let input = crate::smart_reader::open_input(path)
             .with_context(|| format!("failed to open panel {}", path.display()))?;
-        if is_bcf(path) {
+        if matches!(InputFormat::detect(path), InputFormat::Bcf) {
             let mut reader = bcf::io::Reader::from(input);
             let header = reader.read_header()?;
             let mut record = bcf::Record::default();
@@ -223,14 +222,6 @@ impl PanelIndex {
     /// The first panel record at a position, if any.
     pub fn get(&self, chrom: &str, pos: u64) -> Option<PanelSite> {
         self.get_all(chrom, pos).into_iter().next()
-    }
-
-    /// Check if a site exists at the given position.
-    pub fn contains(&self, chrom: &str, pos: u64) -> bool {
-        self.chrom_records(chrom).is_some_and(|(_, records)| {
-            let i = records.partition_point(|r| r.pos < pos);
-            records.get(i).is_some_and(|r| r.pos == pos)
-        })
     }
 
     /// Every record on a chromosome in position order (file order within a position).
@@ -436,12 +427,6 @@ impl PaddedPanel {
     }
 }
 
-pub(crate) fn is_bcf(panel: &Path) -> bool {
-    panel
-        .extension()
-        .is_some_and(|extension| extension == "bcf")
-}
-
 /// `chr1` <-> `1`.
 pub(crate) fn alternate_chrom_name(chrom: &str) -> String {
     match chrom.strip_prefix("chr") {
@@ -465,7 +450,6 @@ fn read_site(record: &dyn vcf::variant::Record, header: &vcf::Header) -> Result<
     Ok(PanelSite {
         chrom: record.reference_sequence_name(header)?.to_string(),
         pos: start.map_or(0, usize::from) as u64,
-        id: None,
         ref_allele: String::from_utf8(ref_bases)?,
         alt_alleles,
         alt_counts,
