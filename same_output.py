@@ -225,6 +225,9 @@ for label, args in cases:
         elif old.get(key) != new.get(key) and label.startswith("bare_missing.vcf") and " bcf" in label:
             tally["different as intended: a bare . no longer stops BCF"] += 1
             if key.endswith("exit") and new[key]: bad += 1; print("STILL FAILS", label)
+        elif old.get(key) != new.get(key) and " on panel.bcf" in label and key.startswith(("--output-dir", "dir/")) and "failed to write padded panel" in old["--output-dir dir error"]:
+            tally["different as intended: --output-dir works with a BCF panel"] += 1
+            if key.endswith("exit") and new[key]: bad += 1; print("STILL FAILS", label)
         elif old.get(key) != new.get(key):
             bad += 1
             tally["different " + key.split(".")[-1].split()[-1]] += 1
