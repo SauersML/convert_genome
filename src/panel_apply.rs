@@ -453,8 +453,8 @@ struct LineCall {
 
 /// The genotype that all lines of a site agree on, or `None` where they contradict each other.
 ///
-/// Phased lines are read copy by copy. In unphased ones the order means nothing, and only the number
-/// of copies counts.
+/// Phased lines are read copy by copy. In unphased ones the order means nothing, and only the
+/// number of copies counts.
 fn joined_alleles(calls: &[LineCall], is_phased: bool) -> Option<Vec<Option<usize>>> {
     let copies = calls.first()?.alleles.len();
     if calls.iter().any(|call| call.alleles.len() != copies) {
@@ -489,7 +489,7 @@ fn joined_alleles(calls: &[LineCall], is_phased: bool) -> Option<Vec<Option<usiz
         joined.extend(vec![Some(alt); of_alt]);
     }
     let left = copies.checked_sub(joined.len())?;
-    // A line shows the ALTs of the others as missing or as 0. What is missing beyond them is unknown.
+    // A line shows the ALTs of the others as missing or as 0. What is missing beyond is unknown.
     let unknown = calls.iter().map(|call| {
         let of_own = call.alleles.iter().flatten().filter(|index| **index > 0).count();
         let of_others = joined.len() - of_own;
@@ -510,9 +510,9 @@ fn joined_alleles(calls: &[LineCall], is_phased: bool) -> Option<Vec<Option<usiz
 /// sites the panel lacks pass through unchanged. Where the input's strand is
 /// known, every panel record at the position gets the copies of its own ALTs,
 /// and any other allele counts as its REF, as in the panel's own split records.
-/// `track_padding` records novel
-/// alleles and sites for the padded-panel output; it is off in the pipeline,
-/// where registering every private variant cost O(n^2).
+/// A base that is only deleted (`*`) stays missing. `track_padding` records
+/// novel alleles and sites for the padded-panel output; it is off in the
+/// pipeline, where registering every private variant cost O(n^2).
 pub fn apply_panel(
     record: RecordBuf,
     panel: &mut PaddedPanel,
@@ -685,8 +685,10 @@ pub fn apply_panel(
     );
     panel.qc.count(class);
 
+    let mut carried = partly_called.iter().filter(|allele| **allele != record_ref);
+    let is_deleted = carried.clone().next().is_some() && carried.all(|allele| allele == "*");
     let resolved: Vec<Option<String>> = match resolution {
-        Resolution::Missing if !meta.strand_is_known => {
+        Resolution::Missing if !meta.strand_is_known || is_deleted => {
             return vec![missing_on_panel_alleles(
                 record,
                 panel,

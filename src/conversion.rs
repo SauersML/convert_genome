@@ -43,6 +43,7 @@ use crate::{
     inference::{BuildDetectionResult, SexInference, UnclearBuild},
     input::{VariantFile, VariantFileSource, VariantSource},
     liftover::{ChainMap, ChainRegistry, LiftoverAdapter},
+    panel_apply::{apply_panel, join_split_lines},
     plink::PlinkWriter,
     reference::{ReferenceError, ReferenceGenome},
     report::BuildDetection,
@@ -957,11 +958,9 @@ fn place_on_panel(records: Vec<RecordBuf>, ctx: &ProcessingContext) -> Vec<Recor
     };
     let mut panel = panel.lock();
     let is_padded = ctx.config.output_dir.is_some();
-    crate::panel_apply::join_split_lines(records, ctx.header)
+    join_split_lines(records, ctx.header)
         .into_iter()
-        .flat_map(|record| {
-            crate::panel_apply::apply_panel(record, &mut panel, ctx.header, &ctx.input_qc, is_padded)
-        })
+        .flat_map(|record| apply_panel(record, &mut panel, ctx.header, &ctx.input_qc, is_padded))
         .collect()
 }
 
