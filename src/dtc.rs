@@ -1,5 +1,4 @@
 use std::{
-    fmt,
     io::{self, BufRead},
     num::ParseIntError,
 };
@@ -52,13 +51,6 @@ impl Record {
         parse_genotype(&self.genotype)
             .iter()
             .all(|allele| *allele == Allele::Missing)
-    }
-
-    pub fn parse_alleles(&self) -> Result<Vec<Allele>, crate::conversion::RecordConversionError> {
-        // We return Vec<Allele>. Error type?
-        // Logic currently doesn't fail, just returns Missing for garbage.
-        // So Ok(...) always?
-        Ok(parse_genotype(&self.genotype))
     }
 }
 
@@ -127,10 +119,6 @@ where
             buf: String::new(),
             has_warned_build: false,
         }
-    }
-
-    pub fn into_inner(self) -> R {
-        self.inner
     }
 }
 
@@ -239,8 +227,6 @@ pub enum ParseErrorKind {
     InvalidChromosome,
     #[error("invalid position: {0}")]
     InvalidPosition(ParseIntError),
-    #[error("missing genotype field")]
-    MissingGenotype,
     #[error(
         "invalid variant ID {0:?}: must not contain whitespace or ';' (forbidden in the VCF ID field)"
     )]
@@ -348,19 +334,6 @@ fn flip_genotype(g: &str) -> String {
             other => other,
         })
         .collect()
-}
-
-impl fmt::Display for Record {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}\t{}\t{}\t{}",
-            self.id.as_deref().unwrap_or("."),
-            self.chromosome,
-            self.position,
-            self.genotype
-        )
-    }
 }
 
 /// Lossless on-disk spill codec for external sorting.

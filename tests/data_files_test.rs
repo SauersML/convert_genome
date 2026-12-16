@@ -23,27 +23,13 @@ fn get_data_files() -> Vec<PathBuf> {
 
 fn base_config(input: PathBuf, output: PathBuf, assembly: &str) -> ConversionConfig {
     ConversionConfig {
-        input: input.clone(),
         input_format: convert_genome::input::InputFormat::Dtc,
-        input_origin: input.to_string_lossy().to_string(),
-        reference_fasta: None, // Will be set in tests if needed
-        reference_origin: None,
-        reference_fai: None,
-        reference_fai_origin: None,
-        output,
-        output_dir: None,
-        output_format: convert_genome::OutputFormat::Vcf,
-        sample_id: "SAMPLE".into(),
         assembly: assembly.into(),
-        include_reference_sites: true,
-        sex: None, // Auto-detect
         par_boundaries: None,
-        standardize: false,
-        panel: None,
-        input_build: None,
         min_emitted_variants: 0,
         min_build_confidence: 0.0,
         max_parse_error_ratio: 1.0,
+        ..ConversionConfig::new(input, output)
     }
 }
 

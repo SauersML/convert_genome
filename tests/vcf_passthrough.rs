@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::Result;
 use convert_genome::input::InputFormat;
-use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
+use convert_genome::{ConversionConfig, convert_dtc_file};
 
 const FIXTURE_CHROMS: &[(&str, usize)] = &[
     ("1", 8_000),
@@ -81,28 +81,16 @@ fn a_vcf_in_the_target_build_keeps_its_calls() -> Result<()> {
     for standardize in [false, true] {
         let output = dir.path().join(format!("standardize_{standardize}.vcf"));
         convert_dtc_file(ConversionConfig {
-            input: input.clone(),
             input_format: InputFormat::Vcf,
-            input_origin: input.display().to_string(),
             reference_fasta: Some(reference.clone()),
-            reference_origin: Some(reference.display().to_string()),
-            reference_fai: None,
-            reference_fai_origin: None,
-            output: output.clone(),
-            output_dir: None,
-            output_format: OutputFormat::Vcf,
-            sample_id: "SAMPLE".into(),
-            assembly: "GRCh38".into(),
-            include_reference_sites: true,
             sex: Some(convert_genome::cli::Sex::Female),
-            par_boundaries: convert_genome::reference::ParBoundaries::new("GRCh38"),
             standardize,
-            panel: None,
             // Declared build == target assembly: no build detection, no liftover, no network.
             input_build: Some("GRCh38".into()),
             min_emitted_variants: 0,
             min_build_confidence: 0.0,
             max_parse_error_ratio: 1.0,
+            ..ConversionConfig::new(input.clone(), output.clone())
         })?;
         let actual = calls(&output)?;
         assert_eq!(actual.len(), expected.len(), "standardize={standardize}");

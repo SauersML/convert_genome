@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use assert_fs::{TempDir, prelude::*};
 use convert_genome::conversion::ConversionConfig;
+use convert_genome::convert_dtc_file;
 use convert_genome::liftover::ChainRegistry;
 use convert_genome::reference::ReferenceGenome;
-use convert_genome::{OutputFormat, convert_dtc_file};
 use serial_test::serial;
 
 fn ensure_reference_paths() -> Result<(PathBuf, PathBuf)> {
@@ -93,27 +93,12 @@ fn write_vcf(path: &std::path::Path, chrom: &str, positions: &[u64], refs: &[cha
 
 fn base_config(input: PathBuf, reference: PathBuf, output: PathBuf) -> ConversionConfig {
     ConversionConfig {
-        input: input.clone(),
         input_format: convert_genome::input::InputFormat::Vcf,
-        input_origin: input.to_string_lossy().to_string(),
-        reference_fasta: Some(reference.clone()),
-        reference_origin: Some(reference.to_string_lossy().to_string()),
-        reference_fai: None,
-        reference_fai_origin: None,
-        output,
-        output_dir: None,
-        output_format: OutputFormat::Vcf,
-        sample_id: "SAMPLE".into(),
-        assembly: "GRCh38".into(),
-        include_reference_sites: true,
-        sex: None,
-        par_boundaries: convert_genome::reference::ParBoundaries::new("GRCh38"),
-        standardize: false,
-        panel: None,
-        input_build: None,
+        reference_fasta: Some(reference),
         min_emitted_variants: 0,
         min_build_confidence: 0.0,
         max_parse_error_ratio: 1.0,
+        ..ConversionConfig::new(input, output)
     }
 }
 

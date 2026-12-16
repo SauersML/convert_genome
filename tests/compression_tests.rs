@@ -26,7 +26,7 @@ fn test_dtc_with_comments() {
 }
 
 use assert_fs::prelude::*;
-use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
+use convert_genome::{ConversionConfig, convert_dtc_file};
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use zip::write::FileOptions;
@@ -78,27 +78,12 @@ fn create_reference(dir: &assert_fs::TempDir) -> PathBuf {
 
 fn create_config(input: PathBuf, reference: PathBuf, output: PathBuf) -> ConversionConfig {
     ConversionConfig {
-        input,
-        input_format: convert_genome::input::InputFormat::Auto, // Test auto-detection
-        input_origin: "test".into(),
         reference_fasta: Some(reference),
-        reference_origin: Some("ref".into()),
-        reference_fai: None,
-        reference_fai_origin: None,
-        output,
-        output_dir: None,
-        output_format: OutputFormat::Vcf,
-        sample_id: "SAMPLE".into(),
-        assembly: "GRCh38".into(),
-        include_reference_sites: true,
         sex: Some(convert_genome::cli::Sex::Female),
-        par_boundaries: None,
-        standardize: false,
-        panel: None,
-        input_build: None,
         min_emitted_variants: 0,
         min_build_confidence: 0.0,
         max_parse_error_ratio: 1.0,
+        ..ConversionConfig::new(input, output)
     }
 }
 

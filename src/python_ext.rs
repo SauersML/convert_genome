@@ -92,32 +92,25 @@ fn convert(
     let out_fmt = parse_output_format(output_format)?;
     let sample_id = sample.unwrap_or_else(|| "sample".to_string());
 
+    // The clinical-safety gates keep the defaults of the command line, so an
+    // empty, malformed or wrong-build input fails here too.
     let config = ConversionConfig {
-        input: input.clone(),
         input_format: in_fmt,
-        input_origin: input.to_string_lossy().to_string(),
-        reference_fasta: reference.clone(),
         reference_origin: reference.as_ref().map(|p| p.to_string_lossy().to_string()),
-        reference_fai: reference_fai.clone(),
+        reference_fasta: reference,
         reference_fai_origin: reference_fai
             .as_ref()
             .map(|p| p.to_string_lossy().to_string()),
-        output,
-        output_dir: None,
+        reference_fai,
         output_format: out_fmt,
         sample_id,
         assembly: assembly.to_string(),
         include_reference_sites: !variants_only,
-        sex: None,
         par_boundaries: crate::reference::ParBoundaries::new(assembly),
         standardize,
         panel,
         input_build,
-        // Clinical-safety gates use the same production defaults as the CLI so
-        // empty/malformed/wrong-build inputs fail loud here too.
-        min_emitted_variants: crate::conversion::DEFAULT_MIN_EMITTED_VARIANTS,
-        min_build_confidence: crate::conversion::DEFAULT_MIN_BUILD_CONFIDENCE,
-        max_parse_error_ratio: crate::conversion::DEFAULT_MAX_PARSE_ERROR_RATIO,
+        ..ConversionConfig::new(input, output)
     };
 
     // Heavy work: release the GIL so other Python threads can run.

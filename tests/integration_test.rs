@@ -106,27 +106,13 @@ fn write_reference_with_base(dir: &TempDir, base: char, len: usize) -> Result<Pa
 
 fn base_config(input: PathBuf, reference: PathBuf, output: PathBuf) -> ConversionConfig {
     ConversionConfig {
-        input: input.clone(),
-        input_format: convert_genome::input::InputFormat::Dtc,
-        input_origin: input.to_string_lossy().to_string(),
-        reference_fasta: Some(reference.clone()),
-        reference_origin: Some(reference.to_string_lossy().to_string()),
-        reference_fai: None,
-        reference_fai_origin: None,
-        output,
-        output_dir: None,
-        output_format: convert_genome::OutputFormat::Vcf,
-        sample_id: "SAMPLE".into(),
-        assembly: "GRCh38".into(),
-        include_reference_sites: true,
+        input_format: InputFormat::Dtc,
+        reference_fasta: Some(reference),
         sex: Some(convert_genome::cli::Sex::Female),
-        par_boundaries: None,
-        standardize: false,
-        panel: None,
-        input_build: None,
         min_emitted_variants: 0,
         min_build_confidence: 0.0,
         max_parse_error_ratio: 1.0,
+        ..ConversionConfig::new(input, output)
     }
 }
 

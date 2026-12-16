@@ -226,15 +226,76 @@ fn altered_span(pos: u64, reference: &str, alts: &[String]) -> Option<(u64, u64)
     (start <= end).then_some((start, end))
 }
 
-fn claims<'a>(
+/// Where one record goes: its position, and the panel it is matched against there.
+struct Place<'a> {
     panel: &'a mut PaddedPanel,
-    meta: &InputQcMeta,
-    chrom: &str,
-) -> Option<&'a mut ChromClaims> {
-    if !meta.absent_hom_ref {
-        return None;
+    header: &'a vcf::Header,
+    meta: &'a InputQcMeta,
+    chrom: String,
+    pos: u64,
+}
+
+impl Place<'_> {
+    /// The chromosome's claims, which only a complete call set needs.
+    fn claims(&mut self) -> Option<&mut ChromClaims> {
+        if !self.meta.absent_hom_ref {
+            return None;
+        }
+        self.panel.claims_for(&self.chrom, &self.chrom)
     }
-    panel.claims_for(chrom, chrom)
+
+    /// Record what a record the panel cannot place says about its position.
+    fn claim_unplaced(
+        &mut self,
+        reference: &str,
+        alts: &[String],
+        is_snv: bool,
+        called: Option<Vec<String>>,
+    ) {
+        let pos = self.pos;
+        let Some(claims) = self.claims() else {
+            return;
+        };
+        if is_snv {
+            claims.snv_calls.insert(pos, called);
+            return;
+        }
+        let carries_variant =
+            called.is_none_or(|alleles| alleles.iter().any(|allele| allele != reference));
+        if carries_variant && let Some(span) = altered_span(pos, reference, alts) {
+            claims.altered_spans.push(span);
+        }
+    }
+
+    /// `record` with genotype `gt` on the alleles of `site`; `called` is what `gt` spells.
+    fn emit(
+        &mut self,
+        record: &RecordBuf,
+        site: &PanelSite,
+        gt: String,
+        called: Option<Vec<String>>,
+    ) -> RecordBuf {
+        let pos = self.pos;
+        if let Some(claims) = self.claims() {
+            claims.emitted.insert(emitted_key(site));
+            claims.snv_calls.insert(pos, called);
+        }
+        let mut builder = RecordBuf::builder()
+            .set_reference_sequence_name(record.reference_sequence_name())
+            .set_ids(record.ids().clone())
+            .set_filters(record.filters().clone())
+            .set_reference_bases(site.ref_allele.clone())
+            .set_alternate_bases(AlternateBases::from(site.alt_alleles.clone()))
+            .set_info(strip_allele_indexed_info(record, self.header))
+            .set_samples(samples_with_gt(record.samples(), gt));
+        if let Some(start) = record.variant_start() {
+            builder = builder.set_variant_start(start);
+        }
+        if let Some(qual) = record.quality_score() {
+            builder = builder.set_quality_score(qual);
+        }
+        builder.build()
+    }
 }
 
 fn strip_allele_indexed_info(
@@ -253,37 +314,6 @@ fn strip_allele_indexed_info(
     info
 }
 
-fn rebuild(
-    record: &RecordBuf,
-    header: &vcf::Header,
-    reference: &str,
-    alts: &[String],
-    gt: String,
-) -> RecordBuf {
-    let mut builder = RecordBuf::builder()
-        .set_reference_sequence_name(record.reference_sequence_name())
-        .set_ids(record.ids().clone())
-        .set_filters(record.filters().clone())
-        .set_reference_bases(reference.to_string())
-        .set_alternate_bases(AlternateBases::from(alts.to_vec()))
-        .set_info(strip_allele_indexed_info(record, header))
-        .set_samples(samples_with_gt(record.samples(), gt));
-    if let Some(start) = record.variant_start() {
-        builder = builder.set_variant_start(start);
-    }
-    if let Some(qual) = record.quality_score() {
-        builder = builder.set_quality_score(qual);
-    }
-    builder.build()
-}
-
-fn with_missing_gt(record: RecordBuf, gt: &Gt) -> RecordBuf {
-    let mut record = record;
-    let samples = samples_with_gt(record.samples(), gt.missing_like().render());
-    *record.samples_mut() = samples;
-    record
-}
-
 /// Place one standardized record on the panel's alleles.
 ///
 /// Returns the record to emit. SNVs at panel positions are resolved per site
@@ -293,7 +323,7 @@ fn with_missing_gt(record: RecordBuf, gt: &Gt) -> RecordBuf {
 /// alleles and sites for the padded-panel output; it is off in the pipeline,
 /// where registering every private variant cost O(n^2).
 pub fn apply_panel(
-    record: RecordBuf,
+    mut record: RecordBuf,
     panel: &mut PaddedPanel,
     header: &vcf::Header,
     meta: &InputQcMeta,
@@ -311,149 +341,108 @@ pub fn apply_panel(
         .map(|a| a.to_ascii_uppercase())
         .collect();
     let gt = first_sample_gt(&record);
-    let allele_text = |index: usize| -> Option<String> {
-        if index == 0 {
-            Some(record_ref.clone())
-        } else {
-            record_alts.get(index - 1).cloned()
-        }
+    let allele_text = |index: usize| match index {
+        0 => Some(record_ref.clone()),
+        _ => record_alts.get(index - 1).cloned(),
     };
-    let called: Option<Vec<String>> = gt.as_ref().and_then(|gt| {
-        gt.alleles
-            .iter()
-            .map(|a| a.and_then(allele_text))
-            .collect::<Option<Vec<String>>>()
-    });
-    let partly_called: Vec<String> = gt
-        .as_ref()
-        .map(|gt| {
-            gt.alleles
-                .iter()
-                .filter_map(|a| a.and_then(allele_text))
-                .collect()
-        })
-        .unwrap_or_default();
+    // One entry per allele of the genotype; `None` where it is missing.
+    let alleles: Vec<Option<String>> = match &gt {
+        Some(gt) => gt.alleles.iter().map(|a| a.and_then(allele_text)).collect(),
+        None => Vec::new(),
+    };
+    let called: Option<Vec<String>> = gt.as_ref().and_then(|_| alleles.iter().cloned().collect());
     let is_snv = record_ref.len() == 1 && record_alts.iter().all(|a| a.len() == 1);
-    let panel_records: Vec<PanelSite> = panel.original().get_all(&chrom, pos);
+
+    let mut panel_records = panel.original().get_all(&chrom, pos);
+    for site in &mut panel_records {
+        site.ref_allele.make_ascii_uppercase();
+        for alt in &mut site.alt_alleles {
+            alt.make_ascii_uppercase();
+        }
+    }
+    let mut place = Place {
+        panel,
+        header,
+        meta,
+        chrom,
+        pos,
+    };
 
     if panel_records.is_empty() {
         if track_padding {
             for allele in std::iter::once(&record_ref).chain(record_alts.iter()) {
-                panel.get_or_add_allele_index(&chrom, pos, allele, &record_ref);
+                place
+                    .panel
+                    .get_or_add_allele_index(&place.chrom, pos, allele, &record_ref);
             }
         }
-        panel.qc.absent_from_panel += 1;
-        claim_unplaced(
-            panel,
-            meta,
-            &chrom,
-            pos,
-            &record_ref,
-            &record_alts,
-            is_snv,
-            called,
-        );
+        place.panel.qc.absent_from_panel += 1;
+        place.claim_unplaced(&record_ref, &record_alts, is_snv, called);
         return record;
     }
 
     if !is_snv {
-        let exact = panel_records.iter().find(|r| {
-            r.ref_allele.eq_ignore_ascii_case(&record_ref)
-                && r.alt_alleles.len() == record_alts.len()
-                && r.alt_alleles
-                    .iter()
-                    .zip(&record_alts)
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
-        });
-        if exact.is_some() {
-            panel.qc.indel_exact += 1;
+        let exact = panel_records
+            .iter()
+            .find(|site| site.ref_allele == record_ref && site.alt_alleles == record_alts);
+        if let Some(site) = exact {
+            place.panel.qc.indel_exact += 1;
+            if let Some(claims) = place.claims() {
+                claims.emitted.insert(emitted_key(site));
+            }
         } else {
-            panel.qc.indel_unmatched += 1;
+            place.panel.qc.indel_unmatched += 1;
         }
-        let exact_key = exact.map(|r| emitted_key(pos, &r.ref_allele, &r.alt_alleles));
-        if let Some(c) = claims(panel, meta, &chrom)
-            && let Some(key) = exact_key
-        {
-            c.emitted.insert(key);
-        }
-        claim_unplaced(
-            panel,
-            meta,
-            &chrom,
-            pos,
-            &record_ref,
-            &record_alts,
-            false,
-            called,
-        );
+        place.claim_unplaced(&record_ref, &record_alts, false, called);
         return record;
     }
 
-    let candidates: Vec<&PanelSite> = panel_records
-        .iter()
-        .filter(|r| r.is_snv() && r.ref_allele.eq_ignore_ascii_case(&record_ref))
-        .collect();
     let Some(gt) = gt else {
         return record;
     };
-
-    if candidates.is_empty() {
+    let missing = gt.missing_like().render();
+    let candidates: Vec<&PanelSite> = panel_records
+        .iter()
+        .filter(|site| site.is_snv() && site.ref_allele == record_ref)
+        .collect();
+    let Some(&first) = candidates.first() else {
         if panel_records.iter().any(PanelSite::is_snv) {
             // The panel's REF at this position is not the record's (which is
             // the reference FASTA's after standardization). No safe mapping.
-            panel.qc.snv_reference_mismatch += 1;
-            if let Some(c) = claims(panel, meta, &chrom) {
-                c.snv_calls.insert(pos, None);
+            place.panel.qc.snv_reference_mismatch += 1;
+            if let Some(claims) = place.claims() {
+                claims.snv_calls.insert(pos, None);
             }
-            return with_missing_gt(record, &gt);
+            let samples = samples_with_gt(record.samples(), missing);
+            *record.samples_mut() = samples;
+            return record;
         }
-        panel.qc.absent_from_panel += 1;
-        claim_unplaced(
-            panel,
-            meta,
-            &chrom,
-            pos,
-            &record_ref,
-            &record_alts,
-            true,
-            called,
-        );
+        place.panel.qc.absent_from_panel += 1;
+        place.claim_unplaced(&record_ref, &record_alts, true, called);
         return record;
-    }
+    };
 
+    // A genotype that cannot be placed is emitted as missing on the first panel record's
+    // alleles, so an imputation run treats the position as a known panel marker to impute
+    // rather than an unknown one to discard.
+    let partly_called: Vec<String> = alleles.iter().flatten().cloned().collect();
     if partly_called.is_empty() {
-        panel.qc.no_call += 1;
-        return missing_on_panel_alleles(
-            record,
-            panel,
-            header,
-            meta,
-            &chrom,
-            pos,
-            &gt,
-            &candidates,
-        );
+        place.panel.qc.no_call += 1;
+        return place.emit(&record, first, missing, None);
     }
 
     let mut union: Vec<String> = Vec::new();
-    for site in &candidates {
-        for alt in &site.alt_alleles {
-            let alt = alt.to_ascii_uppercase();
-            if !union.contains(&alt) {
-                union.push(alt);
-            }
+    for alt in candidates.iter().flat_map(|site| &site.alt_alleles) {
+        if !union.contains(alt) {
+            union.push(alt.clone());
         }
     }
-    let alt_frequency = if union.len() == 1 {
-        candidates.iter().find_map(|site| {
-            let idx = site
-                .alt_alleles
-                .iter()
-                .position(|a| a.eq_ignore_ascii_case(&union[0]))?;
-            site.alt_frequency(idx)
-        })
-    } else {
-        None
+    let alt_frequency = match union.as_slice() {
+        [alt] => candidates.iter().find_map(|site| {
+            let index = site.alt_alleles.iter().position(|a| a == alt)?;
+            site.alt_frequency(index)
+        }),
+        _ => None,
     };
     let (resolution, class) = resolve_snv(
         &partly_called,
@@ -462,179 +451,58 @@ pub fn apply_panel(
         alt_frequency,
         meta.strand_prior,
     );
-    panel.qc.count(class);
-
+    place.panel.qc.count(class);
     let resolved: Vec<Option<String>> = match resolution {
-        Resolution::Missing => {
-            return missing_on_panel_alleles(
-                record,
-                panel,
-                header,
-                meta,
-                &chrom,
-                pos,
-                &gt,
-                &candidates,
-            );
-        }
-        Resolution::Keep => gt.alleles.iter().map(|a| a.and_then(allele_text)).collect(),
-        Resolution::Complement => gt
-            .alleles
+        Resolution::Missing => return place.emit(&record, first, missing, None),
+        Resolution::Keep => alleles,
+        Resolution::Complement => alleles
             .iter()
-            .map(|a| a.and_then(allele_text).map(|s| complement_seq(&s)))
+            .map(|allele| allele.as_deref().map(complement_seq))
             .collect(),
     };
 
-    let mut non_ref: Vec<&String> = Vec::new();
-    for allele in resolved.iter().flatten() {
-        if !allele.eq_ignore_ascii_case(&record_ref) && !non_ref.contains(&allele) {
-            non_ref.push(allele);
-        }
-    }
+    let non_ref: Vec<&String> = resolved
+        .iter()
+        .flatten()
+        .filter(|allele| **allele != record_ref)
+        .collect();
     let chosen = if non_ref.is_empty() {
         // A homozygous-reference call: place it on the most common panel ALT,
         // the one an array probe at this position was most likely designed for.
-        candidates.iter().copied().max_by(|a, b| {
-            let fa = a.alt_frequency(0).unwrap_or(-1.0);
-            let fb = b.alt_frequency(0).unwrap_or(-1.0);
-            fa.partial_cmp(&fb)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                // max_by keeps the last maximum; prefer the first record on ties.
-                .then(std::cmp::Ordering::Greater)
-        })
+        // `max_by` keeps the last of equals, and the first record should win them.
+        let frequency = |site: &PanelSite| site.alt_frequency(0).unwrap_or(-1.0);
+        candidates
+            .iter()
+            .rev()
+            .max_by(|a, b| frequency(a).total_cmp(&frequency(b)))
     } else {
-        candidates.iter().copied().find(|site| {
-            non_ref
-                .iter()
-                .all(|n| site.alt_alleles.iter().any(|a| a.eq_ignore_ascii_case(n)))
-        })
+        candidates
+            .iter()
+            .find(|site| non_ref.iter().all(|n| site.alt_alleles.contains(n)))
     };
     let Some(site) = chosen else {
         // Two non-reference alleles that live on different split records: no
         // single panel record can carry the genotype.
-        panel.qc.split_record_het += 1;
-        return missing_on_panel_alleles(
-            record,
-            panel,
-            header,
-            meta,
-            &chrom,
-            pos,
-            &gt,
-            &candidates,
-        );
+        place.panel.qc.split_record_het += 1;
+        return place.emit(&record, first, missing, None);
     };
-
-    let site_ref = site.ref_allele.to_ascii_uppercase();
-    let site_alts: Vec<String> = site
-        .alt_alleles
-        .iter()
-        .map(|a| a.to_ascii_uppercase())
-        .collect();
     let new_gt = Gt {
         alleles: resolved
             .iter()
-            .map(|a| {
-                a.as_ref().map(|allele| {
-                    if *allele == site_ref {
-                        0
-                    } else {
-                        site_alts
-                            .iter()
-                            .position(|x| x == allele)
-                            .map_or(0, |i| i + 1)
-                    }
-                })
-            })
+            .map(|a| a.as_ref().map(|a| site.allele_index(a).unwrap_or(0)))
             .collect(),
-        separators: gt.separators.clone(),
+        separators: gt.separators,
     };
-    let emitted = emitted_key(pos, &site_ref, &site_alts);
-    let called_after: Option<Vec<String>> = resolved.iter().cloned().collect();
-    if let Some(c) = claims(panel, meta, &chrom) {
-        c.emitted.insert(emitted);
-        c.snv_calls.insert(pos, called_after);
-    }
-    rebuild(&record, header, &site_ref, &site_alts, new_gt.render())
+    let called = resolved.iter().cloned().collect();
+    place.emit(&record, site, new_gt.render(), called)
 }
 
-/// Emit a genotype that could not be placed as missing, on the first panel
-/// record's alleles, so an imputation run treats the position as a known panel
-/// marker to impute rather than an unknown one to discard.
-#[allow(clippy::too_many_arguments)]
-fn missing_on_panel_alleles(
-    record: RecordBuf,
-    panel: &mut PaddedPanel,
-    header: &vcf::Header,
-    meta: &InputQcMeta,
-    chrom: &str,
-    pos: u64,
-    gt: &Gt,
-    candidates: &[&PanelSite],
-) -> RecordBuf {
-    let Some(site) = candidates.first() else {
-        if let Some(c) = claims(panel, meta, chrom) {
-            c.snv_calls.insert(pos, None);
-        }
-        return with_missing_gt(record, gt);
-    };
-    let site_ref = site.ref_allele.to_ascii_uppercase();
-    let site_alts: Vec<String> = site
-        .alt_alleles
-        .iter()
-        .map(|a| a.to_ascii_uppercase())
-        .collect();
-    let key = emitted_key(pos, &site_ref, &site_alts);
-    if let Some(c) = claims(panel, meta, chrom) {
-        c.emitted.insert(key);
-        c.snv_calls.insert(pos, None);
-    }
-    rebuild(
-        &record,
-        header,
-        &site_ref,
-        &site_alts,
-        gt.missing_like().render(),
-    )
-}
-
-fn emitted_key(pos: u64, reference: &str, alts: &[String]) -> (u64, String, String) {
+fn emitted_key(site: &PanelSite) -> (u64, String, String) {
     (
-        pos,
-        reference.to_ascii_uppercase(),
-        alts.iter()
-            .map(|a| a.to_ascii_uppercase())
-            .collect::<Vec<_>>()
-            .join(","),
+        site.pos,
+        site.ref_allele.to_ascii_uppercase(),
+        site.alt_alleles.join(",").to_ascii_uppercase(),
     )
-}
-
-/// Record what a record the panel cannot place says about its position.
-#[allow(clippy::too_many_arguments)]
-fn claim_unplaced(
-    panel: &mut PaddedPanel,
-    meta: &InputQcMeta,
-    chrom: &str,
-    pos: u64,
-    reference: &str,
-    alts: &[String],
-    is_snv: bool,
-    called: Option<Vec<String>>,
-) {
-    let Some(c) = claims(panel, meta, chrom) else {
-        return;
-    };
-    if is_snv {
-        c.snv_calls.insert(pos, called);
-        return;
-    }
-    let carries_variant = match &called {
-        Some(alleles) => alleles.iter().any(|a| !a.eq_ignore_ascii_case(reference)),
-        None => true,
-    };
-    if carries_variant && let Some(span) = altered_span(pos, reference, alts) {
-        c.altered_spans.push(span);
-    }
 }
 
 fn merge_spans(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
@@ -669,65 +537,51 @@ pub fn fill_absent_panel_records(
         let no_call = merge_spans(claims.no_call_spans);
         let altered = merge_spans(claims.altered_spans);
         for site in index.sites_on(&panel_chrom) {
-            {
-                let pos = site.pos;
-                let key = emitted_key(pos, &site.ref_allele, &site.alt_alleles);
-                if claims.emitted.contains(&key) {
-                    continue;
-                }
-                let end = pos + (site.ref_allele.len() as u64).saturating_sub(1);
-                let gt = if overlaps(&no_call, pos, end) {
-                    qc.fill_missing_no_call += 1;
-                    "./.".to_string()
-                } else if overlaps(&altered, pos, end) {
-                    qc.fill_missing_overlap += 1;
-                    "./.".to_string()
-                } else {
-                    match claims.snv_calls.get(&pos) {
-                        Some(None) => {
-                            qc.fill_missing_no_call += 1;
-                            "./.".to_string()
-                        }
-                        Some(Some(alleles)) if site.is_snv() => {
-                            // Split representation: an allele that is not this
-                            // record's ALT counts as its REF.
-                            let codes: Vec<String> = alleles
-                                .iter()
-                                .map(|a| {
-                                    site.alt_alleles
-                                        .iter()
-                                        .position(|x| x.eq_ignore_ascii_case(a))
-                                        .map_or(0, |i| i + 1)
-                                        .to_string()
-                                })
-                                .collect();
-                            let gt = codes.join("/");
-                            if codes.iter().all(|c| c == "0") {
-                                qc.fill_hom_ref += 1;
-                            }
-                            gt
-                        }
-                        _ => {
-                            qc.fill_hom_ref += 1;
-                            "0/0".to_string()
-                        }
-                    }
-                };
-                let Ok(start) = Position::try_from(pos as usize) else {
-                    continue;
-                };
-                let record = RecordBuf::builder()
-                    .set_reference_sequence_name(claims.output_name.clone())
-                    .set_variant_start(start)
-                    .set_reference_bases(site.ref_allele.clone())
-                    .set_alternate_bases(AlternateBases::from(site.alt_alleles.clone()))
-                    .set_samples(Samples::new(
-                        gt_keys.clone(),
-                        vec![vec![Some(Value::String(gt))]],
-                    ))
-                    .build();
-                push(record)?;
+            if claims.emitted.contains(&emitted_key(&site)) {
+                continue;
             }
+            let pos = site.pos;
+            let end = pos + (site.ref_allele.len() as u64).saturating_sub(1);
+            let call = claims.snv_calls.get(&pos);
+            let missing = "./.".to_string();
+            let gt = if overlaps(&no_call, pos, end) {
+                qc.fill_missing_no_call += 1;
+                missing
+            } else if overlaps(&altered, pos, end) {
+                qc.fill_missing_overlap += 1;
+                missing
+            } else if let Some(None) = call {
+                qc.fill_missing_no_call += 1;
+                missing
+            } else {
+                let codes: Vec<String> = match call {
+                    // Split representation: an allele that is not this
+                    // record's ALT counts as its REF.
+                    Some(Some(alleles)) if site.is_snv() => alleles
+                        .iter()
+                        .map(|a| site.allele_index(a).unwrap_or(0).to_string())
+                        .collect(),
+                    _ => vec!["0".to_string(); 2],
+                };
+                if codes.iter().all(|c| c == "0") {
+                    qc.fill_hom_ref += 1;
+                }
+                codes.join("/")
+            };
+            let Ok(start) = Position::try_from(pos as usize) else {
+                continue;
+            };
+            let record = RecordBuf::builder()
+                .set_reference_sequence_name(claims.output_name.clone())
+                .set_variant_start(start)
+                .set_reference_bases(site.ref_allele)
+                .set_alternate_bases(AlternateBases::from(site.alt_alleles))
+                .set_samples(Samples::new(
+                    gt_keys.clone(),
+                    vec![vec![Some(Value::String(gt))]],
+                ))
+                .build();
+            push(record)?;
         }
     }
     Ok(())

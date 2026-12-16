@@ -26,8 +26,8 @@ pub mod python_ext;
 
 pub use conversion::{ConversionConfig, OutputFormat, convert_dtc_file};
 
-/// Summary of the conversion process logic.
-#[derive(Debug, Default, Clone)]
+/// What a conversion did with its records; the report's `statistics` block.
+#[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct ConversionSummary {
     pub total_records: usize,
     pub emitted_records: usize,
@@ -40,7 +40,8 @@ pub struct ConversionSummary {
     pub invalid_genotypes: usize,
     pub symbolic_allele_records: usize,
     pub parse_errors: usize,
-    // Liftover stats - specific rejection reasons
+    // Records dropped by liftover, by reason. A caller gates on these: a file whose sites mostly
+    // fail to lift is not in the build it was detected as.
     pub liftover_unmapped: usize,       // No chain interval found
     pub liftover_ambiguous: usize,      // Multiple chain intervals (rejected)
     pub liftover_incompatible: usize,   // Alleles incompatible with target reference
