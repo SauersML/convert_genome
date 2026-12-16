@@ -377,50 +377,46 @@ S1,rs400,2,0,0.00,0.50,C,C,C,C
 
     #[test]
     fn extracts_plus_alleles_and_skips_unmapped() {
-        let recs: Vec<_> = reader(SAMPLE).map(|r| r.unwrap()).collect();
-        // rs400 has Position 0 (unmapped) → skipped.
-        assert_eq!(recs.len(), 3);
-
-        assert_eq!(recs[0].id.as_deref(), Some("rs100"));
-        assert_eq!(recs[0].chromosome, "1");
-        assert_eq!(recs[0].position, 102914837);
-        assert_eq!(recs[0].genotype, "GG");
-
-        // Heterozygous, taken from Plus (A/T), not Top (A/A).
-        assert_eq!(recs[1].genotype, "AT");
-
-        // No-call "-"/"-" → "--", which DtcRecord::is_missing recognizes.
-        assert_eq!(recs[2].genotype, "--");
-        assert!(recs[2].is_missing());
+        let records: Vec<_> = reader(SAMPLE).map(|record| record.unwrap()).collect();
+        // rs400 has position 0. rs200 is A/T on Plus and A/A on Top.
+        let genotypes: Vec<_> = records.iter().map(|r| r.genotype.as_str()).collect();
+        assert_eq!(genotypes, ["GG", "AT", "--"]);
+        let first = DtcRecord {
+            id: Some("rs100".into()),
+            chromosome: "1".into(),
+            position: 102_914_837,
+            genotype: "GG".into(),
+            // The report has no columns for the two scores.
+            metrics: Some(ArrayMetrics {
+                lrr: Some(-0.02),
+                baf: Some(1.0),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(records[0], first);
     }
 
     #[test]
-    fn parses_array_metrics() {
-        // recs[0] = rs100 with Log R Ratio -0.02, B Allele Freq 1.00; the
-        // SAMPLE report has no GC/GT Score columns, so those stay None.
-        let recs: Vec<_> = reader(SAMPLE).map(|r| r.unwrap()).collect();
-        let m = recs[0].metrics.expect("metrics present");
-        assert_eq!(m.lrr, Some(-0.02));
-        assert_eq!(m.baf, Some(1.00));
-        assert_eq!(m.gencall, None);
-        assert_eq!(m.gentrain, None);
-
-        // A report carrying all four metric columns populates all four.
-        let full = "\
+    fn columns_are_found_by_name_in_any_order() {
+        let report = "\
 [Data]
-SNP Name,Chr,Position,Log R Ratio,B Allele Freq,GC Score,GT Score,Allele1 - Plus,Allele2 - Plus
-rs1,1,100,-0.12,0.48,0.97,0.81,A,G
+Chr,Position,Allele2 - Plus,GxG SNP Name,GC Score,GT Score,Allele1 - Plus,B Allele Freq,Log R Ratio
+1,100,T,rsX,0.97,0.81,A,0.48,-0.12
 ";
-        let r = Reader::new(full.as_bytes())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        let m = r.metrics.expect("metrics present");
-        assert_eq!(m.lrr, Some(-0.12));
-        assert_eq!(m.baf, Some(0.48));
-        assert_eq!(m.gencall, Some(0.97));
-        assert_eq!(m.gentrain, Some(0.81));
+        let expected = DtcRecord {
+            id: Some("rsX".into()),
+            chromosome: "1".into(),
+            position: 100,
+            genotype: "AT".into(),
+            metrics: Some(ArrayMetrics {
+                lrr: Some(-0.12),
+                baf: Some(0.48),
+                gencall: Some(0.97),
+                gentrain: Some(0.81),
+            }),
+        };
+        let records: Vec<_> = reader(report).map(|record| record.unwrap()).collect();
+        assert_eq!(records, [expected]);
     }
 
     #[test]
@@ -475,26 +471,6 @@ S2,rs2,1,200,T,T
         assert_eq!(recs.len(), 2);
         assert_eq!(recs[0].genotype, "AA");
         assert_eq!(recs[1].genotype, "GT");
-    }
-
-    #[test]
-    fn column_order_is_by_name_not_position() {
-        // Columns deliberately reordered; GxG SNP Name variant; extra columns.
-        let reordered = "\
-[Data]
-Chr,Position,Allele2 - Plus,GxG SNP Name,GC Score,Allele1 - Plus,Sample ID
-1,100,T,rsX,0.99,A,S1
-";
-        let recs: Vec<_> = Reader::new(reordered.as_bytes())
-            .unwrap()
-            .map(|x| x.unwrap())
-            .collect();
-        assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].id.as_deref(), Some("rsX"));
-        assert_eq!(recs[0].chromosome, "1");
-        assert_eq!(recs[0].position, 100);
-        // Allele1 - Plus = A, Allele2 - Plus = T → "AT".
-        assert_eq!(recs[0].genotype, "AT");
     }
 
     #[test]

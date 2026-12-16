@@ -190,121 +190,44 @@ fn site_to_record(site: &PanelSite, samples: Option<Samples>) -> Result<RecordBu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::OpenOptions;
-    use std::io::Write;
 
-    #[test]
-    fn test_site_to_record() {
-        let site = PanelSite {
-            id: Some("rs123".to_string()),
-            ..PanelSite::new("1", 1000, "A", &["G"])
-        };
+    const HEADER: &str = "##fileformat=VCFv4.3\n\
+##contig=<ID=chr1,length=1000>\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\n";
+    const ROWS: [&str; 2] = [
+        "chr1\t200\trs1\tA\tG\t.\tPASS\t.\tGT\t0/1\t0/0",
+        "chr1\t300\trs2\tC\tT\t.\tPASS\t.\tGT\t0/0\t0/1",
+    ];
 
-        let record = site_to_record(&site, None).unwrap();
-        assert_eq!(record.reference_sequence_name(), "1");
-        assert_eq!(record.reference_bases().to_string(), "A");
+    /// The rows of a panel after adding alleles, given as position, REF and ALT.
+    fn pad(panel: &Path, added: &[(u64, &str, &str)]) -> Vec<String> {
+        let output = panel.with_extension("padded.vcf");
+        let mut padded = PaddedPanel::new(crate::panel::PanelIndex::load(panel).unwrap());
+        for (position, reference, alt) in added {
+            padded.get_or_add_allele_index("chr1", *position, alt, reference);
+        }
+        write_padded_panel(panel, &padded, output.as_path()).unwrap();
+        let text = std::fs::read_to_string(output).unwrap();
+        let rows = text.lines().filter(|line| !line.starts_with('#'));
+        rows.map(str::to_string).collect()
     }
 
     #[test]
     fn test_is_gzip_path_extensions() {
-        assert!(is_gzip_path(std::path::Path::new("panel.vcf.gz")));
-        assert!(is_gzip_path(std::path::Path::new("panel.vcf.bgz")));
-        assert!(is_gzip_path(std::path::Path::new("panel.vcf.bgzf")));
-        assert!(!is_gzip_path(std::path::Path::new("panel.vcf")));
-    }
-
-    #[test]
-    fn test_padded_panel_includes_samples_for_novel_sites() {
-        let dir = tempfile::tempdir().unwrap();
-        let original_path = dir.path().join("panel.vcf");
-        let output_path = dir.path().join("panel_out.vcf");
-
-        let vcf = concat!(
-            "##fileformat=VCFv4.3\n",
-            "##contig=<ID=chr22,length=1000>\n",
-            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
-            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\n",
-            "chr22\t1\trs1\tA\tG\t.\tPASS\t.\tGT\t0/1\t0/0\n"
-        );
-        std::fs::write(&original_path, vcf).unwrap();
-
-        let panel_index = crate::panel::PanelIndex::load(&original_path).unwrap();
-        let mut padded = crate::panel::PaddedPanel::new(panel_index);
-        padded.get_or_add_allele_index("chr22", 2, "C", "A");
-
-        write_padded_panel(&original_path, &padded, &output_path).unwrap();
-
-        let reader = std::fs::File::open(&output_path).unwrap();
-        let mut vcf_reader = vcf::io::Reader::new(std::io::BufReader::new(reader));
-        let header = vcf_reader.read_header().unwrap();
-        let expected_samples = header.sample_names().len();
-
-        for result in vcf_reader.record_bufs(&header) {
-            let record = result.unwrap();
-            let sample_count = record.samples().values().count();
-            assert_eq!(
-                sample_count,
-                expected_samples,
-                "record missing samples at {}:{}",
-                record.reference_sequence_name(),
-                record.variant_start().map(usize::from).unwrap_or(0)
-            );
+        for name in ["panel.vcf.gz", "panel.vcf.bgz", "panel.vcf.bgzf"] {
+            assert!(is_gzip_path(Path::new(name)), "{name}");
         }
+        assert!(!is_gzip_path(Path::new("panel.vcf")));
     }
 
     #[test]
-    fn test_padded_panel_output_sorted_by_position() {
-        let dir = tempfile::tempdir().unwrap();
-        let original_path = dir.path().join("panel.vcf");
-        let output_path = dir.path().join("panel_out.vcf");
-
-        let vcf = concat!(
-            "##fileformat=VCFv4.3\n",
-            "##contig=<ID=chr1,length=1000>\n",
-            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
-            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\n",
-            "chr1\t200\trs1\tA\tG\t.\tPASS\t.\tGT\t0/1\n"
-        );
-        std::fs::write(&original_path, vcf).unwrap();
-
-        let panel_index = crate::panel::PanelIndex::load(&original_path).unwrap();
-        let mut padded = crate::panel::PaddedPanel::new(panel_index);
-        padded.get_or_add_allele_index("chr1", 100, "C", "A");
-
-        write_padded_panel(&original_path, &padded, &output_path).unwrap();
-
-        let reader = std::fs::File::open(&output_path).unwrap();
-        let mut vcf_reader = vcf::io::Reader::new(std::io::BufReader::new(reader));
-        let header = vcf_reader.read_header().unwrap();
-
-        let mut last_pos = 0usize;
-        for result in vcf_reader.record_bufs(&header) {
-            let record = result.unwrap();
-            let pos = record.variant_start().map(usize::from).unwrap_or(0);
-            assert!(
-                pos >= last_pos,
-                "panel output not sorted: {} then {}",
-                last_pos,
-                pos
-            );
-            last_pos = pos;
-        }
-    }
-
-    #[test]
-    fn a_bcf_panel_is_padded_like_the_same_vcf() {
+    fn added_sites_and_alleles_are_written_in_their_places() {
         let dir = tempfile::tempdir().unwrap();
         let vcf_panel = dir.path().join("from_vcf.vcf");
         let bcf_panel = dir.path().join("from_bcf.bcf");
-        let text = concat!(
-            "##fileformat=VCFv4.3\n",
-            "##contig=<ID=chr1,length=1000>\n",
-            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
-            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\n",
-            "chr1\t200\trs1\tA\tG\t.\tPASS\t.\tGT\t0/1\n",
-            "chr1\t300\trs2\tC\tT\t.\tPASS\t.\tGT\t0/0\n"
-        );
-        std::fs::write(&vcf_panel, text).unwrap();
+        let text = format!("{HEADER}{}\n", ROWS.join("\n"));
+        std::fs::write(&vcf_panel, &text).unwrap();
         let mut reader = vcf::io::Reader::new(text.as_bytes());
         let header = reader.read_header().unwrap();
         let mut writer = bcf::io::Writer::new(std::fs::File::create(&bcf_panel).unwrap());
@@ -315,63 +238,30 @@ mod tests {
         }
         writer.try_finish().unwrap();
 
-        let padded_records = |panel: &Path| -> Vec<String> {
-            let output = panel.with_extension("padded.vcf");
-            let index = crate::panel::PanelIndex::load(panel).unwrap();
-            let mut padded = PaddedPanel::new(index);
-            padded.get_or_add_allele_index("chr1", 250, "C", "A");
-            padded.get_or_add_allele_index("chr1", 300, "G", "C");
-            write_padded_panel(panel, &padded, output.as_path()).unwrap();
-            let text = std::fs::read_to_string(output).unwrap();
-            let records = text.lines().filter(|line| !line.starts_with('#'));
-            records.map(str::to_string).collect()
-        };
-        let from_bcf = padded_records(&bcf_panel);
-        assert_eq!(from_bcf.len(), 3);
-        assert_eq!(from_bcf, padded_records(&vcf_panel));
+        let widened = ROWS[1].replace("\tT\t", "\tT,G\t");
+        for panel in [vcf_panel, bcf_panel] {
+            let rows = pad(&panel, &[(250, "A", "C"), (300, "C", "G"), (100, "A", "C")]);
+            let expected = [
+                "chr1\t100\tchr1:100:A:C\tA\tC\t.\t.\t.\tGT\t.\t.",
+                ROWS[0],
+                "chr1\t250\tchr1:250:A:C\tA\tC\t.\t.\t.\tGT\t.\t.",
+                &*widened,
+            ];
+            assert_eq!(rows, expected, "{}", panel.display());
+        }
     }
 
     #[test]
-    fn test_padded_panel_reads_all_concatenated_gzip_members() {
+    fn a_gzipped_panel_is_read_to_its_last_part() {
         let dir = tempfile::tempdir().unwrap();
-        let original_path = dir.path().join("panel.vcf.gz");
-        let output_path = dir.path().join("panel_out.vcf");
-
-        let header_and_first = concat!(
-            "##fileformat=VCFv4.3\n",
-            "##contig=<ID=chr1,length=1000>\n",
-            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
-            "chr1\t1\trs1\tA\tG\t.\tPASS\t.\n"
-        );
-        let second = "chr1\t2\trs2\tC\tT\t.\tPASS\t.\n";
-
-        // Build a concatenated gzip stream (BGZF-style multi-member gzip).
-        {
-            let file = std::fs::File::create(&original_path).unwrap();
-            let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-            encoder.write_all(header_and_first.as_bytes()).unwrap();
+        let panel = dir.path().join("panel.vcf.gz");
+        let mut packed = Vec::new();
+        for part in [format!("{HEADER}{}\n", ROWS[0]), format!("{}\n", ROWS[1])] {
+            let mut encoder = flate2::write::GzEncoder::new(&mut packed, Default::default());
+            encoder.write_all(part.as_bytes()).unwrap();
             encoder.finish().unwrap();
         }
-        {
-            let file = OpenOptions::new()
-                .append(true)
-                .open(&original_path)
-                .unwrap();
-            let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-            encoder.write_all(second.as_bytes()).unwrap();
-            encoder.finish().unwrap();
-        }
-
-        let panel_index = crate::panel::PanelIndex::load(&original_path).unwrap();
-        assert_eq!(panel_index.len(), 2);
-        let padded = crate::panel::PaddedPanel::new(panel_index);
-
-        write_padded_panel(&original_path, &padded, &output_path).unwrap();
-
-        let reader = std::fs::File::open(&output_path).unwrap();
-        let mut vcf_reader = vcf::io::Reader::new(std::io::BufReader::new(reader));
-        let header = vcf_reader.read_header().unwrap();
-        let record_count = vcf_reader.record_bufs(&header).count();
-        assert_eq!(record_count, 2);
+        std::fs::write(&panel, packed).unwrap();
+        assert_eq!(pad(&panel, &[]), ROWS);
     }
 }

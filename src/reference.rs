@@ -339,17 +339,17 @@ mod tests {
     use super::*;
     use std::{io::Write, thread, time::Duration};
 
+    /// Open a FASTA with this text, written to `ref.fa`.
+    fn open(dir: &tempfile::TempDir, text: &str) -> ReferenceGenome {
+        let path = dir.path().join("ref.fa");
+        fs::write(&path, text).unwrap();
+        ReferenceGenome::open(&path, None).unwrap()
+    }
+
     #[test]
     fn reference_fetches_base() {
         let dir = tempfile::tempdir().unwrap();
-        let fasta_path = dir.path().join("ref.fa");
-        {
-            let mut file = fs::File::create(&fasta_path).unwrap();
-            writeln!(file, ">chr1").unwrap();
-            writeln!(file, "ACGT").unwrap();
-        }
-
-        let reference = ReferenceGenome::open(&fasta_path, None).unwrap();
+        let reference = open(&dir, ">chr1\nACGT\n");
         assert_eq!(reference.base("1", 2).unwrap(), 'C');
         for outside in [0, 5, u64::MAX] {
             let error = reference.base("1", outside).unwrap_err();
@@ -409,123 +409,32 @@ mod tests {
 
     #[test]
     fn reference_resolves_numeric_sex_chromosomes() {
-        // Create a temporary FASTA with X, Y, M
         let dir = tempfile::tempdir().unwrap();
-        let fasta_path = dir.path().join("ref_sex.fa");
-        {
-            let mut file = std::fs::File::create(&fasta_path).unwrap();
-            writeln!(file, ">chrX").unwrap();
-            writeln!(file, "ACGT").unwrap();
-            writeln!(file, ">chrY").unwrap();
-            writeln!(file, "ACGT").unwrap();
-            writeln!(file, ">chrM").unwrap();
-            writeln!(file, "ACGT").unwrap();
-        }
-
-        let reference = ReferenceGenome::open(&fasta_path, None).unwrap();
-
-        // chromosome 23 maps to X
-        assert_eq!(reference.resolve_contig_name("23").unwrap(), "chrX");
-        assert_eq!(reference.contig("23").unwrap().name, "chrX");
-
-        // chromosome 24 maps to Y
-        assert_eq!(reference.resolve_contig_name("24").unwrap(), "chrY");
-
-        // chromosome 25 maps to X pseudoautosomal region
-        assert_eq!(reference.resolve_contig_name("25").unwrap(), "chrX");
-
-        // 26 -> MT (mapped to chrM -> MT)
-        assert_eq!(reference.resolve_contig_name("26").unwrap(), "chrM");
-
-        // Illumina's name for pseudoautosomal probes, and any case of the chr prefix
-        assert_eq!(reference.resolve_contig_name("XY").unwrap(), "chrX");
-        assert_eq!(reference.resolve_contig_name("Chry").unwrap(), "chrY");
-    }
-
-    #[test]
-    fn reference_reads_wrapped_fasta_sequence() {
-        let dir = tempfile::tempdir().unwrap();
-        let fasta_path = dir.path().join("wrapped.fa");
-        {
-            let mut file = fs::File::create(&fasta_path).unwrap();
-            writeln!(file, ">chr1").unwrap();
-            writeln!(file, "AC").unwrap();
-            writeln!(file, "GT").unwrap();
-            writeln!(file, "AC").unwrap();
-        }
-
-        let reference = ReferenceGenome::open(&fasta_path, None).unwrap();
-        assert_eq!(reference.base("chr1", 1).unwrap(), 'A');
-        assert_eq!(reference.base("chr1", 3).unwrap(), 'G');
-        assert_eq!(reference.base("chr1", 6).unwrap(), 'C');
-    }
-
-    #[test]
-    fn single_line_and_wrapped_fasta_have_identical_bases() {
-        let dir = tempfile::tempdir().unwrap();
-        let single_path = dir.path().join("single.fa");
-        let wrapped_path = dir.path().join("wrapped.fa");
-
-        {
-            let mut file = fs::File::create(&single_path).unwrap();
-            writeln!(file, ">chr1").unwrap();
-            writeln!(file, "ACGTACGTACGT").unwrap();
-        }
-
-        {
-            let mut file = fs::File::create(&wrapped_path).unwrap();
-            writeln!(file, ">chr1").unwrap();
-            writeln!(file, "ACG").unwrap();
-            writeln!(file, "TAC").unwrap();
-            writeln!(file, "GTA").unwrap();
-            writeln!(file, "CGT").unwrap();
-        }
-
-        let single = ReferenceGenome::open(&single_path, None).unwrap();
-        let wrapped = ReferenceGenome::open(&wrapped_path, None).unwrap();
-
-        for pos in 1..=12 {
-            assert_eq!(
-                single.base("1", pos).unwrap(),
-                wrapped.base("1", pos).unwrap(),
-                "base mismatch at position {pos}"
-            );
+        let reference = open(&dir, ">chrX\nACGT\n>chrY\nACGT\n>chrM\nACGT\n");
+        for (name, contig) in [
+            ("23", "chrX"),
+            ("24", "chrY"),
+            // The pseudoautosomal region, also under Illumina's name for it.
+            ("25", "chrX"),
+            ("XY", "chrX"),
+            ("26", "chrM"),
+            ("Chry", "chrY"),
+        ] {
+            assert_eq!(reference.resolve_contig_name(name), Some(contig), "{name}");
         }
     }
 
     #[test]
-    fn stale_fai_is_rebuilt_after_fasta_rewrap() {
+    fn lines_of_any_length_read_the_same_and_an_old_index_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        let fasta_path = dir.path().join("ref.fa");
-        let expected = "ACGTACGTACGTACGT";
-
-        {
-            let mut file = fs::File::create(&fasta_path).unwrap();
-            writeln!(file, ">chr1").unwrap();
-            writeln!(file, "{expected}").unwrap();
-        }
-
-        // Generate initial index based on single-line sequence layout.
-        let _ = ReferenceGenome::open(&fasta_path, None).unwrap();
-
-        // Ensure mtime changes so stale-index detection is deterministic.
-        thread::sleep(Duration::from_secs(1));
-
-        // Rewrite FASTA with wrapped sequence lines; old index is now stale.
-        {
-            let mut file = fs::File::create(&fasta_path).unwrap();
-            writeln!(file, ">chr1").unwrap();
-            writeln!(file, "ACGT").unwrap();
-            writeln!(file, "ACGT").unwrap();
-            writeln!(file, "ACGT").unwrap();
-            writeln!(file, "ACGT").unwrap();
-        }
-
-        let reference = ReferenceGenome::open(&fasta_path, None).unwrap();
-
-        for (i, base) in expected.chars().enumerate() {
-            let pos = (i + 1) as u64;
-            assert_eq!(reference.base("chr1", pos).unwrap(), base);
+        for bases in ["ACGTACGTACGT", "ACGTA\nCGTAC\nGT", "ACG\nTAC\nGTA\nCGT"] {
+            let reference = open(&dir, &format!(">chr1\n{bases}\n"));
+            assert_eq!(reference.bases("chr1", 0, 12).unwrap(), b"ACGTACGTACGT");
+            for (position, base) in (1..).zip("ACGTACGTACGT".chars()) {
+                assert_eq!(reference.base("1", position).unwrap(), base);
+            }
+            // The next file has the same name, and only its time tells that it is another one.
+            thread::sleep(Duration::from_secs(1));
         }
     }
 }
