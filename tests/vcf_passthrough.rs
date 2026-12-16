@@ -97,6 +97,7 @@ fn a_vcf_in_the_target_build_keeps_its_calls() -> Result<()> {
             sample_id: "SAMPLE".into(),
             assembly: "GRCh38".into(),
             include_reference_sites: true,
+            set_failed_calls_missing: false,
             sex: Some(convert_genome::cli::Sex::Female),
             par_boundaries: convert_genome::reference::ParBoundaries::new("GRCh38"),
             standardize,

@@ -271,7 +271,7 @@ fn strand_informative_bases(rec: &DtcRecord) -> Option<Vec<char>> {
     (!bases.is_empty() && !palindromic).then_some(bases)
 }
 
-fn complement(c: char) -> char {
+pub(crate) fn complement(c: char) -> char {
     match c {
         'A' => 'T',
         'T' => 'A',

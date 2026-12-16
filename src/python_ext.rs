@@ -71,7 +71,8 @@ fn sex_to_str(sex: crate::cli::Sex) -> &'static str {
 #[pyo3(signature = (input, output, *, assembly="GRCh38", input_format=None,
                     output_format="vcf", sample=None, reference=None,
                     reference_fai=None, panel=None, input_build=None,
-                    variants_only=false, standardize=false))]
+                    variants_only=false, standardize=false,
+                    set_failed_calls_missing=false))]
 #[allow(clippy::too_many_arguments)]
 fn convert(
     py: Python<'_>,
@@ -87,6 +88,7 @@ fn convert(
     input_build: Option<String>,
     variants_only: bool,
     standardize: bool,
+    set_failed_calls_missing: bool,
 ) -> PyResult<Py<PyDict>> {
     let in_fmt = resolve_input_format(&input, input_format)?;
     let out_fmt = parse_output_format(output_format)?;
@@ -108,6 +110,7 @@ fn convert(
         sample_id,
         assembly: assembly.to_string(),
         include_reference_sites: !variants_only,
+        set_failed_calls_missing,
         sex: None,
         par_boundaries: crate::reference::ParBoundaries::new(assembly),
         standardize,
@@ -130,6 +133,8 @@ fn convert(
     d.set_item("reference_records", summary.reference_records)?;
     d.set_item("missing_genotype_records", summary.missing_genotype_records)?;
     d.set_item("skipped_reference_sites", summary.skipped_reference_sites)?;
+    d.set_item("failed_filter_records", summary.failed_filter_records)?;
+    d.set_item("failed_filters", summary.failed_filters)?;
     d.set_item("unknown_chromosomes", summary.unknown_chromosomes)?;
     d.set_item("reference_failures", summary.reference_failures)?;
     d.set_item("invalid_genotypes", summary.invalid_genotypes)?;
