@@ -182,7 +182,8 @@ fn a_record_that_names_no_alt_is_a_reference_call_when_there_was_data() -> Resul
         ("<NON_REF> . . END=1300 GT 0/0", "0/0"),
         ("<NON_REF> . . END=1300 GT 0|0", "0|0"),
         ("<NON_REF> . . END=1300 GT 0", "0"),
-        ("<NON_REF> . . END=1300 GT .", "."),
+        // Without a genotype, the number of copies is not known.
+        ("<NON_REF> . . END=1300 GT .", "./."),
         ("<NON_REF> . . END=1300 GT:DP:GQ 0/0:.:.", "0/0"),
         ("<NON_REF> . . END=1300 GT:DP:GQ 0/0:1:1", "0/0"),
         ("<NON_REF> . . END=1300 GT:DP 0/0:0", "./."),

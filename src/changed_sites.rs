@@ -69,14 +69,15 @@ impl ChangedSites {
         chain: &ChainMap,
         target: &ReferenceGenome,
     ) -> Result<(), ReferenceError> {
-        let chrom = record.reference_sequence_name();
-        if !self.sites.contains_key(chrom) {
+        // One file can call X both "X" and "XY".
+        let chrom = canonical_key(record.reference_sequence_name());
+        if !self.sites.contains_key(&*chrom) {
             let said = if self.absent_hom_ref {
                 Said::Reference
             } else {
                 Said::Nothing
             };
-            let bases = chain.changed_bases(chrom, &self.source_reference, target)?;
+            let bases = chain.changed_bases(&chrom, &self.source_reference, target)?;
             tracing::info!("{chrom}: {} bases differ between the builds", bases.len());
             let sites = bases.into_iter().map(|base| (base, said)).collect();
             self.sites.insert(chrom.to_string(), sites);
@@ -89,14 +90,14 @@ impl ChangedSites {
         let is_failed = self.failed_calls_missing && failed_filters(record).next().is_some();
         let is_reference = is_reference_call(record) && !is_failed;
         let named = record.reference_bases().as_bytes();
-        let Some(sites) = self.sites.get_mut(chrom) else {
+        let Some(sites) = self.sites.get_mut(&*chrom) else {
             return Ok(());
         };
         for (site, known) in covered(sites, start, end) {
             // PLINK writes the more common base as REF, also where the genome has the other.
             let is_old_base = match named.get((site.position - start) as usize) {
                 Some(&base) => {
-                    let old = self.source_reference.base(chrom, site.position + 1)?;
+                    let old = self.source_reference.base(&chrom, site.position + 1)?;
                     old.eq_ignore_ascii_case(&char::from(base))
                 }
                 None => true,
@@ -113,7 +114,7 @@ impl ChangedSites {
 
     /// Note that a record of the input at the 0-based `position` was lifted.
     pub(crate) fn lifted(&mut self, chrom: &str, position: u64) {
-        if let Some(sites) = self.sites.get_mut(chrom) {
+        if let Some(sites) = self.sites.get_mut(&*canonical_key(chrom)) {
             for (_, known) in covered(sites, position, position + 1) {
                 *known = Said::Lifted;
             }
@@ -214,7 +215,8 @@ mod tests {
         lift_to(NEW, chain, name, absent_hom_ref, sex, records)
     }
 
-    /// Lift records given as `POS REF ALT GT` or `POS-END REF ALT GT`.
+    /// Lift records given as `POS REF ALT GT` or `POS-END REF ALT GT`, with `CONTIG:` before it
+    /// where that is not `name`.
     fn lift_to(
         new: &str,
         chain: &str,
@@ -233,6 +235,7 @@ mod tests {
         let records: Vec<RecordBuf> = records
             .iter()
             .map(|text| {
+                let (contig, text) = text.split_once(':').unwrap_or((name, text));
                 let fields: Vec<&str> = text.split(' ').collect();
                 let (start, end) = fields[0].split_once('-').unwrap_or((fields[0], ""));
                 let alts = fields[2].split(',').filter(|alt| *alt != ".");
@@ -240,7 +243,7 @@ mod tests {
                     .parse::<i32>()
                     .map(|end| ("END".to_string(), Some(InfoValue::Integer(end))));
                 RecordBuf::builder()
-                    .set_reference_sequence_name(name)
+                    .set_reference_sequence_name(contig)
                     .set_variant_start(Position::new(start.parse().unwrap()).unwrap())
                     .set_reference_bases(fields[1])
                     .set_alternate_bases(alts.map(String::from).collect::<Vec<_>>().into())
@@ -308,6 +311,15 @@ mod tests {
             "3 G>A ./. new; 8 A>G 0/0; 12 T>C 1/1 new; 17 G>A ./. new"
         );
         assert_eq!(lift(&[]), "");
+    }
+
+    #[test]
+    fn a_chromosome_with_two_names_gets_its_sites_once() {
+        let records = ["1 A C 0/1", "XY:3 A G 0/1"];
+        assert_eq!(
+            lift(SAME, "X", true, Sex::Female, &records),
+            "1 A>C 0/1; 3 G>A 1/0; 8 A>G 1/1 new; 12 T>C 1/1 new; 17 G>A 1/1 new"
+        );
     }
 
     #[test]
