@@ -237,6 +237,31 @@ fn plink_output_keeps_homozygous_reference_calls_unless_only_variants_are_wanted
     Ok(())
 }
 
+#[test]
+fn plink_output_keeps_the_dots_of_its_name() -> Result<()> {
+    let temp = TempDir::new()?;
+    let reference = write_reference(&temp)?;
+    let input = write_dtc(&temp, "rs1\t1\t2\tCT\n")?;
+    let folder = temp.child("run.v1.0").path().to_path_buf();
+    fs::create_dir(&folder)?;
+    for name in ["genotypes", "family.sample1", "family.sample2", "named.bed"] {
+        let mut config = base_config(input.clone(), reference.clone(), folder.join(name));
+        config.input_build = Some("GRCh38".into());
+        config.output_format = OutputFormat::Plink;
+        convert_dtc_file(config)?;
+    }
+    let mut written: Vec<_> = fs::read_dir(&folder)?
+        .map(|entry| Ok(entry?.file_name().into_string().unwrap()))
+        .collect::<Result<_>>()?;
+    written.sort();
+    let expected: Vec<_> = ["family.sample1", "family.sample2", "genotypes", "named"]
+        .iter()
+        .flat_map(|name| [".bed", ".bim", ".fam", "_report.json"].map(|end| format!("{name}{end}")))
+        .collect();
+    assert_eq!(written, expected);
+    Ok(())
+}
+
 /// Conversion writes one genome, so a VCF or BCF with more than one sample is
 /// refused with the sample count, never merged into a single sample.
 #[test]

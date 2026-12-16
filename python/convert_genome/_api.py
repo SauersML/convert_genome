@@ -252,6 +252,12 @@ def locate_binary(override: Optional[PathLike] = None) -> Path:
 # ---------------------------------------------------------------------------
 
 
+def _plink_prefix(output: Path) -> Path:
+    """What the CLI starts the names of PLINK files with; only these endings are not part of it."""
+    is_file_name = output.suffix in (".vcf", ".bcf", ".bed", ".bim", ".fam")
+    return output.with_suffix("") if is_file_name else output
+
+
 @dataclass(frozen=True)
 class Converter:
     """Immutable conversion plan. Call ``.run()`` to execute."""
@@ -418,8 +424,8 @@ class Converter:
         if self.output is not None:
             outs.append(self.output)
             if self.format is OutputFormat.PLINK:
-                base = self.output.with_suffix("")
-                outs += [base.with_suffix(s) for s in (".bed", ".bim", ".fam")]
+                base = _plink_prefix(self.output)
+                outs += [base.with_name(base.name + s) for s in (".bed", ".bim", ".fam")]
         if self.output_dir is not None:
             d = self.output_dir
             fname = {
@@ -442,6 +448,8 @@ class Converter:
 
         if self.output is not None:
             stem = self.output.stem
+            if self.format is OutputFormat.PLINK:
+                stem = _plink_prefix(self.output).name
             return self.output.with_name(f"{stem}_report.json")
         # output_dir case (validated in __post_init__)
         d = self.output_dir
