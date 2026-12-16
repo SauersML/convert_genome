@@ -1,17 +1,21 @@
 use std::{
     fs::File,
-    io::{self, Write},
+    io::{self, Seek, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
-use curl::easy::{Easy, WriteError};
+use anyhow::{Context, Result, bail};
+use curl::easy::Easy;
 use flate2::read::MultiGzDecoder;
 use tempfile::TempDir;
 use url::Url;
 use zip::ZipArchive;
 
 const FASTA_EXTENSIONS: &[&str] = &["fa", "fasta", "fna", "fa.gz", "fasta.gz", "fna.gz"];
+
+/// How many times in a row a download may fail without getting further.
+const DOWNLOAD_ATTEMPTS: u32 = 4;
 
 pub struct RemoteResource {
     temp_dir: TempDir,
@@ -40,7 +44,7 @@ pub fn fetch_remote_resource(url: &Url) -> Result<RemoteResource> {
         .unwrap_or_else(|| String::from("download"));
 
     let download_path = temp_dir.path().join(filename);
-    download_to_path(url, &download_path).with_context(|| format!("failed to download {url}"))?;
+    download_with_retries(url, &download_path).with_context(|| format!("failed to download {url}"))?;
 
     let prepared = prepare_downloaded_file(temp_dir.path(), &download_path)?;
 
@@ -50,37 +54,78 @@ pub fn fetch_remote_resource(url: &Url) -> Result<RemoteResource> {
     })
 }
 
-fn download_to_path(url: &Url, destination: &Path) -> Result<()> {
+/// Download `url`, going on from where a dropped connection stopped.
+fn download_with_retries(url: &Url, destination: &Path) -> Result<()> {
+    let mut file = File::create(destination)
+        .with_context(|| format!("failed to create {}", destination.display()))?;
+    let mut furthest = 0;
+    let mut failures = 0;
+    while let Err(error) = download_rest(url, &mut file) {
+        let received = file.stream_position()?;
+        if received > furthest {
+            furthest = received;
+            failures = 0;
+        }
+        failures += 1;
+        if failures == DOWNLOAD_ATTEMPTS || !is_connection_failure(&error) {
+            return Err(error);
+        }
+        tracing::warn!(%url, received, %error, "download interrupted, trying again");
+        std::thread::sleep(Duration::from_secs(1u64 << failures));
+    }
+    Ok(())
+}
+
+/// Whether the connection failed, which may pass, rather than the server refusing the request.
+fn is_connection_failure(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<curl::Error>().is_some_and(|e| {
+        e.is_couldnt_resolve_host()
+            || e.is_couldnt_connect()
+            || e.is_ssl_connect_error()
+            || e.is_operation_timedout()
+            || e.is_got_nothing()
+            || e.is_partial_file()
+            || e.is_recv_error()
+            || e.is_http2_stream_error()
+    })
+}
+
+/// Append to `file` the part of `url` that it does not hold yet.
+fn download_rest(url: &Url, file: &mut File) -> Result<()> {
+    let received = file.stream_position()?;
     let mut easy = Easy::new();
     easy.url(url.as_str())?;
     easy.follow_location(true)?;
     easy.accept_encoding("identity")?;
     easy.fail_on_error(true)?;
+    easy.resume_from(received)?;
 
-    let mut file = File::create(destination)
-        .with_context(|| format!("failed to create {}", destination.display()))?;
     let mut write_error: Option<io::Error> = None;
-
-    {
+    let performed = {
         let mut transfer = easy.transfer();
         transfer.write_function(|data| {
             if let Err(err) = file.write_all(data) {
+                // Taking none of the data aborts the transfer.
                 write_error = Some(err);
-                return Err(WriteError::Pause);
+                return Ok(0);
             }
             Ok(data.len())
         })?;
-        transfer.perform()?;
-    }
+        transfer.perform()
+    };
 
     if let Some(err) = write_error {
-        return Err(anyhow!(
-            "failed to write downloaded data to {}: {err}",
-            destination.display()
-        ));
+        return Err(err).context("failed to write downloaded data");
     }
-
-    Ok(())
+    match performed {
+        Err(err) if received > 0 && err.is_range_error() => {
+            // This server only sends whole files.
+            file.set_len(0)?;
+            file.rewind()?;
+            download_rest(url, file)
+        }
+        outcome => Ok(outcome?),
+    }
 }
 
 fn prepare_downloaded_file(base_dir: &Path, path: &Path) -> Result<PathBuf> {
@@ -172,8 +217,58 @@ fn extract_zip_archive(base_dir: &Path, path: &Path) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use zip::ZipWriter;
+
+    /// Answer one connection with each response, in order, and return the address to ask.
+    fn serve(responses: &'static [&'static str]) -> Url {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for response in responses {
+                let mut stream = listener.accept().unwrap().0;
+                let received = stream.read(&mut [0; 4096]).unwrap();
+                assert!(received > 0, "empty request");
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        Url::parse(&format!("http://{address}/ref.fa")).unwrap()
+    }
+
+    const CUT_SHORT: &str =
+        "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n>chr1\nAC";
+    const WHOLE: &str =
+        "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n>chr1\nACGT\n";
+
+    #[test]
+    fn a_dropped_download_goes_on_where_it_stopped() {
+        let url = serve(&[
+            "",
+            CUT_SHORT,
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-10/11\r\nContent-Length: 3\r\nConnection: close\r\n\r\nGT\n",
+        ]);
+        let resource = fetch_remote_resource(&url).unwrap();
+        let contents = fs::read_to_string(resource.local_path()).unwrap();
+        assert_eq!(contents, ">chr1\nACGT\n");
+    }
+
+    #[test]
+    fn a_server_that_cannot_resume_is_asked_for_the_whole_file() {
+        let url = serve(&[CUT_SHORT, WHOLE, WHOLE]);
+        let resource = fetch_remote_resource(&url).unwrap();
+        let contents = fs::read_to_string(resource.local_path()).unwrap();
+        assert_eq!(contents, ">chr1\nACGT\n");
+    }
+
+    #[test]
+    fn a_missing_file_is_reported_at_once() {
+        // The server answers once, so a second attempt would report a refused connection.
+        let url = serve(&[
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
+        let error = format!("{:#}", fetch_remote_resource(&url).err().unwrap());
+        assert!(error.contains("404"), "unexpected: {error}");
+    }
 
     #[test]
     fn decompresses_gzip_files() {
