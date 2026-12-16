@@ -3,7 +3,12 @@ use crate::cli::Sex;
 use crate::reference::{
     ParBoundaries, RCRS_LENGTH, UCSC_HG19_CHRM_LENGTH, canonical_key, contig_order,
 };
-use std::{collections::HashSet, fs, io, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    fs, io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Context, Result, anyhow};
 use clap::ValueEnum;
@@ -35,7 +40,6 @@ use noodles::vcf::{
 };
 use rayon::prelude::*;
 
-use thiserror::Error;
 use time::{OffsetDateTime, macros::format_description};
 
 use crate::{
@@ -47,7 +51,7 @@ use crate::{
     liftover::{ChainMap, ChainRegistry, LiftoverAdapter},
     panel::PaddedPanel,
     plink::PlinkWriter,
-    reference::{ReferenceError, ReferenceGenome},
+    reference::ReferenceGenome,
     report::{
         BuildDetection, InputInfo, OutputInfo, PanelInfo, ReferenceInfo, RunReport, SampleInfo,
         format_name, sex_name,
@@ -149,18 +153,6 @@ impl ConversionConfig {
             max_parse_error_ratio: DEFAULT_MAX_PARSE_ERROR_RATIO,
         }
     }
-}
-
-/// Errors raised while converting an individual record.
-#[derive(Debug, Error)]
-pub enum RecordConversionError {
-    #[error("reference lookup failed for {chromosome}:{position}: {source}")]
-    Reference {
-        chromosome: String,
-        position: u64,
-        #[source]
-        source: ReferenceError,
-    },
 }
 
 trait VariantWriter {
@@ -662,6 +654,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         config: &config,
         needs_sort,
         input_qc,
+        unknown_contigs: Mutex::default(),
     };
 
     // Each writer is finished explicitly: dropping one hides a write that failed in its buffer,
@@ -836,6 +829,8 @@ struct ProcessingContext<'a> {
     mitochondrion_length: Option<u64>,
     /// What the input's own header says about it (strand prior, completeness).
     input_qc: crate::panel_apply::InputQcMeta,
+    /// The first contigs that the reference lacks: each is named once in the log.
+    unknown_contigs: Mutex<HashSet<String>>,
 }
 
 impl ProcessingContext<'_> {
@@ -864,7 +859,6 @@ fn transform_record(
     ctx: &ProcessingContext,
     mut panel: Option<&mut PaddedPanel>,
     summary: &mut crate::ConversionSummary,
-    warned_unknown_chroms: &mut HashSet<String>,
 ) -> Option<RecordBuf> {
     // First, because a gVCF block passes its genotype on to the panel sites inside it.
     if ctx.config.set_failed_calls_missing && failed_filters(&record).next().is_some() {
@@ -887,22 +881,7 @@ fn transform_record(
     }
 
     let mut final_record = if ctx.config.standardize {
-        match standardize_record(
-            &record,
-            ctx.reference
-                .expect("a reference is opened whenever records are standardized"),
-            ctx.config,
-            summary,
-            warned_unknown_chroms,
-        ) {
-            Ok(Some(standardized)) => standardized,
-            Ok(None) => return None,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to standardize record, skipping");
-                summary.reference_failures += 1;
-                return None;
-            }
-        }
+        standardize_record(&record, ctx, summary)?
     } else {
         record
     };
@@ -1003,8 +982,7 @@ where
                 .into_par_iter()
                 .map(|record| {
                     let mut counts = crate::ConversionSummary::default();
-                    let record =
-                        transform_record(record, &ctx, None, &mut counts, &mut HashSet::new());
+                    let record = transform_record(record, &ctx, None, &mut counts);
                     (record, counts)
                 })
                 .collect();
@@ -1016,16 +994,9 @@ where
             }
         }
     } else {
-        let mut warned_unknown_chroms = HashSet::new();
         while let Some(record) = source.next_variant(summary) {
             let record = record.context(LOST_RECORDS)?;
-            if let Some(record) = transform_record(
-                record,
-                &ctx,
-                panel.as_deref_mut(),
-                summary,
-                &mut warned_unknown_chroms,
-            ) {
+            if let Some(record) = transform_record(record, &ctx, panel.as_deref_mut(), summary) {
                 emit(record)?;
             }
         }
@@ -1317,46 +1288,40 @@ pub fn determine_ploidy(
     }
 }
 
-/// Standardize a VCF record by:
-/// 1. Normalizing chromosome name to canonical form
-/// 2. Polarizing alleles against reference genome (swap REF/ALT if needed)
-/// 3. Generating synthetic ID if missing
+/// Name the contig as the reference does, take REF from the reference (swapping it with ALT if
+/// needed), and give a record without an ID one.
 ///
-/// Returns the standardized record, or None if the record should be skipped.
-pub fn standardize_record(
+/// `None` if the record has to be skipped.
+fn standardize_record(
     record: &RecordBuf,
-    reference: &ReferenceGenome,
-    config: &ConversionConfig,
+    ctx: &ProcessingContext,
     summary: &mut crate::ConversionSummary,
-    warned_unknown_chroms: &mut HashSet<String>,
-) -> Result<Option<RecordBuf>, RecordConversionError> {
+) -> Option<RecordBuf> {
     use noodles::vcf::variant::record_buf::{AlternateBases, Ids};
 
+    let reference = ctx
+        .reference
+        .expect("a reference is opened whenever records are standardized");
     let chrom = record.reference_sequence_name();
     let Some(chrom) = reference.resolve_contig_name(chrom) else {
         summary.unknown_chromosomes += 1;
-        if warned_unknown_chroms.insert(chrom.to_string()) {
-            const WARN_LIMIT: usize = 5;
-            let unique = warned_unknown_chroms.len();
-            if unique <= WARN_LIMIT {
-                tracing::warn!("chromosome not in reference: {}", chrom);
-                if unique == WARN_LIMIT {
-                    tracing::warn!("additional unknown chromosomes will be suppressed");
-                }
+        const NAMED: usize = 5;
+        let mut named = ctx.unknown_contigs.lock().expect("no thread panics here");
+        if named.len() < NAMED && named.insert(chrom.to_string()) {
+            tracing::warn!("chromosome not in reference: {chrom}");
+            if named.len() == NAMED {
+                tracing::warn!("additional unknown chromosomes will be suppressed");
             }
         }
-        return Ok(None);
+        return None;
     };
     let pos = record.variant_start().map_or(0, usize::from) as u64;
     let reference_base = match reference.base(chrom, pos) {
         Ok(base) => base.to_string(),
-        Err(source) => {
-            tracing::warn!("reference lookup failed at {chrom}:{pos}: {source}");
-            return Err(RecordConversionError::Reference {
-                chromosome: chrom.to_string(),
-                position: pos,
-                source,
-            });
+        Err(error) => {
+            tracing::warn!("reference lookup failed at {chrom}:{pos}, skipping: {error}");
+            summary.reference_failures += 1;
+            return None;
         }
     };
 
@@ -1370,7 +1335,7 @@ pub fn standardize_record(
                 "Indel REF mismatch at {chrom}:{pos}: input REF={ref_bases} but reference={reference_base}. Skipping."
             );
             summary.reference_failures += 1;
-            return Ok(None);
+            return None;
         }
 
         if let Some(swapped) = alts.iter().position(|a| *a == reference_base) {
@@ -1403,18 +1368,17 @@ pub fn standardize_record(
                 "Indel REF mismatch at {chrom}:{pos}: input REF={ref_bases} is not the reference sequence. Skipping."
             );
             summary.reference_failures += 1;
-            return Ok(None);
+            return None;
         }
     }
 
     // Haploid calls were enforced by the source for arrays; a VCF or BCF keeps its own ploidy.
+    let config = ctx.config;
     let sex = config.sex.unwrap_or(Sex::Unknown);
     if determine_ploidy(chrom, pos, sex, config.par_boundaries.as_ref()) == Ploidy::Zero {
-        return Ok(None);
+        return None;
     }
-    let Some(start) = record.variant_start() else {
-        return Ok(None);
-    };
+    let start = record.variant_start()?;
 
     let ids = if record.ids().as_ref().is_empty() {
         let alt_text = if alts.is_empty() {
@@ -1442,7 +1406,7 @@ pub fn standardize_record(
     if let Some(qual) = record.quality_score() {
         builder = builder.set_quality_score(qual);
     }
-    Ok(Some(builder.build()))
+    Some(builder.build())
 }
 
 /// Give the filters and contigs that only records name a header line, which BCF cannot do without.
