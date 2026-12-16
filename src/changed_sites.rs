@@ -87,28 +87,36 @@ impl ChangedSites {
         let start = usize::from(start) as u64 - 1;
         let end = block_end(record).unwrap_or(start + record.reference_bases().len() as u64);
         let is_failed = self.failed_calls_missing && failed_filters(record).next().is_some();
-        let said = if is_reference_call(record) && !is_failed {
-            Said::Reference
-        } else {
-            Said::Unknown
+        let is_reference = is_reference_call(record) && !is_failed;
+        let named = record.reference_bases().as_bytes();
+        let Some(sites) = self.sites.get_mut(chrom) else {
+            return Ok(());
         };
-        self.note(chrom, start, end, said);
+        for (site, known) in covered(sites, start, end) {
+            // PLINK writes the more common base as REF, also where the genome has the other.
+            let is_old_base = match named.get((site.position - start) as usize) {
+                Some(&base) => {
+                    let old = self.source_reference.base(chrom, site.position + 1)?;
+                    old.eq_ignore_ascii_case(&char::from(base))
+                }
+                None => true,
+            };
+            let said = if is_reference && is_old_base {
+                Said::Reference
+            } else {
+                Said::Unknown
+            };
+            *known = said.max(*known);
+        }
         Ok(())
     }
 
     /// Note that a record of the input at the 0-based `position` was lifted.
     pub(crate) fn lifted(&mut self, chrom: &str, position: u64) {
-        self.note(chrom, position, position + 1, Said::Lifted);
-    }
-
-    fn note(&mut self, chrom: &str, start: u64, end: u64, said: Said) {
-        let Some(sites) = self.sites.get_mut(chrom) else {
-            return;
-        };
-        let first = sites.partition_point(|(base, _)| base.position < start);
-        let covered = sites[first..].iter_mut();
-        for (_, known) in covered.take_while(|(base, _)| base.position < end) {
-            *known = said.max(*known);
+        if let Some(sites) = self.sites.get_mut(chrom) {
+            for (_, known) in covered(sites, position, position + 1) {
+                *known = Said::Lifted;
+            }
         }
     }
 
@@ -165,6 +173,17 @@ impl ChangedSites {
             .build();
         Some(record)
     }
+}
+
+/// The sites from `start` up to `end`.
+fn covered(
+    sites: &mut [(ChangedBase, Said)],
+    start: u64,
+    end: u64,
+) -> impl Iterator<Item = &mut (ChangedBase, Said)> {
+    let first = sites.partition_point(|(site, _)| site.position < start);
+    let rest = sites[first..].iter_mut();
+    rest.take_while(move |(site, _)| site.position < end)
 }
 
 #[cfg(test)]
@@ -282,6 +301,11 @@ mod tests {
         assert_eq!(
             lift(&["3 A C 0/0", "8 G . 0/0", "11 AC A 0/0", "17 A G 1/1"]),
             "3 G>A 1/1 new; 8 A>G 1/1 new; 12 T>C 1/1 new; 17 G>A 0/0"
+        );
+        // REF is not the old genome's base, so a reference call does not mean that base.
+        assert_eq!(
+            lift(&["3 T . 0/0", "8 A G 0/0", "17 C A 0/0"]),
+            "3 G>A ./. new; 8 A>G 0/0; 12 T>C 1/1 new; 17 G>A ./. new"
         );
         assert_eq!(lift(&[]), "");
     }
