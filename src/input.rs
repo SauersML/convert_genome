@@ -288,6 +288,13 @@ impl DtcSource {
             })
             .collect();
 
+        let ids = record
+            .id
+            .iter()
+            .flat_map(|ids| ids.split(';'))
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
         let genotype_string = match format_genotype(&normalized_alleles, reference_base, &alt_bases)
         {
             Ok(s) => s,
@@ -328,7 +335,7 @@ impl DtcSource {
             RecordBuf::builder()
                 .set_reference_sequence_name(canonical_name)
                 .set_variant_start(start)
-                .set_ids(record.id.into_iter().collect())
+                .set_ids(ids)
                 .set_reference_bases(reference_base.to_string())
                 .set_alternate_bases(AlternateBases::from(formatted_alts))
                 .set_info(info)

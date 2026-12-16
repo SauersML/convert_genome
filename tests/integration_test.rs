@@ -175,6 +175,23 @@ fn converts_to_vcf_and_bcf() -> Result<()> {
 }
 
 #[test]
+fn calls_whose_id_joins_two_names_are_kept() -> Result<()> {
+    let temp = TempDir::new()?;
+    let reference = write_reference(&temp)?;
+    let input = write_dtc(&temp, "rs1;SNP1-2\t1\t2\tCT\nrs3,SNP1-3\t1\t3\tAG\n")?;
+    let output = temp.child("out.vcf").path().to_path_buf();
+    let mut config = base_config(input, reference, output.clone());
+    config.input_build = Some("GRCh38".into());
+    let summary = convert_dtc_file(config)?;
+    assert_eq!((summary.parse_errors, summary.emitted_records), (0, 2));
+    let written = fs::read_to_string(output)?;
+    let rows = written.lines().filter(|line| !line.starts_with('#'));
+    let ids: Vec<_> = rows.map(|row| row.split('\t').nth(2).unwrap()).collect();
+    assert_eq!(ids, ["rs1;SNP1-2", "rs3,SNP1-3"]);
+    Ok(())
+}
+
+#[test]
 fn plink_output_keeps_homozygous_reference_calls_unless_only_variants_are_wanted() -> Result<()> {
     let temp = TempDir::new()?;
     // chr1 reads ACGT: a homozygous reference call, a heterozygote and a missing call.
@@ -202,6 +219,31 @@ fn plink_output_keeps_homozygous_reference_calls_unless_only_variants_are_wanted
     let (bim, bed) = convert("variants", false)?;
     assert_eq!(bim, ["rs2 0 2 C T"]);
     assert_eq!(bed, [0b10]);
+    Ok(())
+}
+
+#[test]
+fn plink_output_keeps_the_dots_of_its_name() -> Result<()> {
+    let temp = TempDir::new()?;
+    let reference = write_reference(&temp)?;
+    let input = write_dtc(&temp, "rs1\t1\t2\tCT\n")?;
+    let folder = temp.child("run.v1.0").path().to_path_buf();
+    fs::create_dir(&folder)?;
+    for name in ["genotypes", "family.sample1", "family.sample2", "named.bed"] {
+        let mut config = base_config(input.clone(), reference.clone(), folder.join(name));
+        config.input_build = Some("GRCh38".into());
+        config.output_format = OutputFormat::Plink;
+        convert_dtc_file(config)?;
+    }
+    let mut written: Vec<_> = fs::read_dir(&folder)?
+        .map(|entry| Ok(entry?.file_name().into_string().unwrap()))
+        .collect::<Result<_>>()?;
+    written.sort();
+    let expected: Vec<_> = ["family.sample1", "family.sample2", "genotypes", "named"]
+        .iter()
+        .flat_map(|name| [".bed", ".bim", ".fam", "_report.json"].map(|end| format!("{name}{end}")))
+        .collect();
+    assert_eq!(written, expected);
     Ok(())
 }
 
@@ -991,7 +1033,11 @@ fn dtc_strand_is_judged_on_the_whole_file() -> Result<()> {
     let rows = vcf_rows(&reverse)?;
     assert_eq!(rows.len(), 100);
     for row in rows {
-        let (alt, genotype) = if row[1] == "50" { ("C", "0/1") } else { (".", "0/0") };
+        let (alt, genotype) = if row[1] == "50" {
+            ("C", "0/1")
+        } else {
+            (".", "0/0")
+        };
         assert_eq!((row[3].as_str(), row[4].as_str()), ("A", alt), "{}", row[1]);
         assert_eq!(row[9], genotype, "{}", row[1]);
     }

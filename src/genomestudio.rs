@@ -56,7 +56,7 @@ pub enum GsError {
     #[error("line {line}: invalid position '{value}'")]
     InvalidPosition { line: u64, value: String },
     #[error(
-        "line {line}: invalid variant ID {value:?}: must not contain whitespace or ';' \
+        "line {line}: invalid variant ID {value:?}: must not contain whitespace \
          (forbidden in the VCF ID field)"
     )]
     InvalidId { line: u64, value: String },
@@ -425,24 +425,22 @@ rs1,1,100,-0.12,0.48,0.97,0.81,A,G
 
     #[test]
     fn rejects_snp_name_with_forbidden_chars() {
-        // A SNP name carrying a ';' (or whitespace) is forbidden in the VCF ID
-        // field. It must be rejected at parse time as GsError::InvalidId so the
-        // row is skipped with a counted warning, instead of surviving into the
-        // RecordBuf and crashing the whole conversion deep in the serializer.
+        // Whitespace in an ID would stop the whole conversion when the record is written.
         let report = "\
 [Data]
 SNP Name,Chr,Position,Allele1 - Plus,Allele2 - Plus
-rs1;weird,1,100,A,G
-rs2,1,200,C,T
+rs1 weird,1,100,A,G
+rs2;SNP1-200,1,200,C,T
 ";
         let results: Vec<_> = Reader::new(report.as_bytes()).unwrap().collect();
         assert_eq!(results.len(), 2);
         match &results[0] {
-            Err(GsError::InvalidId { value, .. }) => assert_eq!(value, "rs1;weird"),
+            Err(GsError::InvalidId { value, .. }) => assert_eq!(value, "rs1 weird"),
             other => panic!("expected InvalidId, got {other:?}"),
         }
         // The well-formed row still parses fine.
-        assert_eq!(results[1].as_ref().unwrap().id.as_deref(), Some("rs2"));
+        let id = results[1].as_ref().unwrap().id.as_deref();
+        assert_eq!(id, Some("rs2;SNP1-200"));
     }
 
     #[test]

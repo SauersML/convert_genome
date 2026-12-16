@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use noodles::vcf::variant::record::Ids;
 use noodles::vcf::variant::record::samples::keys::key;
@@ -8,6 +8,15 @@ use noodles::vcf::variant::record_buf::RecordBuf;
 use noodles::vcf::variant::record_buf::samples::sample::Value;
 
 use crate::cli::Sex;
+
+/// What the names of an output's files start with: `output` without the extension of a genotype
+/// file. Any other dot belongs to the name, as in `family.sample1`.
+pub fn prefix(output: &Path) -> PathBuf {
+    match output.extension().and_then(|extension| extension.to_str()) {
+        Some("vcf" | "bcf" | "bed" | "bim" | "fam") => output.with_extension(""),
+        _ => output.to_path_buf(),
+    }
+}
 
 /// The code of a missing genotype in a .bed file.
 const MISSING: u8 = 0b01;
@@ -22,23 +31,17 @@ pub struct PlinkWriter {
 
 impl PlinkWriter {
     /// Create a new PlinkWriter.
-    /// `prefix` is the base path (e.g., "output"). Extensions (.bed, .bim, .fam) will be appended.
-    pub fn new<P: AsRef<Path>>(prefix: P) -> io::Result<Self> {
-        let prefix = prefix.as_ref();
-        // Strip extension if provided (simple handling)
-        let stem = if prefix.extension().is_some_and(|e| e == "vcf" || e == "bcf") {
-            prefix.with_extension("")
-        } else {
-            prefix.to_path_buf()
+    /// The files are named after the [`prefix`] of `output`.
+    pub fn new<P: AsRef<Path>>(output: P) -> io::Result<Self> {
+        let prefix = prefix(output.as_ref());
+        let create = |extension: &str| -> io::Result<_> {
+            let mut path = prefix.clone().into_os_string();
+            path.push(extension);
+            Ok(BufWriter::new(File::create(path)?))
         };
-
-        let bed_path = stem.with_extension("bed");
-        let bim_path = stem.with_extension("bim");
-        let fam_path = stem.with_extension("fam");
-
-        let mut bed = BufWriter::new(File::create(bed_path)?);
-        let bim = BufWriter::new(File::create(bim_path)?);
-        let fam = BufWriter::new(File::create(fam_path)?);
+        let mut bed = create(".bed")?;
+        let bim = create(".bim")?;
+        let fam = create(".fam")?;
 
         // Write Magic Bytes for .bed (SNP-major mode)
         // 0x6C 0x1B 0x01
