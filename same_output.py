@@ -146,7 +146,8 @@ panels = {
     "panel_bare.vcf.gz": put("panel_bare.vcf.gz", panel_text(short, samples=())),
     "panel_rare.vcf": put("panel_rare.vcf", panel_text(short, counts=False)),
 }
-subprocess.run([OLD, panels["panel.vcf"], path("panel.bcf"), "--format", "bcf", "--input-build", "GRCh38", "--sex", "female", "--min-emitted-variants", "0"], check=True, capture_output=True)
+one_sample = put("panel_one.vcf", panel_text(str, samples=("P1",)))
+subprocess.run([OLD, one_sample, path("panel.bcf"), "--format", "bcf", "--input-build", "GRCh38", "--sex", "female", "--min-emitted-variants", "0"], check=True, capture_output=True)
 panels["panel.bcf"] = path("panel.bcf")
 subprocess.run([OLD, vcfs["prior.vcf"], path("prior.bcf"), "--format", "bcf", "--input-build", "GRCh38", "--sex", "female", "--min-emitted-variants", "0"], check=True, capture_output=True)
 vcfs["prior.bcf"] = path("prior.bcf")

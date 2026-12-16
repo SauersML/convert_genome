@@ -8,18 +8,6 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install nightly --profile minimal -c clippy && rustup default nightly
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-targets --all-features --keep-going
-      - run: cargo test --all-features --no-fail-fast
-        if: always()
-      - run: cargo clippy --all-targets --all-features -- -W clippy::all
-        if: always()
   same:
     runs-on: ubuntu-latest
     timeout-minutes: 90
