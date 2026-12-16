@@ -1,5 +1,6 @@
 """Compare two builds of convert_genome on made-up files lifted between the real genomes."""
 import itertools
+import os
 import random
 import re
 import subprocess
@@ -7,6 +8,9 @@ import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from difference import tell
 
 OLD, NEW, CACHE, WORK = sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
 WORK.mkdir()
@@ -170,8 +174,8 @@ vcfs = {
     "gvcf": put("gvcf.vcf", vcf(old, few, str, lengths, blocks=True)),
     "complete_gvcf": put("complete_gvcf.vcf", vcf(old, few, short, HOMREF, blocks=True)),
 }
-TO38 = ["--reference", str(HG38), "--input-build", "GRCh37"]
-TO19 = ["--reference", str(HG19), "--input-build", "GRCh38", "--output-build", "GRCh37"]
+TO38 = ["--reference", str(HG38), "--reference-fai", f"{HG38}.fai", "--input-build", "GRCh37"]
+TO19 = ["--reference", str(HG19), "--reference-fai", f"{HG19}.fai", "--input-build", "GRCh38", "--output-build", "GRCh37"]
 first = run(OLD, WORK / "first", [vcfs["plain"], *TO38, "--sex", "female"])
 assert first["exit"] == 0, first["error"]
 panel = ["##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"]
@@ -192,7 +196,7 @@ cases = []
 for (name, file), form, sex in itertools.product(arrays.items(), ("vcf", "bcf", "plink"), ("male", "female", None)):
     cases.append((f"{name} {form} {sex}", [file, *TO38, "--format", form, *(["--sex", sex] if sex else [])]))
 for (name, file) in arrays.items():
-    cases.append((f"{name}, build not declared", [file, "--reference", str(HG38), "--sex", "female"]))
+    cases.append((f"{name}, build not declared", [file, *TO38[:4], "--sex", "female"]))
 for (name, file), form, sex, extra in itertools.product(vcfs.items(), ("vcf", "bcf"), ("male", "female"), ([], ["--variants-only"], ["--set-failed-calls-missing"])):
     cases.append((f"{name} {form} {sex} {' '.join(extra)}", [file, *TO38, "--format", form, "--sex", sex, *extra]))
 for (name, file) in vcfs.items():
@@ -225,11 +229,11 @@ with ThreadPoolExecutor(4) as pool:
                 tally["not repeatable with the old build"] += 1
                 continue
             bad += 1
-            if bad <= 25:
-                print("DIFFERENT", label, "|", key)
-                x, y = (v.decode("utf8", "replace") if isinstance(v, bytes) else str(v) for v in (a.get(key), b.get(key)))
-                for pair in [pair for pair in itertools.zip_longest(x.splitlines(), y.splitlines()) if pair[0] != pair[1]][:4]:
-                    print("   old", repr(pair[0])[:300], "\n   new", repr(pair[1])[:300])
+            what, examples = tell(*(v.encode() if isinstance(v, str) else v if isinstance(v, bytes) else str(v).encode() for v in (a.get(key), b.get(key))))
+            tally["different: " + what] += 1
+            if tally["different: " + what] <= 6:
+                print("DIFFERENT", what, "|", label, "|", key)
+                print(examples)
         for key, value in a.items():
             if key.endswith("_report.json"):
                 for field, number in re.findall(rb'"(\w+)": (\d+),?\n', value):

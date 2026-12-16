@@ -1,6 +1,8 @@
 """Run two builds of convert_genome on the same made-up inputs and compare every output file."""
 import gzip, hashlib, itertools, json, os, random, re, shutil, subprocess, sys
 from collections import Counter
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from difference import tell
 
 OLD, NEW = map(os.path.abspath, sys.argv[1:3])
 WORK = os.path.abspath(os.environ.get("WORK", "same_output_work"))
@@ -216,6 +218,14 @@ def run(binary, side, args):
             results[os.path.relpath(os.path.join(folder, f), cwd)] = data
     return results
 
+def refused(old, new, key):
+    how = key.removesuffix("warnings")
+    return old[how + "exit"] == new[how + "exit"] != 0 and old[how + "error"] == new[how + "error"]
+def malformed(old, new):
+    more = Counter(new.splitlines()) - Counter(old.splitlines())
+    return not Counter(old.splitlines()) - Counter(new.splitlines()) and all("failed to read input line" in l for l in more)
+
+where = {}
 print("BEGIN")
 tally, distinct, records, bad, reasons, worked = Counter(), set(), Counter(), 0, {}, set()
 for label, args in cases:
@@ -239,13 +249,16 @@ for label, args in cases:
         elif old.get(key) != new.get(key) and " on panel.bcf" in label and key.startswith(("--output-dir", "dir/")) and "failed to write padded panel" in old["--output-dir dir error"]:
             tally["different as intended: --output-dir works with a BCF panel"] += 1
             if key.endswith("exit") and new[key]: bad += 1; print("STILL FAILS", label)
+        elif label.startswith("mixed_strands") and key.endswith("warnings") and refused(old, new, key) and malformed(old[key], new[key]):
+            tally["different as intended: a refused array names its malformed lines"] += 1
         elif old.get(key) != new.get(key):
             bad += 1
-            tally["different " + key.split(".")[-1].split()[-1]] += 1
-            if bad <= 25:
-                print("DIFFERENT", label, "|", key)
-                a, b = (x if isinstance(x, (str, int)) or x is None else x.decode("utf8", "replace") for x in (old.get(key), new.get(key)))
-                for x, y in [(x, y) for x, y in itertools.zip_longest(str(a).splitlines(), str(b).splitlines()) if x != y][:3]: print("   old", repr(x)[:300]); print("   new", repr(y)[:300])
+            if key in old and key in new and isinstance(old[key], bytes): what, examples = tell(old[key], new[key])
+            else: what, examples = key.split()[-1], "\n".join(f"   old {x!r:.300}\n   new {y!r:.300}" for x, y in itertools.zip_longest(str(old.get(key)).splitlines(), str(new.get(key)).splitlines()) if x != y)[:1500]
+            what = f"different {key.split('.')[-1].split()[-1]}: {what}"
+            tally[what] += 1
+            where.setdefault(what, []).append(f"{label} | {key}")
+            if tally[what] <= 4: print("DIFFERENT", what, "|", label, "|", key); print(examples)
         else: tally["same"] += 1
         if isinstance(old.get(key), bytes): distinct.add(hashlib.sha256(old[key]).digest()); tally["files compared"] += 1
     report = next((v for k, v in old.items() if k.endswith("_report.json")), None)
@@ -253,6 +266,7 @@ for label, args in cases:
         for k, v in json.loads(report.replace(b"NaN", b"null")).get("statistics", {}).items(): records[k] += v if isinstance(v, (int, float)) else 0
         for k, v in (json.loads(report).get("panel_qc") or {}).items(): records["panel " + k] += v if isinstance(v, int) and not isinstance(v, bool) else 0
 print(len(cases), "cases;", dict(tally), ";", len(distinct), "different files among them")
+for what, places in where.items(): print("WHERE", what, len(places), Counter(re.sub(r" (male|female|None)\b", "", p) for p in places).most_common(60))
 print("old build's counters, summed:", dict(records))
 for reason, labels in sorted(reasons.items(), key=lambda x: -len(x[1])):
     print("FAILED IN THE OLD BUILD", len(labels), "times:", reason, "| such as", "; ".join(R.sample(sorted(set(labels)), min(6, len(set(labels))))))
