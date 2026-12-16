@@ -71,6 +71,11 @@ struct Cli {
     #[arg(long)]
     variants_only: bool,
 
+    /// PLINK output: keep the genotypes of records that failed a filter instead
+    /// of writing them as missing. VCF and BCF keep them, with their FILTER.
+    #[arg(long)]
+    keep_failed_calls: bool,
+
     /// Standardize/normalize the input file without format conversion.
     /// Performs: chromosome naming normalization, allele polarization against
     /// reference, sex chromosome ploidy enforcement, and sorting.
@@ -182,6 +187,7 @@ pub fn run() -> Result<()> {
         sample_id,
         assembly: cli.assembly.clone(),
         include_reference_sites: !cli.variants_only,
+        keep_failed_calls: cli.keep_failed_calls,
         sex: cli.sex,
         par_boundaries: crate::reference::ParBoundaries::new(&cli.assembly),
         standardize: cli.standardize,
@@ -203,6 +209,19 @@ pub fn run() -> Result<()> {
         }
     })?;
     print_summary(&summary);
+    if summary.failed_filter_records > 0 {
+        println!(
+            "{} records failed a filter in the input; {}.",
+            summary.failed_filter_records,
+            if !matches!(cli.format, OutputFormat::Plink) {
+                "the output keeps their FILTER"
+            } else if cli.keep_failed_calls {
+                "their genotypes were kept"
+            } else {
+                "their genotypes were set to missing (--keep-failed-calls keeps them)"
+            }
+        );
+    }
 
     Ok(())
 }

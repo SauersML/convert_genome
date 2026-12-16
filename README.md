@@ -91,6 +91,7 @@ Produces a file trio using the output filename as a prefix:
 1.  **`.bed`**: Primary binary genotype matrix.
 2.  **`.bim`**: Variant information (Chromosome, SNP ID, cM, Position, Allele 1, Allele 2).
     *   *Note*: Allele 1 is REF and Allele 2 is ALT. A site without an ALT, such as a homozygous reference call, has `0` as Allele 2, PLINK's code for an unknown allele. `--variants-only` leaves these sites out.
+    *   *Failed calls*: PLINK has no FILTER column, so the genotype of a record that failed a filter is written as missing, and the run says how many there were. `--keep-failed-calls` keeps them. VCF and BCF output keep the genotype and its FILTER. A record has failed if FILTER names anything but `PASS`; `.` (not filtered) has not.
 3.  **`.fam`**: Sample information (FID, IID, Paternal ID, Maternal ID, Sex, Phenotype).
     *   *Note*: Sex is encoded as 1 (Male) or 2 (Female). Phenotype is set to -9 (Missing).
 
@@ -123,6 +124,7 @@ The tool is controlled via a unified command-line interface.
 *   `--standardize`: Enable reference-based allele polarization and normalization.
 *   `--panel`: Path to a VCF/BCF reference panel for harmonization.
 *   `--variants-only`: Output only sites where the sample differs from the reference.
+*   `--keep-failed-calls`: Keep genotypes that failed a filter in PLINK output instead of writing them as missing.
 
 ---
 

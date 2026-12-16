@@ -35,6 +35,8 @@ pub struct ConversionSummary {
     pub reference_records: usize,
     pub missing_genotype_records: usize,
     pub skipped_reference_sites: usize,
+    /// Records whose FILTER names anything but PASS.
+    pub failed_filter_records: usize,
     pub unknown_chromosomes: usize,
     pub reference_failures: usize,
     pub invalid_genotypes: usize,

@@ -180,6 +180,7 @@ class Statistics:
     invalid_genotypes: int
     symbolic_allele_records: int
     parse_errors: int
+    failed_filter_records: int = 0
 
 
 @dataclass(frozen=True)
