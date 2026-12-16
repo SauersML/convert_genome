@@ -76,7 +76,12 @@ impl PlinkWriter {
         let chrom = record.reference_sequence_name();
         let pos = record.variant_start().map_or(0, usize::from);
         let ids = record.ids().iter().collect::<Vec<_>>().join(";");
-        let alts = record.alternate_bases().as_ref();
+        // A site without an ALT, such as a homozygous reference call, has one known allele.
+        let unknown = [String::from("0")];
+        let alts: &[String] = match record.alternate_bases().as_ref() {
+            [] => &unknown,
+            alts => alts,
+        };
         for (alt_index, alt) in (1..).zip(alts) {
             let id = match (ids.as_str(), alts.len()) {
                 ("" | ".", 1) => ".".to_string(),

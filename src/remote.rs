@@ -14,8 +14,13 @@ use zip::ZipArchive;
 
 const FASTA_EXTENSIONS: &[&str] = &["fa", "fasta", "fna", "fa.gz", "fasta.gz", "fna.gz"];
 
-/// How many times in a row a download may fail without getting further.
-const DOWNLOAD_ATTEMPTS: u32 = 4;
+/// How many times in a row a download may fail without getting further. The waits between them
+/// double from two seconds and add up to two minutes: some servers cut a long download and then
+/// refuse connections for a while.
+const DOWNLOAD_ATTEMPTS: u32 = 7;
+
+/// How long a connection may stay silent before it counts as dropped.
+const LONGEST_SILENCE: Duration = Duration::from_secs(60);
 
 pub struct RemoteResource {
     temp_dir: TempDir,
@@ -44,7 +49,8 @@ pub fn fetch_remote_resource(url: &Url) -> Result<RemoteResource> {
         .unwrap_or_else(|| String::from("download"));
 
     let download_path = temp_dir.path().join(filename);
-    download_with_retries(url, &download_path).with_context(|| format!("failed to download {url}"))?;
+    download_with_retries(url, &download_path, LONGEST_SILENCE)
+        .with_context(|| format!("failed to download {url}"))?;
 
     let prepared = prepare_downloaded_file(temp_dir.path(), &download_path)?;
 
@@ -54,13 +60,13 @@ pub fn fetch_remote_resource(url: &Url) -> Result<RemoteResource> {
     })
 }
 
-/// Download `url`, going on from where a dropped connection stopped.
-fn download_with_retries(url: &Url, destination: &Path) -> Result<()> {
+/// Download `url`, going on from where a connection was dropped or fell silent for so long.
+fn download_with_retries(url: &Url, destination: &Path, longest_silence: Duration) -> Result<()> {
     let mut file = File::create(destination)
         .with_context(|| format!("failed to create {}", destination.display()))?;
     let mut furthest = 0;
     let mut failures = 0;
-    while let Err(error) = download_rest(url, &mut file) {
+    while let Err(error) = download_rest(url, &mut file, longest_silence) {
         let received = file.stream_position()?;
         if received > furthest {
             furthest = received;
@@ -91,7 +97,7 @@ fn is_connection_failure(error: &anyhow::Error) -> bool {
 }
 
 /// Append to `file` the part of `url` that it does not hold yet.
-fn download_rest(url: &Url, file: &mut File) -> Result<()> {
+fn download_rest(url: &Url, file: &mut File, longest_silence: Duration) -> Result<()> {
     let received = file.stream_position()?;
     let mut easy = Easy::new();
     easy.url(url.as_str())?;
@@ -99,6 +105,8 @@ fn download_rest(url: &Url, file: &mut File) -> Result<()> {
     easy.accept_encoding("identity")?;
     easy.fail_on_error(true)?;
     easy.resume_from(received)?;
+    easy.low_speed_limit(1)?;
+    easy.low_speed_time(longest_silence)?;
 
     let mut write_error: Option<io::Error> = None;
     let performed = {
@@ -122,7 +130,7 @@ fn download_rest(url: &Url, file: &mut File) -> Result<()> {
             // This server only sends whole files.
             file.set_len(0)?;
             file.rewind()?;
-            download_rest(url, file)
+            download_rest(url, file, longest_silence)
         }
         outcome => Ok(outcome?),
     }
@@ -222,6 +230,14 @@ mod tests {
 
     /// Answer one connection with each response, in order, and return the address to ask.
     fn serve(responses: &'static [&'static str]) -> Url {
+        serve_and_then(responses, drop)
+    }
+
+    /// Like [`serve`], and hand each connection to `answered` instead of closing it.
+    fn serve_and_then(
+        responses: &'static [&'static str],
+        mut answered: impl FnMut(std::net::TcpStream) + Send + 'static,
+    ) -> Url {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -230,6 +246,7 @@ mod tests {
                 let received = stream.read(&mut [0; 4096]).unwrap();
                 assert!(received > 0, "empty request");
                 stream.write_all(response.as_bytes()).unwrap();
+                answered(stream);
             }
         });
         Url::parse(&format!("http://{address}/ref.fa")).unwrap()
@@ -239,17 +256,24 @@ mod tests {
         "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n>chr1\nAC";
     const WHOLE: &str =
         "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n>chr1\nACGT\n";
+    const REST: &str = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-10/11\r\nContent-Length: 3\r\nConnection: close\r\n\r\nGT\n";
 
     #[test]
     fn a_dropped_download_goes_on_where_it_stopped() {
-        let url = serve(&[
-            "",
-            CUT_SHORT,
-            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-10/11\r\nContent-Length: 3\r\nConnection: close\r\n\r\nGT\n",
-        ]);
+        let url = serve(&["", CUT_SHORT, REST]);
         let resource = fetch_remote_resource(&url).unwrap();
         let contents = fs::read_to_string(resource.local_path()).unwrap();
         assert_eq!(contents, ">chr1\nACGT\n");
+    }
+
+    #[test]
+    fn a_download_that_falls_silent_goes_on_over_a_new_connection() {
+        let mut open = Vec::new();
+        let url = serve_and_then(&[CUT_SHORT, REST], move |stream| open.push(stream));
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ref.fa");
+        download_with_retries(&url, &path, Duration::from_secs(1)).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), ">chr1\nACGT\n");
     }
 
     #[test]

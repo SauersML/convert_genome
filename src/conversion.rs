@@ -14,7 +14,7 @@ use noodles::vcf::{
             value::{
                 Collection, Map,
                 map::{
-                    AlternativeAllele, Contig, Format, Info as InfoMap,
+                    AlternativeAllele, Contig, Filter, Format, Info as InfoMap,
                     info::{Number, Type},
                 },
             },
@@ -36,7 +36,7 @@ use crate::{
     ConversionSummary,
     dtc::{self, Allele as DtcAllele, ReadError},
     external_sort::{RecordExternalSorter, RecordOrder, SortFormat},
-    inference::{BuildDetectionResult, SexInference},
+    inference::{BuildDetectionResult, SexInference, UnclearBuild},
     input::{VariantFile, VariantFileSource, VariantSource},
     liftover::{ChainMap, ChainRegistry, LiftoverAdapter},
     plink::PlinkWriter,
@@ -97,14 +97,13 @@ pub struct ConversionConfig {
     pub sample_id: String,
     pub assembly: String,
     pub include_reference_sites: bool,
+    /// Write the genotypes of records that failed a filter as missing instead of using them.
+    pub set_failed_calls_missing: bool,
     pub sex: Option<Sex>,
     pub par_boundaries: Option<ParBoundaries>,
     pub standardize: bool,
     pub panel: Option<PathBuf>,
-    /// Caller-asserted source build (e.g. "GRCh37", "GRCh38"). When `Some`,
-    /// position-based build detection (`check_build`) is skipped entirely
-    /// and the asserted value is treated as the detected build. When
-    /// `None` (default), behavior is unchanged from prior releases.
+    /// Build of the input (e.g. "GRCh37", "GRCh38"), used as given. `None` detects it.
     pub input_build: Option<String>,
     /// Clinical-safety floor: if the conversion emits fewer than this many
     /// variant records, [`convert_dtc_file`] returns an `Err` instead of a
@@ -138,6 +137,7 @@ impl ConversionConfig {
             sample_id: "sample".to_string(),
             assembly: "GRCh38".to_string(),
             include_reference_sites: true,
+            set_failed_calls_missing: false,
             sex: None,
             par_boundaries: ParBoundaries::new("GRCh38"),
             standardize: false,
@@ -297,15 +297,18 @@ fn inspect_input(config: &mut ConversionConfig) -> Result<InputFacts> {
         Vec::new()
     };
 
-    let build_detection = settle_build(config, || {
-        if !is_dtc {
-            crate::inference::detect_build_from_variant_file(&config.input, config.input_format)
-        } else if records.is_empty() {
-            Ok(None)
-        } else {
-            crate::inference::detect_build_from_dtc(&records).map(Some)
-        }
-    })?;
+    let build_detection = if is_dtc && records.is_empty() && config.input_build.is_none() {
+        // The gates after the conversion say more about a file without a readable line.
+        None
+    } else {
+        settle_build(config, || {
+            if is_dtc {
+                crate::inference::detect_build_from_dtc(&records).map(Some)
+            } else {
+                crate::inference::detect_build_from_variant_file(&config.input, config.input_format)
+            }
+        })?
+    };
     let source_build = build_detection
         .as_ref()
         .map_or(&config.assembly, |d| &d.detected_build)
@@ -371,8 +374,10 @@ fn inspect_input(config: &mut ConversionConfig) -> Result<InputFacts> {
     })
 }
 
-/// The caller's declared build, or else the detected one. `None` when nothing in the input can
-/// tell, in which case the input is taken to be in the target build.
+/// The caller's declared build, or else the detected one, which has to be clear.
+///
+/// `None` when nothing in the input can tell and the caller accepts any confidence; the input is
+/// then taken to be in the target build.
 fn settle_build(
     config: &ConversionConfig,
     detect: impl FnOnce() -> Result<Option<BuildDetectionResult>>,
@@ -387,26 +392,42 @@ fn settle_build(
         }));
     }
 
-    tracing::info!("Detecting genome build using check_build (position-only)...");
+    tracing::info!("Detecting genome build...");
     let detection = detect().map_err(|e| {
+        if e.is::<UnclearBuild>() {
+            return e;
+        }
         anyhow!(
             "Build detection failed: {}. Refusing to assume input matches target ({})",
             e,
             config.assembly
         )
     })?;
+    require_clear_build(config, detection.as_ref())?;
     if detection.is_none() {
         tracing::warn!("No records available for build detection; skipping build inference");
     }
     Ok(detection.map(|detection| {
         tracing::info!("Detected input build: {}", detection.detected_build);
         BuildDetection {
-            build_confidence: detection.build_confidence(),
+            build_confidence: Some(detection.build_confidence()),
             detected_build: detection.detected_build,
             hg19_match_rate: detection.hg19_match_rate,
             hg38_match_rate: detection.hg38_match_rate,
         }
     }))
+}
+
+/// Refuse to go on with a build that detection could not tell from the other one: every position
+/// and allele after this depends on it. A declared build skips detection.
+fn require_clear_build(
+    config: &ConversionConfig,
+    detection: Option<&BuildDetectionResult>,
+) -> Result<()> {
+    if detection.map_or(0.0, BuildDetectionResult::build_confidence) < config.min_build_confidence {
+        return Err(UnclearBuild(detection.cloned()).into());
+    }
+    Ok(())
 }
 
 /// The chain from `source` to `target`, or `None` when they are the same build.
@@ -522,7 +543,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
             None
         };
 
-    let input_header = if config.input_format.is_dtc_like() {
+    let mut input_header = if config.input_format.is_dtc_like() {
         None
     } else {
         let file = VariantFile::open(&config.input, config.input_format)?;
@@ -556,8 +577,6 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         );
     }
 
-    let header = build_header(&config, reference.as_ref(), input_header.as_ref())?;
-
     let mut source: Box<dyn VariantSource> = if config.input_format.is_dtc_like() {
         let lifted_from = build_detection
             .as_ref()
@@ -568,9 +587,13 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         let file = VariantFile::open(&config.input, config.input_format)?;
         let source = VariantFileSource::new(file, reference.as_ref())
             .with_context(|| format!("failed to read input {}", config.input.display()))?;
+        if let Some(input_header) = &mut input_header {
+            describe(input_header, &source.undescribed);
+        }
         Box::new(source)
     };
 
+    let header = build_header(&config, reference.as_ref(), input_header.as_ref())?;
     let needs_sort = liftover_chain.is_some() || config.standardize || config.panel.is_some();
 
     if let Some(chain) = liftover_chain {
@@ -656,13 +679,6 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         }
     }
 
-    // A detection that found nothing to go on has no confidence, which is not the same as a build
-    // the caller declared.
-    let build_confidence = build_detection
-        .as_ref()
-        .and_then(|d| d.build_confidence)
-        .unwrap_or(0.0);
-
     let panel = padded_panel.as_ref().map(|panel| panel.lock());
     if let Some(qc) = panel.as_ref().map(|panel| &panel.qc) {
         tracing::info!(
@@ -727,7 +743,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         tracing::warn!("Failed to write run report: {}", e);
     }
 
-    enforce_clinical_safety_gates(&config, &summary, build_confidence)?;
+    enforce_clinical_safety_gates(&config, &summary)?;
 
     Ok(summary)
 }
@@ -744,16 +760,12 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
 /// 1. **Parse-error ratio** — most of the input could not be parsed, so the
 ///    file is almost certainly the wrong format (binary data, a non-genome CSV
 ///    read as DTC, etc.).
-/// 2. **Build confidence** — the coordinates match neither reference build
-///    decisively, so silently assuming GRCh38 could score against the wrong
-///    coordinates. Skipped when the caller asserted `--input-build`.
-/// 3. **Minimum emitted variants** — a real genome/array yields tens of
+/// 2. **Minimum emitted variants** — a real genome/array yields tens of
 ///    thousands of variant sites; a handful (or zero) means empty/malformed
 ///    input or a mis-detected format.
 fn enforce_clinical_safety_gates(
     config: &ConversionConfig,
     summary: &ConversionSummary,
-    build_confidence: f64,
 ) -> Result<()> {
     // Gate 1: parse-error ratio.
     let considered = summary.total_records + summary.parse_errors;
@@ -773,24 +785,7 @@ fn enforce_clinical_safety_gates(
         }
     }
 
-    // Gate 2: build confidence. A caller-asserted `--input-build` deliberately
-    // bypasses it (the caller took responsibility), and an input without records
-    // is left to gate 3, which says so.
-    if config.input_build.is_none()
-        && summary.total_records > 0
-        && build_confidence < config.min_build_confidence
-    {
-        return Err(anyhow!(
-            "could not confidently determine genome build (confidence {:.2} < {:.2}); the \
-             coordinates match neither GRCh37 nor GRCh38 decisively. Refusing to silently \
-             assume a build for clinical scoring. Re-run with an explicit --input-build, or \
-             lower --min-build-confidence if you accept the risk.",
-            build_confidence,
-            config.min_build_confidence,
-        ));
-    }
-
-    // Gate 3: minimum emitted variant records.
+    // Gate 2: minimum emitted variant records.
     if summary.variant_records < config.min_emitted_variants {
         return Err(anyhow!(
             "emitted {} variant records, below the minimum of {} — input appears \
@@ -860,8 +855,9 @@ fn transform_record(
 
     // An array source drops these itself, except when its records are lifted: only
     // the target reference tells which of them are homozygous reference.
-    if ctx.config.input_format.is_dtc_like()
-        && !ctx.config.include_reference_sites
+    if !ctx.config.include_reference_sites
+        && (ctx.config.input_format.is_dtc_like()
+            || matches!(ctx.config.output_format, OutputFormat::Plink))
         && final_record.alternate_bases().as_ref().is_empty()
     {
         summary.skipped_reference_sites += 1;
@@ -879,7 +875,16 @@ fn transform_record(
         );
     }
 
-    normalize_record(&mut final_record);
+    let mut has_failed = false;
+    for filter in final_record.filters().as_ref() {
+        if filter != "PASS" {
+            has_failed = true;
+            *summary.failed_filters.entry(filter.clone()).or_default() += 1;
+        }
+    }
+    summary.failed_filter_records += usize::from(has_failed);
+    let drop_calls = has_failed && ctx.config.set_failed_calls_missing;
+    normalize_record(&mut final_record, drop_calls);
     summary.record_emission(!final_record.alternate_bases().as_ref().is_empty());
     Some(final_record)
 }
@@ -976,7 +981,7 @@ where
             .context("failed to finalize external sorter")?;
         for record in sorted {
             let mut record = record.context("failed to read sorted spill record")?;
-            normalize_record(&mut record);
+            normalize_record(&mut record, false);
             writer
                 .write_variant(ctx.header, &record)
                 .context("failed to write variant record")?;
@@ -992,6 +997,10 @@ fn merge_summary(into: &mut crate::ConversionSummary, delta: &crate::ConversionS
     into.reference_records += delta.reference_records;
     into.missing_genotype_records += delta.missing_genotype_records;
     into.skipped_reference_sites += delta.skipped_reference_sites;
+    into.failed_filter_records += delta.failed_filter_records;
+    for (filter, count) in &delta.failed_filters {
+        *into.failed_filters.entry(filter.clone()).or_default() += count;
+    }
     into.unknown_chromosomes += delta.unknown_chromosomes;
     into.reference_failures += delta.reference_failures;
     into.invalid_genotypes += delta.invalid_genotypes;
@@ -1004,8 +1013,9 @@ fn merge_summary(into: &mut crate::ConversionSummary, delta: &crate::ConversionS
     into.liftover_contig_missing += delta.liftover_contig_missing;
 }
 
-/// Give a record the types and missing values that VCF 4.5 and BCF writers accept.
-fn normalize_record(record: &mut RecordBuf) {
+/// Give a record the types and missing values that VCF 4.5 and BCF writers accept, and with
+/// `drop_calls` replace every called allele with `.`.
+fn normalize_record(record: &mut RecordBuf, drop_calls: bool) {
     use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
     // A site's MQ is a Float since VCF 4.3; a sample's, below, is an Integer.
     if let Some(Some(quality)) = record.info_mut().get_mut("MQ")
@@ -1036,7 +1046,26 @@ fn normalize_record(record: &mut RecordBuf) {
     if samples.is_empty() {
         samples.push(vec![None; names.len()]);
     }
+    if let Some(gt) = keys.as_ref().get_index_of(format_key::GENOTYPE) {
+        for sample in &mut samples {
+            let genotype = match sample[gt].take() {
+                Some(Value::String(genotype)) if !drop_calls => genotype,
+                Some(Value::String(genotype)) => without_calls(&genotype),
+                // A BCF writer refuses an absent genotype.
+                _ => ".".to_string(),
+            };
+            sample[gt] = Some(Value::String(genotype));
+        }
+    }
     *record.samples_mut() = Samples::new(keys, samples);
+}
+
+/// `0|12` as `.|.`
+fn without_calls(genotype: &str) -> String {
+    let separators = genotype.chars().filter(|c| matches!(c, '/' | '|'));
+    separators.fold(".".to_string(), |text, separator| {
+        format!("{text}{separator}.")
+    })
 }
 
 fn genotype_to_string(
@@ -1243,6 +1272,23 @@ pub fn standardize_record(
     Ok(Some(builder.build()))
 }
 
+/// Give the filters and contigs that only records name a header line, which BCF cannot do without.
+///
+/// A name that would break the header line stays without one.
+fn describe(header: &mut vcf::Header, undescribed: &crate::input::Undescribed) {
+    let is_writable = |name: &&String| !name.contains([',', '"', '<', '>']);
+    for name in undescribed.filters.iter().filter(is_writable) {
+        tracing::warn!("the input's header does not describe the filter {name}; adding a line");
+        let filter = Map::<Filter>::new("Not described in the input");
+        header.filters_mut().insert(name.clone(), filter);
+    }
+    for name in undescribed.contigs.iter().filter(is_writable) {
+        header
+            .contigs_mut()
+            .insert(name.clone(), Map::<Contig>::new());
+    }
+}
+
 fn build_header(
     config: &ConversionConfig,
     reference: Option<&ReferenceGenome>,
@@ -1327,6 +1373,13 @@ fn build_header(
             let entry = header.infos_mut().entry(id.clone());
             entry.or_insert_with(|| info.clone());
         }
+        // Standardized records take the reference's names, and others keep the input's.
+        if !config.standardize {
+            for (name, contig) in input_header.contigs() {
+                let entry = header.contigs_mut().entry(name.clone());
+                entry.or_insert_with(|| contig.clone());
+            }
+        }
         for (id, filter) in input_header.filters() {
             let entry = header.filters_mut().entry(id.clone());
             entry.or_insert_with(|| filter.clone());
@@ -1377,6 +1430,7 @@ fn insert_other_record(header: &mut vcf::Header, key: &str, value: String) -> Re
 mod tests {
     use super::*;
     use crate::dtc::parse_genotype;
+    use crate::inference::StrandMatches;
     use assert_fs::prelude::*;
 
     #[test]
@@ -1515,6 +1569,8 @@ mod tests {
         let input_header: vcf::Header = "\
 ##fileformat=VCFv4.2
 ##FILTER=<ID=PASS,Description=\"All filters passed\",IDX=0>
+##contig=<ID=chr2,length=242193529,IDX=1>
+##contig=<ID=chr1,length=248956422,IDX=0>
 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\",IDX=1>
 ##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count in genotypes\",IDX=2>
 ##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Total number of alleles in called genotypes\",IDX=3>
@@ -1529,6 +1585,7 @@ mod tests {
         };
 
         let header = build_header(&config, None, Some(&input_header)).unwrap();
+        assert_eq!(header.contigs()["chr1"].length(), Some(248_956_422));
 
         // A BCF writer encodes with the dictionary built from the header; a reader decodes with
         // the dictionary the written header text yields.
@@ -1580,7 +1637,7 @@ mod tests {
         let config = config_with_default_gates();
         // Plenty of variants, no parse errors, confident build.
         let summary = summary_with(600_000, 600_000, 0);
-        assert!(enforce_clinical_safety_gates(&config, &summary, 0.98).is_ok());
+        assert!(enforce_clinical_safety_gates(&config, &summary).is_ok());
     }
 
     #[test]
@@ -1588,7 +1645,7 @@ mod tests {
         let config = config_with_default_gates();
         // Zero emitted variants (empty / header-only input).
         let summary = summary_with(0, 0, 0);
-        let err = enforce_clinical_safety_gates(&config, &summary, 0.98).unwrap_err();
+        let err = enforce_clinical_safety_gates(&config, &summary).unwrap_err();
         assert!(
             err.to_string().contains("below the minimum"),
             "unexpected: {err}"
@@ -1600,7 +1657,7 @@ mod tests {
         let config = config_with_default_gates();
         // A handful of variants, well under the floor.
         let summary = summary_with(12, 12, 0);
-        let err = enforce_clinical_safety_gates(&config, &summary, 0.98).unwrap_err();
+        let err = enforce_clinical_safety_gates(&config, &summary).unwrap_err();
         assert!(err.to_string().contains("emitted 12 variant records"));
     }
 
@@ -1610,7 +1667,7 @@ mod tests {
         // 900 of 1000 lines unparseable (binary garbage / wrong-format CSV).
         // Even with enough variants, the parse-error gate must fire first.
         let summary = summary_with(2_000, 100, 900);
-        let err = enforce_clinical_safety_gates(&config, &summary, 0.98).unwrap_err();
+        let err = enforce_clinical_safety_gates(&config, &summary).unwrap_err();
         assert!(
             err.to_string().contains("failed to parse"),
             "unexpected: {err}"
@@ -1620,25 +1677,30 @@ mod tests {
     #[test]
     fn gate_rejects_low_build_confidence() {
         let config = config_with_default_gates();
-        let summary = summary_with(600_000, 600_000, 0);
-        // Coordinates match neither build decisively (≈ tie).
-        let err = enforce_clinical_safety_gates(&config, &summary, 0.50).unwrap_err();
+        let detection = |hg19, hg38| BuildDetectionResult {
+            detected_build: "GRCh37".to_string(),
+            hg19_match_rate: 0.0,
+            hg38_match_rate: 0.0,
+            sites: 1000,
+            hg19_matches: StrandMatches {
+                plus: 41,
+                minus: hg19,
+            },
+            hg38_matches: StrandMatches {
+                plus: hg38,
+                minus: 42,
+            },
+        };
+        assert!(require_clear_build(&config, Some(&detection(850, 280))).is_ok());
+        assert!(require_clear_build(&config, None).is_err());
+        let error = require_clear_build(&config, Some(&detection(281, 280))).unwrap_err();
+        assert!(error.is::<UnclearBuild>());
         assert!(
-            err.to_string()
-                .contains("could not confidently determine genome build"),
-            "unexpected: {err}"
-        );
-    }
-
-    #[test]
-    fn gate_rejects_a_build_detection_that_matched_neither_build() {
-        let config = config_with_default_gates();
-        let summary = summary_with(600_000, 600_000, 0);
-        let err = enforce_clinical_safety_gates(&config, &summary, 0.0).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("could not confidently determine genome build"),
-            "unexpected: {err}"
+            error.to_string().contains(
+                "Of 1000 positions checked, GRCh37 (hg19) has the file's letters at 41 as written \
+                 and at 281 on the opposite strand; GRCh38 (hg38) at 280 and 42."
+            ),
+            "{error}"
         );
     }
 
@@ -1654,12 +1716,11 @@ mod tests {
     }
 
     #[test]
-    fn build_confidence_gate_is_bypassed_by_explicit_input_build() {
+    fn a_declared_build_skips_detection() {
         let mut config = config_with_default_gates();
         config.input_build = Some("GRCh37".into());
-        let summary = summary_with(600_000, 600_000, 0);
-        // Low confidence is ignored because the caller asserted the build.
-        assert!(enforce_clinical_safety_gates(&config, &summary, 0.10).is_ok());
+        let build = settle_build(&config, || panic!("the build was detected"));
+        assert_eq!(build.unwrap().unwrap().detected_build, "GRCh37");
     }
 
     #[test]
@@ -1667,7 +1728,7 @@ mod tests {
         let config = config_with_default_gates();
         // 5 bad lines out of ~600k is well under the 50% ceiling.
         let summary = summary_with(600_000, 600_000, 5);
-        assert!(enforce_clinical_safety_gates(&config, &summary, 0.98).is_ok());
+        assert!(enforce_clinical_safety_gates(&config, &summary).is_ok());
     }
 
     #[test]
@@ -1676,6 +1737,7 @@ mod tests {
         config.min_emitted_variants = 10;
         config.min_build_confidence = 0.0;
         let summary = summary_with(50, 50, 0);
-        assert!(enforce_clinical_safety_gates(&config, &summary, 0.51).is_ok());
+        assert!(require_clear_build(&config, None).is_ok());
+        assert!(enforce_clinical_safety_gates(&config, &summary).is_ok());
     }
 }
