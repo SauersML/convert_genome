@@ -28,23 +28,27 @@ def other(*bases): return R.choice([b for b in "ACGT" if b not in bases])
 ALIASES = {"chr1": ["1", "chr1"], "chr2": ["2", "Chr2"], "chrX": ["X", "23", "25", "XY", "chrX"],
            "chrY": ["Y", "24"], "chrM": ["MT", "26", "M"]}
 ODD = ["--", "DD", "DI", "II", "D", "I", "ATG", "0/0", "-/-", "00", "??", "A", "g", "ac", "A|C", "C/C", "", "D/I", "A-", "ATGX"]
-def genotype(chrom, pos, reverse):
+def genotype(chrom, pos, reverse, mixed=False):
     ref = base(chrom, pos)
     if R.random() < 0.12: return R.choice(ODD)
-    alt = other(ref)
-    g = R.choice([ref + ref, ref + ref, ref + alt, alt + ref, alt + alt, ref, alt, alt + other(ref, alt)])
+    while True:
+        alt = other(ref)
+        g = R.choice([ref + ref, ref + ref, ref + alt, alt + ref, alt + alt, ref, alt, alt + other(ref, alt)])
+        # More than 90% of the SNPs must agree on one strand, or the file is refused.
+        if mixed or ref in g or ref.translate(COMP) not in g or R.random() < 0.04: break
     return g.translate(COMP) if reverse else g
-def array_rows(n, reverse=False, chroms=tuple(LENGTHS), odd_lines=True):
+def array_rows(n, reverse=False, chroms=tuple(LENGTHS), odd_lines=True, mixed=False):
     for i in range(n):
         chrom = R.choice(chroms)
         pos = R.randint(1, LENGTHS[chrom] + (30 if odd_lines else 0))
-        g = R.choice(ODD) if pos > LENGTHS[chrom] else genotype(chrom, pos, reverse)
+        g = R.choice(ODD) if pos > LENGTHS[chrom] else genotype(chrom, pos, reverse, mixed)
         name = R.choice(ALIASES[chrom]) if odd_lines else ALIASES[chrom][0]
         yield (R.choice([f"rs{i}", f"i{i}", "."]) if odd_lines else f"rs{i}", name, pos, g)
 def tsv(rows, extra=""): return "# rsid\tchromosome\tposition\tgenotype\n" + "".join("\t".join(map(str, r)) + "\n" for r in rows) + extra
 BAD = "rs1;2\t1\t100\tAA\nrs7\t1\tabc\tAA\nrs8\tGL000192.1\t500\tAG\nrs9\t\t10\tAA\nonly two\tfields\nrs10\t1\t0\tAA\n"
 arrays = {
     "forward.txt": put("forward.txt", tsv(array_rows(4000), BAD)),
+    "mixed_strands.txt": put("mixed_strands.txt", tsv(array_rows(4000, mixed=True), BAD)),
     "reverse.txt": put("reverse.txt", tsv(array_rows(4000, reverse=True), BAD)),
     "sorted.txt.gz": put("sorted.txt.gz", tsv(sorted(array_rows(2000, odd_lines=False), key=lambda r: (r[1], r[2])))),
     "quoted.csv": put("quoted.csv", "RSID,CHROMOSOME,POSITION,RESULT\n" + "".join(",".join(f'"{x}"' for x in r) + "\n" for r in array_rows(1500, odd_lines=False))),
@@ -207,14 +211,15 @@ def run(binary, side, args):
     return results
 
 print("BEGIN")
-tally, distinct, records, bad, reasons = Counter(), set(), Counter(), 0, {}
+tally, distinct, records, bad, reasons, worked = Counter(), set(), Counter(), 0, {}, set()
 for label, args in cases:
     if args is None: args, tag = [arrays["quoted.csv"], "--sex", "male"], "-closed"
     else: tag = ""
     old, again, new = run(OLD, "old" + tag, args), run(OLD, "old" + tag, args), run(NEW, "new" + tag, args)
     tally["runs"] += 2
     for how in ("out", "--output-dir dir"):
-        if old[how + " exit"]:
+        if not old[how + " exit"]: worked.add(label.split()[0])
+        else:
             tally["failed runs"] += 1
             reason = " / ".join(l.strip() for l in old[how + " error"].splitlines() if l.strip()) or f"exit {old[how + ' exit']}"
             reasons.setdefault(re.sub(r"[0-9]+|/\S+", "#", reason)[:300], []).append(label)
@@ -245,5 +250,7 @@ print(len(cases), "cases;", dict(tally), ";", len(distinct), "different files am
 print("old build's counters, summed:", dict(records))
 for reason, labels in sorted(reasons.items(), key=lambda x: -len(x[1])):
     print("FAILED IN THE OLD BUILD", len(labels), "times:", reason, "| such as", "; ".join(R.sample(sorted(set(labels)), min(6, len(set(labels))))))
+never = (arrays.keys() | vcfs.keys()) - worked - {"mixed_strands.txt"}
+if never: bad += 1; print("NOTHING COMPARED, every run failed for:", sorted(never))
 print("END", "failed" if bad else "passed")
 sys.exit(bool(bad))
