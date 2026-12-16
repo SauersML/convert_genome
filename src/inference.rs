@@ -13,9 +13,10 @@ use noodles::vcf::variant::record_buf::samples::sample::Value;
 
 use crate::cli::Sex;
 use crate::dtc::{self, Allele, Record as DtcRecord};
+use crate::harmonize::complement;
 use crate::input::{InputFormat, VariantFile};
 use crate::reference::{ReferenceError, canonical_key};
-use crate::source_ref::{canonical_build, complement, load_source_reference};
+use crate::source_ref::{canonical_build, load_source_reference};
 
 /// Sites compared with both builds; the match rates settle long before this many.
 const BUILD_DETECTION_SITES: usize = 1000;
@@ -299,23 +300,16 @@ pub fn detect_build_from_dtc(records: &[DtcRecord]) -> Result<BuildDetectionResu
     let sites: Vec<_> = records
         .iter()
         .filter(|record| canonical_key(&record.chromosome) != "MT")
-        .filter_map(|record| {
-            let base = homozygous_base(&record.genotype)?;
-            Some((record.chromosome.clone(), record.position, base))
+        .filter_map(|record| match &dtc::parse_genotype(&record.genotype)[..] {
+            [Allele::Base(a), Allele::Base(b)] if a == b && a.len() == 1 => {
+                let base = char::from(a.as_bytes()[0]);
+                Some((record.chromosome.clone(), record.position, base))
+            }
+            _ => None,
         })
         .take(BUILD_DETECTION_SITES)
         .collect();
     detect_build_from_sites(&sites)?.ok_or_else(|| UnclearBuild(None).into())
-}
-
-fn homozygous_base(genotype: &str) -> Option<char> {
-    let alleles = dtc::parse_genotype(genotype);
-    let [Allele::Base(first), Allele::Base(second)] = alleles.as_slice() else {
-        return None;
-    };
-    let base = first.chars().next()?.to_ascii_uppercase();
-    let is_homozygous = first.len() == 1 && first.eq_ignore_ascii_case(second);
-    (is_homozygous && matches!(base, 'A' | 'C' | 'G' | 'T')).then_some(base)
 }
 
 /// Classify chromosome string into Chromosome enum for infer_sex.

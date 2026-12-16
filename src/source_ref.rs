@@ -1,99 +1,30 @@
-use anyhow::{Context, Result, anyhow, bail};
-use flate2::read::MultiGzDecoder;
+use anyhow::{Context, Result, bail};
 use thiserror::Error;
 use url::Url;
 
 use crate::dtc::{self, Record as DtcRecord};
+use crate::harmonize::complement;
 use crate::reference::{ReferenceGenome, canonical_key};
-use crate::remote::{self};
+use crate::remote::fetch_remote_resource;
 use std::collections::BTreeMap;
-use std::fs;
-use std::fs::OpenOptions;
-use std::io;
-use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
-fn xdg_cache_dir() -> Result<PathBuf> {
-    if let Ok(dir) = std::env::var("XDG_CACHE_HOME") {
-        return Ok(PathBuf::from(dir));
-    }
-    let home = std::env::var("HOME").context("HOME not set; cannot determine cache directory")?;
-    Ok(PathBuf::from(home).join(".cache"))
-}
-
-fn check_build_cache_dir() -> Result<PathBuf> {
-    Ok(xdg_cache_dir()?.join("check_build"))
-}
-
-fn candidate_refs_dirs() -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-
-    if let Some(dirs) = directories::ProjectDirs::from("com", "convert_genome", "convert_genome") {
-        candidates.push(dirs.cache_dir().join("refs"));
-    }
-
-    if let Ok(dir) = std::env::var("XDG_CACHE_HOME") {
-        candidates.push(PathBuf::from(dir).join("convert_genome").join("refs"));
-    }
-
-    if let Ok(home) = std::env::var("HOME") {
-        candidates.push(
-            PathBuf::from(home)
-                .join(".cache")
-                .join("convert_genome")
-                .join("refs"),
-        );
-    }
-
-    candidates.push(std::env::temp_dir().join("convert_genome").join("refs"));
-
-    let mut deduped = Vec::new();
-    for candidate in candidates {
-        if !deduped.contains(&candidate) {
-            deduped.push(candidate);
-        }
-    }
-
-    deduped
-}
-
-fn ensure_writable_dir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).with_context(|| format!("failed to create {}", path.display()))?;
-
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let test_path = path.join(format!(".writetest.{}.{}", std::process::id(), nanos));
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&test_path)
-        .with_context(|| format!("failed to create {}", test_path.display()))?;
-    file.write_all(b"")?;
-    file.flush()?;
-    fs::remove_file(&test_path)
-        .with_context(|| format!("failed to clean up {}", test_path.display()))?;
-
-    Ok(())
-}
-
+/// The folder that keeps the downloaded references: in the user's cache, or in the temporary folder
+/// when that one cannot be written.
 pub fn convert_genome_refs_dir() -> Result<PathBuf> {
-    let candidates = candidate_refs_dirs();
-    let mut errors = Vec::new();
+    let user_cache = directories::ProjectDirs::from("com", "convert_genome", "convert_genome")
+        .map(|dirs| dirs.cache_dir().join("refs"));
+    let temporary = std::env::temp_dir().join("convert_genome").join("refs");
 
-    for candidate in candidates {
-        match ensure_writable_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(err) => errors.push(format!("{} ({})", candidate.display(), err)),
+    let mut errors = Vec::new();
+    for dir in user_cache.into_iter().chain([temporary]) {
+        match fs::create_dir_all(&dir).and_then(|()| tempfile::tempfile_in(&dir)) {
+            Ok(_) => return Ok(dir),
+            Err(error) => errors.push(format!("{} ({error})", dir.display())),
         }
     }
-
-    Err(anyhow!(
-        "Failed to find a writable cache directory. Tried: {}",
-        errors.join("; ")
-    ))
+    bail!("no writable cache directory; tried {}", errors.join("; "))
 }
 
 /// The assembly a build name such as `hg19`, `b37` or `GRCh38.p14` refers to.
@@ -110,12 +41,20 @@ pub fn canonical_build(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Download `url` to `dst`, decompressed, unless that file is already there.
+pub(crate) fn cache_download(url: &str, dst: &Path) -> Result<()> {
+    if dst.exists() {
+        return Ok(());
+    }
+    tracing::info!("downloading {url} to {}", dst.display());
+    let resource = fetch_remote_resource(&Url::parse(url)?)?;
+    let mut downloaded = fs::File::open(resource.local_path())?;
+    write_atomically(dst, |file| io::copy(&mut downloaded, file).map(drop))
+}
+
 /// Fill `dst` through a temporary file beside it, so an interrupted or concurrent run never leaves
 /// or sees a partial file.
-pub(crate) fn write_atomically(
-    dst: &Path,
-    fill: impl FnOnce(&mut fs::File) -> io::Result<()>,
-) -> Result<()> {
+fn write_atomically(dst: &Path, fill: impl FnOnce(&mut fs::File) -> io::Result<()>) -> Result<()> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -150,39 +89,9 @@ pub fn load_source_reference(build: &str) -> Result<ReferenceGenome> {
     };
     let reference_path = convert_genome_refs_dir()?.join(format!("{name}.fa"));
 
-    if !reference_path.exists() {
-        // check_build may already have downloaded the same file.
-        let cached_gz = check_build_cache_dir()
-            .map(|dir| dir.join(format!("{name}.fa.gz")))
-            .ok()
-            .filter(|path| path.exists());
-        if let Some(gz_path) = cached_gz {
-            tracing::info!(
-                gz = %gz_path.display(),
-                out = %reference_path.display(),
-                "expanding check_build cached reference"
-            );
-            let gz = fs::File::open(&gz_path)
-                .with_context(|| format!("failed to open {}", gz_path.display()))?;
-            write_atomically(&reference_path, |file| {
-                let mut writer = io::BufWriter::new(file);
-                io::copy(&mut MultiGzDecoder::new(gz), &mut writer)?;
-                writer.flush()
-            })?;
-        } else {
-            // The server answers plain http with 403.
-            let url = Url::parse(&format!(
-                "https://hgdownload.soe.ucsc.edu/goldenPath/{name}/bigZips/{name}.fa.gz"
-            ))?;
-            tracing::info!("Downloading source reference from {}", url);
-            let resource = remote::fetch_remote_resource(&url)?;
-            let mut downloaded = fs::File::open(resource.local_path())?;
-            write_atomically(&reference_path, |file| {
-                io::copy(&mut downloaded, file)?;
-                Ok(())
-            })?;
-        }
-    }
+    // The server answers plain http with 403.
+    let url = format!("https://hgdownload.soe.ucsc.edu/goldenPath/{name}/bigZips/{name}.fa.gz");
+    cache_download(&url, &reference_path)?;
 
     // Opening writes the .fai index beside the FASTA when it is missing.
     ReferenceGenome::open(&reference_path, None)
@@ -192,9 +101,7 @@ pub fn load_source_reference(build: &str) -> Result<ReferenceGenome> {
 /// Why a file's strand could not be settled.
 #[derive(Debug, Error)]
 pub enum StrandInferenceError {
-    #[error(
-        "Too few informative SNPs ({tested}) for strand inference. Refusing to guess strand."
-    )]
+    #[error("Too few informative SNPs ({tested}) for strand inference. Refusing to guess strand.")]
     TooFewSnps { tested: usize },
     #[error(
         "Inconsistent strand orientation {place}: {plus:.1}% Plus vs {minus:.1}% Minus. File may be mixed or corrupted."
@@ -306,25 +213,14 @@ fn strand_informative_bases(rec: &DtcRecord) -> Option<Vec<char>> {
             _ => None,
         })
         .collect::<Option<Vec<char>>>()?;
-    let palindromic = bases
-        .iter()
-        .any(|base| bases.contains(&complement(*base)));
+    let palindromic = bases.iter().any(|base| bases.contains(&complement(*base)));
     (!bases.is_empty() && !palindromic).then_some(bases)
-}
-
-pub(crate) fn complement(c: char) -> char {
-    match c {
-        'A' => 'T',
-        'T' => 'A',
-        'C' => 'G',
-        'G' => 'C',
-        _ => c,
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn build_names_resolve_to_their_assembly() {
