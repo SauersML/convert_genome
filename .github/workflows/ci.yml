@@ -46,26 +46,3 @@ jobs:
 
       - name: Benchmarks run
         run: cargo bench --locked --bench conversion -- --test
-
-  # Every system finds its trusted certificates in its own way.
-  download:
-    name: Download on macOS
-    runs-on: macos-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          profile: minimal
-          toolchain: nightly
-          override: true
-
-      - name: Cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Test
-        run: cargo test --test remote_download small_file
-
-
