@@ -107,7 +107,7 @@ impl Spill for RecordSpill {
                 let mut writer = bcf::io::Writer::new(file);
                 writer.write_header(&self.header)?;
                 for record in records {
-                    writer.write_variant_record(&self.header, record)?;
+                    crate::vcf_utils::write_bcf_record(&mut writer, &self.header, record)?;
                 }
                 writer.into_inner().finish().map(|_| ())
             }

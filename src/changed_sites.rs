@@ -303,12 +303,12 @@ mod tests {
         );
         assert_eq!(
             lift(&["3 A C 0/0", "8 G . 0/0", "11 AC A 0/0", "17 A G 1/1"]),
-            "3 G>A 1/1 new; 8 A>G 1/1 new; 12 T>C 1/1 new; 17 G>A 0/0"
+            "3 G>A 1/1 new; 8 A>G 1/1; 12 T>C 1/1 new; 17 G>A 0/0"
         );
         // REF is not the old genome's base, so a reference call does not mean that base.
         assert_eq!(
             lift(&["3 T . 0/0", "8 A G 0/0", "17 C A 0/0"]),
-            "3 G>A ./. new; 8 A>G 0/0; 12 T>C 1/1 new; 17 G>A ./. new"
+            "3 G>T 1/1; 8 A>G 0/0; 12 T>C 1/1 new; 17 G>A ./. new"
         );
         assert_eq!(lift(&[]), "");
     }
@@ -331,7 +331,7 @@ mod tests {
         );
         assert_eq!(
             lift(&["3 A G,<NON_REF> 0/1", "12 C <NON_REF> 0/0"]),
-            "3 G>A,<NON_REF> 1/0; 12 T>C 1/1 new"
+            "3 G>A,<NON_REF> 1/0; 12 T>C,<NON_REF> 1/1"
         );
         assert_eq!(lift(&["1 A C 0/1"]), "1 A>C 0/1");
     }

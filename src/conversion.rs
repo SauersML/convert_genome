@@ -182,7 +182,7 @@ where
     W: io::Write,
 {
     fn write_variant(&mut self, header: &vcf::Header, record: &RecordBuf) -> io::Result<()> {
-        VariantRecordWrite::write_variant_record(self, header, record)
+        crate::vcf_utils::write_bcf_record(self, header, record)
     }
 }
 
@@ -1201,13 +1201,16 @@ fn set_genotypes_missing(record: &mut RecordBuf, chosen: impl Fn(&[Option<Value>
 /// Set reference calls without data to missing, and say whether there were any. They have a depth
 /// of 0, as in a joint call where only other people had reads. A dosage or probabilities of its own
 /// protect such a call, because it was imputed. Probabilities that are all 0 mean no data too.
-pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) -> bool {
+///
+/// GP says none of this if it is phred-scaled, as DRAGEN writes it: 0 is certain there.
+pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf, has_phred_gp: bool) -> bool {
     let keys = record.samples().keys().as_ref();
     let index = |name: &str| keys.get_index_of(name);
     let Some(genotype) = index(format_key::GENOTYPE) else {
         return false;
     };
     let [depth, dosage, probabilities] = ["DP", "DS", "GP"].map(index);
+    let probabilities = probabilities.filter(|_| !has_phred_gp);
     let is_without_reads = |sample: &[Option<Value>]| {
         let field = |index: Option<usize>| sample.get(index?).and_then(Option::as_ref);
         let is_reference = match field(Some(genotype)) {
@@ -1219,7 +1222,9 @@ pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) -> bool {
         };
         let has_no_reads = field(depth).is_some_and(is_zero);
         let is_imputed = [dosage, probabilities].map(field).into_iter().flatten().any(has_a_value);
-        let is_all_zero = field(probabilities).is_some_and(is_zero);
+        // Without an ALT there is one genotype, and one number for it.
+        let is_all_zero =
+            field(probabilities).is_some_and(|gp| is_zero(gp) && numbers(gp).len() > 1);
         is_reference && (is_all_zero || (has_no_reads && !is_imputed))
     };
     let is_affected = {

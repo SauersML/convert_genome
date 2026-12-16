@@ -66,9 +66,12 @@ fn convert(
     let path = |name: &str| dir.join(name);
     fs::write(path("ref.fa"), format!(">1\n{}\n", String::from_utf8(genome)?))?;
     let start = "##fileformat=VCFv4.2\n##contig=<ID=1,length=2000>\n";
+    // `meta` can describe GP in another way.
+    let is_other = |line: &&str| !(line.contains("ID=GP,") && meta.contains("ID=GP,"));
+    let header: String = HEADER.split_inclusive('\n').filter(is_other).collect();
     fs::write(
         path("input.vcf"),
-        format!("{start}{meta}{HEADER}{}", records.replace(' ', "\t")),
+        format!("{start}{meta}{header}{}", records.replace(' ', "\t")),
     )?;
     let panel: String = sites
         .iter()
@@ -237,6 +240,29 @@ fn a_reference_call_without_a_read_is_missing() -> Result<()> {
         let record = format!("1 1200 . A G . . . {sample}\n");
         let written = convert(dir.path(), "", &record, &[(1200, "A", "G")], false)?;
         assert_eq!(written, rows(&[(1200, "G", genotype)]), "{sample}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_certain_reference_call_is_not_one_without_data() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let phred = "##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Phred-scaled posterior \
+                 probabilities for genotypes\">\n";
+    for (meta, record, genotype) in [
+        ("", "A . . . . GT:GP 0/0:0", "0/0"),
+        (phred, "A . . . . GT:GP 0/0:0", "0/0"),
+        (phred, "A G . . . GT:DP:GP 0/0:9:0,27,270", "0/0"),
+        (phred, "A G . . . GT:DP:GP 0/0:0:0,3,30", "./."),
+    ] {
+        let written = convert(
+            dir.path(),
+            meta,
+            &format!("1 1200 . {record}\n"),
+            &[(1200, "A", "G")],
+            false,
+        )?;
+        assert_eq!(written, rows(&[(1200, "G", genotype)]), "{meta}{record}");
     }
     Ok(())
 }

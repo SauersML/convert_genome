@@ -1,10 +1,45 @@
-use noodles::vcf;
 use noodles::vcf::variant::record::samples::keys::key as format_key;
 use noodles::vcf::variant::record_buf::{
     Samples,
     samples::sample::{Value, value::genotype::Allele as GenotypeAllele},
 };
+use noodles::vcf::variant::{RecordBuf, io::Write as VariantRecordWrite};
+use noodles::{bcf, vcf};
 use std::collections::HashMap;
+use std::io;
+
+/// Write a record without the FORMAT fields that no sample has a value for.
+///
+/// noodles says that such a list has a length of 0 and writes a value all the same, so that nothing
+/// after it can be read, or it stops.
+pub fn write_bcf_record<W: io::Write>(
+    writer: &mut bcf::io::Writer<W>,
+    header: &vcf::Header,
+    record: &RecordBuf,
+) -> io::Result<()> {
+    let samples = record.samples();
+    let names = samples.keys().as_ref();
+    let is_kept = |&i: &usize| {
+        let mut rows = samples.values();
+        names[i] == format_key::GENOTYPE
+            || rows.any(|sample| matches!(sample.values().get(i), Some(Some(_))))
+    };
+    let kept: Vec<usize> = (0..names.len()).filter(is_kept).collect();
+    if kept.len() == names.len() {
+        return writer.write_variant_record(header, record);
+    }
+    let values = samples
+        .values()
+        .map(|sample| {
+            let value = |&i: &usize| sample.values().get(i).cloned().flatten();
+            kept.iter().map(value).collect()
+        })
+        .collect();
+    let samples = Samples::new(kept.iter().map(|&i| names[i].clone()).collect(), values);
+    let mut record = record.clone();
+    *record.samples_mut() = samples;
+    writer.write_variant_record(header, &record)
+}
 
 /// Clear the IDX of every contig, INFO, FILTER and FORMAT entry in `header`.
 ///

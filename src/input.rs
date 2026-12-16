@@ -452,9 +452,13 @@ impl VariantFile {
     ) -> io::Result<ReadCounts> {
         let Self { header, mut reader } = self;
         let is_complete = InputQcMeta::from_header(&header).absent_hom_ref;
+        let gp = header.formats().get("GP");
+        let has_phred_gp =
+            gp.is_some_and(|gp| gp.description().to_ascii_lowercase().contains("phred"));
         let mut calls_without_reads = 0;
         let visit = |mut record: RecordBuf| {
-            calls_without_reads += usize::from(set_calls_without_reads_missing(&mut record));
+            let is_changed = set_calls_without_reads_missing(&mut record, has_phred_gp);
+            calls_without_reads += usize::from(is_changed);
             visit(record)
         };
         let malformed = match &mut reader {

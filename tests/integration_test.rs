@@ -1029,6 +1029,50 @@ chr1\t10\t.\tA\tG\t.\t.\t.\tGT\t0/1\n",
     Ok(())
 }
 
+/// noodles writes a list that no sample has a value for in a way that no reader accepts.
+#[test]
+fn a_bcf_leaves_out_the_fields_without_a_value() -> Result<()> {
+    let temp = TempDir::new()?;
+    let meta = [
+        ("AD", "R", "Integer"),
+        ("PL", "G", "Integer"),
+        ("DS", "A", "Float"),
+        ("GP", "G", "Float"),
+        ("DP", "1", "Integer"),
+    ]
+    .map(|(id, number, kind)| {
+        format!("##FORMAT=<ID={id},Number={number},Type={kind},Description=\"{id}\">\n")
+    });
+    let samples = [".:.:.:.:.", "3,4:20,0,30:1:0,1,0:7"];
+    let body: String = (1..)
+        .zip(samples)
+        .map(|(pos, sample)| {
+            format!("1\t{pos}\t.\tA\tG\t.\t.\t.\tGT:AD:PL:DS:GP:DP\t0/1:{sample}\n")
+        })
+        .collect();
+    let input = write_sample_vcf(&temp, &meta.concat(), &body)?;
+    let reference = write_reference_with_base(&temp, 'A', 2000)?;
+    let bcf = temp.child("out.bcf").path().to_path_buf();
+    let mut config = base_config(input, reference, bcf.clone());
+    config.input_format = InputFormat::Vcf;
+    config.input_build = Some("GRCh38".into());
+    config.output_format = OutputFormat::Bcf;
+    convert_dtc_file(config.clone())?;
+
+    let back = temp.child("back.vcf").path().to_path_buf();
+    config.input = bcf;
+    config.input_format = InputFormat::Bcf;
+    config.output = back.clone();
+    config.output_format = OutputFormat::Vcf;
+    convert_dtc_file(config)?;
+    let rows: Vec<_> = vcf_rows(&back)?
+        .into_iter()
+        .map(|row| row[8..].join(" "))
+        .collect();
+    assert_eq!(rows, ["GT 0/1", "GT:AD:PL:DS:GP:DP 0/1:3,4:20,0,30:1:0,1,0:7"]);
+    Ok(())
+}
+
 /// The data lines of a VCF, split into columns.
 fn vcf_rows(path: &std::path::Path) -> Result<Vec<Vec<String>>> {
     Ok(fs::read_to_string(path)?

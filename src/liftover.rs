@@ -603,6 +603,10 @@ impl<S> LiftoverAdapter<S> {
         }
 
         let target_base = self.target_reference.base(contig, *position)?.to_string();
+        // A record that names no ALT only knows the old base, which is an ALT now.
+        if is_snv && target_base != "N" && alleles[1..].iter().all(|a| is_unnamed(a)) {
+            alleles.push(target_base.clone());
+        }
         let swapped = alleles.iter().position(|allele| *allele == target_base);
         let (true, Some(new_ref)) = (is_snv, swapped) else {
             return Err(LiftoverError::IncompatibleAlleles);
@@ -1064,6 +1068,9 @@ mod tests {
         assert_eq!(lift(&["G"], "0/1"), "chr1:3 G>A 1/0");
         assert_eq!(lift(&["G"], "./1"), "chr1:3 G>A ./0");
         assert_eq!(lift(&["C", "G"], "1/2"), "chr1:3 G>A,C 2/0");
+        assert_eq!(lift(&[], "0/0"), "chr1:3 G>A 1/1");
+        assert_eq!(lift(&[], "./."), "chr1:3 G>A ./.");
+        assert_eq!(lift(&["<NON_REF>"], "0/0"), "chr1:3 G>A,<NON_REF> 1/1");
     }
 
     #[test]
