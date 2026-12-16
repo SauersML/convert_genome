@@ -58,6 +58,24 @@ pub fn open_input(path: &Path) -> anyhow::Result<Box<dyn BufRead + Send>> {
     Ok(reader)
 }
 
+/// The data of an uncompressed ZIP entry. Unlike with `take`, a file that ends too early is an
+/// error.
+struct StoredEntry<R> {
+    reader: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for StoredEntry<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.reader.by_ref().take(self.remaining).read(buf)?;
+        if read == 0 && self.remaining > 0 && !buf.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
 /// Reads the first entry of a ZIP stream.
 fn read_zip_first_entry(
     mut reader: Box<dyn BufRead + Send>,
@@ -93,18 +111,15 @@ fn read_zip_first_entry(
             Ok(Box::new(DeflateDecoder::new(reader)))
         }
         0 => {
-            // Store (No compression)
-            // If bit 3 (0x0008) of flags is set, size is in Data Descriptor (after data).
-            // For Store method, this is problematic for streaming if we don't know when to stop.
-            if (flags & 0x0008) != 0 {
-                tracing::warn!(
-                    "ZIP Stored entry has Data Descriptor (bit 3 set). Cannot determine size safely in stream. Reading until EOF."
-                );
-                Ok(Box::new(reader))
-            } else {
-                // Size is known in header
-                Ok(Box::new(reader.take(compressed_size)))
+            // Uncompressed data has no mark at its end, so its size has to be here: not in a
+            // data descriptor behind it (bit 3), nor in a ZIP64 field.
+            if (flags & 0x0008) != 0 || compressed_size == u64::from(u32::MAX) {
+                anyhow::bail!("this ZIP file does not say how long its data is; unpack it first");
             }
+            Ok(Box::new(StoredEntry {
+                reader,
+                remaining: compressed_size,
+            }))
         }
         _ => {
             anyhow::bail!("Unsupported ZIP compression method: {}", compression);

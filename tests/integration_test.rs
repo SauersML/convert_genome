@@ -1016,16 +1016,28 @@ fn standardizing_drops_an_indel_whose_ref_is_not_the_reference_sequence() -> Res
 #[test]
 fn a_truncated_input_is_an_error_not_a_shorter_genome() -> Result<()> {
     use std::io::Write;
+    use zip::CompressionMethod::{Deflated, Stored};
 
     let temp = TempDir::new()?;
     let reference = write_reference_with_base(&temp, 'A', 2000)?;
-    let gzipped = |text: &str, name: &str| -> Result<PathBuf> {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
-        encoder.write_all(text.as_bytes())?;
-        let bytes = encoder.finish()?;
+    let cut = |bytes: &[u8], name: &str| -> Result<PathBuf> {
         let path = temp.child(name).path().to_path_buf();
         fs::write(&path, &bytes[..bytes.len() * 3 / 4])?;
         Ok(path)
+    };
+    let gzipped = |text: &str, name: &str| -> Result<PathBuf> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        encoder.write_all(text.as_bytes())?;
+        cut(&encoder.finish()?, name)
+    };
+    let zipped = |text: &str, name: &str, method: zip::CompressionMethod| -> Result<PathBuf> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut bytes);
+        let options = zip::write::SimpleFileOptions::default().compression_method(method);
+        zip.start_file("genome", options)?;
+        zip.write_all(text.as_bytes())?;
+        zip.finish()?;
+        cut(bytes.get_ref(), name)
     };
     let mut dtc = String::new();
     let mut body = String::new();
@@ -1038,12 +1050,17 @@ fn a_truncated_input_is_an_error_not_a_shorter_genome() -> Result<()> {
     for (input, format) in [
         (gzipped(&dtc, "cut.txt.gz")?, InputFormat::Dtc),
         (gzipped(&vcf, "cut.vcf.gz")?, InputFormat::Vcf),
+        (zipped(&dtc, "cut.zip", Deflated)?, InputFormat::Dtc),
+        (zipped(&vcf, "cut.vcf.zip", Deflated)?, InputFormat::Vcf),
+        (zipped(&dtc, "cut.stored.zip", Stored)?, InputFormat::Dtc),
+        (zipped(&vcf, "cut.stored.vcf.zip", Stored)?, InputFormat::Vcf),
     ] {
         let out = temp.child("out.vcf").path().to_path_buf();
         let mut config = base_config(input, reference.clone(), out);
         config.input_format = format;
         config.input_build = Some("GRCh38".into());
-        assert!(convert_dtc_file(config).is_err(), "{format:?}");
+        let case = config.input.display().to_string();
+        assert!(convert_dtc_file(config).is_err(), "{case}");
     }
     Ok(())
 }
