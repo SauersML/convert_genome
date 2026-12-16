@@ -263,8 +263,9 @@ pub(crate) fn is_valid_vcf_id(id: &str) -> bool {
 
 fn parse_record(line: &str) -> Result<Record, ParseErrorKind> {
     // Determine delimiter (Comma for MyHeritage/FTDNA, Whitespace for others)
-    // and strip quotes from fields lazily to avoid allocation
-    let fields: Vec<&str> = if line.contains(',') {
+    // and strip quotes from fields lazily to avoid allocation. A comma in a line
+    // with tabs belongs to an ID that joins two names.
+    let fields: Vec<&str> = if line.contains(',') && !line.contains('\t') {
         line.split(',')
             .map(|s| s.trim().trim_matches('"'))
             .collect()
@@ -562,6 +563,14 @@ mod tests {
         assert_eq!(record.chromosome, "1");
         assert_eq!(record.position, 100);
         assert_eq!(record.genotype, "AA");
+    }
+
+    #[test]
+    fn a_comma_in_the_id_of_a_tab_separated_line_does_not_split_it() {
+        let record = parse_record("rs10,SNP1-752566\t1\t752566\tA\tG").unwrap();
+        assert_eq!(record.id.as_deref(), Some("rs10,SNP1-752566"));
+        assert_eq!((record.chromosome.as_str(), record.position), ("1", 752566));
+        assert_eq!(record.genotype, "A/G");
     }
 
     #[test]
