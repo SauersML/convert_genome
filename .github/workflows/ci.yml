@@ -6,14 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      os:
-        description: 'Operating systems to test'
-        required: false
-        default: 'ubuntu-latest'
-        type: choice
-        options:
-          - ubuntu-latest
-          - ubuntu-latest,macos-latest,windows-latest
+      all-systems:
+        description: Test on macOS and Windows too
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -22,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(format('["{0}"]', github.event.inputs.os || 'ubuntu-latest')) }}
+        os: ${{ fromJSON(inputs.all-systems && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
 
     steps:
       - uses: actions/checkout@v4
