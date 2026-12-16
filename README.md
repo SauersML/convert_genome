@@ -140,7 +140,7 @@ convert_genome INPUT --output-dir DIR [OPTIONS]
 For Rust developers, the core logic is exposed via the `conversion` module. The primary entry point is the `convert_dtc_file` function, driven by a configuration struct.
 
 ### `ConversionConfig`
-The configuration object controls the entire pipeline state:
+The configuration object controls the entire pipeline state. `ConversionConfig::new(input, output)` fills in the command line's defaults:
 *   **Paths**: Input, output, reference FASTA, and optional panel paths.
 *   **Format Enums**: `InputFormat` (DTC/VCF/BCF) and `OutputFormat`.
 *   **Biological Context**: `Sex` enum, `ParBoundaries` (defined ranges for X/Y recombination), and `assembly` string.

@@ -193,7 +193,7 @@ where
             if let Some((key, value)) = text.split_once(',')
                 && key.trim().eq_ignore_ascii_case("num samples")
             {
-                num_samples = value.trim_start_matches(',').trim().parse().ok();
+                num_samples = value.trim().trim_start_matches(',').trim().parse().ok();
             }
         };
 
