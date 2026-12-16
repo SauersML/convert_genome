@@ -523,7 +523,9 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
 
     let mut header = build_header(&config, reference.as_ref(), input_header.as_ref())?;
     let is_lifted = liftover_chain.is_some();
-    let needs_sort = is_lifted || config.standardize || config.panel.is_some();
+    // The source gives its records in order. Lifting moves them, and the panel's sites that the
+    // input left out come last.
+    let needs_sort = is_lifted || (config.panel.is_some() && input_qc.covers_absent_sites());
     let source_build = build_detection
         .as_ref()
         .map_or(&config.assembly, |d| &d.detected_build);
@@ -860,7 +862,7 @@ fn transform_record(
     Some(final_record)
 }
 
-/// Records in memory at once in a parallel run, besides those the sorter holds.
+/// Records in memory at once in a parallel run, besides those that a sorter holds.
 const TRANSFORM_BATCH_SIZE: usize = 16_384;
 
 /// A source reports malformed input in the summary, so an error from it means records are gone.
@@ -884,12 +886,8 @@ where
         };
         RecordExternalSorter::new(ctx.header.clone(), format)
     });
-    // Records only depend on each other through what the panel collects, and the sorter restores
-    // the order that a parallel run loses.
-    let parallel = rayon::current_num_threads() > 1
-        && panel.is_none()
-        && sorter.is_some()
-        && !matches!(ctx.config.output_format, OutputFormat::Bcf);
+    // Records only depend on each other through what the panel collects.
+    let parallel = ctx.config.standardize && panel.is_none() && rayon::current_num_threads() > 1;
     let mut emit = |record: RecordBuf| match &mut sorter {
         Some(sorter) => sorter
             .push(record)
