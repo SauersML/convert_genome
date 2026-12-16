@@ -14,6 +14,7 @@ Installs the latest binary for your platform (macOS/Linux/Windows):
 # macOS / Linux / Windows (Git Bash)
 curl -fsSL https://raw.githubusercontent.com/SauersML/convert_genome/main/install.sh | bash
 ```
+On Linux the binary needs glibc 2.28 or newer, as in Debian 10, Ubuntu 20.04 and RHEL 8.
 
 ## Core Capabilities
 

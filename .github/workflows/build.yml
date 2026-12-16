@@ -15,19 +15,22 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Linux x86_64 (ubuntu-22.04 for wider glibc compatibility)
-          - os: ubuntu-22.04
+          # A program needs the glibc it was built with, or a newer one. This image has 2.28.
+          - os: ubuntu-24.04
+            container: quay.io/pypa/manylinux_2_28_x86_64
             target: x86_64-unknown-linux-gnu
             artifact_name: convert_genome
             asset_name: convert_genome-linux-x64
             cpu: x86-64-v3
 
           # Linux ARM64
-          - os: ubuntu-22.04-arm
+          - os: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64
             target: aarch64-unknown-linux-gnu
             artifact_name: convert_genome
             asset_name: convert_genome-linux-arm64
@@ -64,6 +67,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # OpenSSL is built from source, which takes more of Perl than the image has.
+      - name: Install Perl
+        if: matrix.container
+        run: dnf install -y perl-core
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
@@ -72,7 +80,7 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.target }}${{ matrix.container && '-glibc-2.28' }}
 
       - name: Build
         shell: bash
