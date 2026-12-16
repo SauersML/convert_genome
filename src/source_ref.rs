@@ -471,7 +471,7 @@ fn normalize_chrom(c: &str) -> String {
     }
 }
 
-fn complement(c: char) -> char {
+pub(crate) fn complement(c: char) -> char {
     match c {
         'A' => 'T',
         'T' => 'A',

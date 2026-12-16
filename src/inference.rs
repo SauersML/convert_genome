@@ -1,8 +1,6 @@
 //! Automatic inference of genome build and sample sex.
 //!
-//! Uses external libraries:
-//! - `check_build` for genome build detection (hg19 vs hg38)
-//! - `infer_sex` for biological sex inference from variant data
+//! The build comes from comparing bases with GRCh37 and GRCh38, the sex from the `infer_sex` crate.
 
 use std::path::Path;
 
@@ -13,31 +11,32 @@ use noodles::{bcf, vcf};
 use crate::cli::Sex;
 use crate::dtc::{self, Allele, Record as DtcRecord};
 use crate::input::InputFormat;
+use crate::reference::{ReferenceError, canonical_key};
 use crate::smart_reader;
+use crate::source_ref::{complement, load_source_reference};
+
+/// Sites compared with both builds; the match rates settle long before this many.
+const BUILD_DETECTION_SITES: usize = 1000;
+
+/// Matches credited to each build up front, so that a few sites cannot look decisive.
+const PRIOR_MATCHES: f64 = 50.0;
 
 #[derive(Debug, Clone)]
 pub struct BuildDetectionResult {
     pub detected_build: String,
+    /// Percentage of the sites at which the build has the input's base.
     pub hg19_match_rate: f64,
     pub hg38_match_rate: f64,
+    pub sites: usize,
 }
 
 impl BuildDetectionResult {
-    /// A 0..=1 confidence in the `detected_build` call: the winning match rate
-    /// divided by the sum of both, i.e. how decisively one build beats the
-    /// other. Returns `None` when both rates are zero or non-finite (no
-    /// informative sites), so callers can distinguish "no signal" from "tie".
-    pub fn build_confidence(&self) -> Option<f64> {
-        let hg19 = self.hg19_match_rate;
-        let hg38 = self.hg38_match_rate;
-        if !hg19.is_finite() || !hg38.is_finite() {
-            return None;
-        }
-        let total = hg19 + hg38;
-        if total <= 0.0 {
-            return None;
-        }
-        Some(hg19.max(hg38) / total)
+    /// The detected build's share of the matches with either build, from 0.5 for a tie towards 1.
+    pub fn build_confidence(&self) -> f64 {
+        let matches = |rate: f64| rate / 100.0 * self.sites as f64 + PRIOR_MATCHES;
+        let hg19 = matches(self.hg19_match_rate);
+        let hg38 = matches(self.hg38_match_rate);
+        hg19.max(hg38) / (hg19 + hg38)
     }
 }
 
@@ -154,66 +153,63 @@ pub fn infer_sex_detail_from_records(records: &[DtcRecord], build: &str) -> Resu
     })
 }
 
-fn classify_build(detection: check_build::BuildResult) -> BuildDetectionResult {
-    let detected_build = match detection.better_match() {
-        Some(check_build::Reference::Hg19) => "GRCh37".to_string(),
-        Some(check_build::Reference::Hg38) | None => "GRCh38".to_string(),
-    };
-
-    BuildDetectionResult {
-        detected_build,
-        hg19_match_rate: detection.hg19_match_rate,
-        hg38_match_rate: detection.hg38_match_rate,
-    }
-}
-
-fn detect_build_from_variants(
-    variants: &[check_build::Variant],
-) -> Result<Option<BuildDetectionResult>> {
-    if variants.is_empty() {
+/// Compare autosomal bases (contig, position, base) with both builds.
+///
+/// Each build is scored on its better strand. A minus-strand file has its own build's bases only
+/// once they are complemented, and would otherwise look like the wrong build, which has the
+/// same base at a quarter of the sites by chance.
+fn detect_build_from_sites(sites: &[(String, u64, char)]) -> Result<Option<BuildDetectionResult>> {
+    if sites.is_empty() {
         return Ok(None);
     }
 
-    // Ensure we have cached references (downloads if needed, uses cache otherwise)
-    let refs_dir = crate::source_ref::convert_genome_refs_dir()?;
-    let hg19_path = refs_dir.join("hg19.fa");
-    let hg38_path = refs_dir.join("hg38.fa");
-
-    // Pre-cache both references if they don't exist
-    // This downloads once and reuses forever
-    if !hg19_path.exists() || !hg38_path.exists() {
-        tracing::info!("Caching reference genomes for build detection");
-        crate::source_ref::load_source_reference("GRCh37")?;
-        crate::source_ref::load_source_reference("GRCh38")?;
-    }
-
-    // Call check_build with our cached paths - no downloads, no MD5 checks
-    let result = check_build::detect_build_from_positions_with_refs(
-        variants,
-        hg19_path.to_string_lossy().as_ref(),
-        hg38_path.to_string_lossy().as_ref(),
-    )?;
-
+    let match_rate = |build: &str| -> Result<f64> {
+        let reference = load_source_reference(build)?;
+        let mut plus = 0u32;
+        let mut minus = 0u32;
+        for (chrom, position, base) in sites {
+            match reference.base(chrom, *position) {
+                Ok(expected) => {
+                    plus += u32::from(expected == *base);
+                    minus += u32::from(complement(expected) == *base);
+                }
+                Err(
+                    ReferenceError::UnknownContig { .. }
+                    | ReferenceError::PositionOutOfBounds { .. },
+                ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(100.0 * f64::from(plus.max(minus)) / sites.len() as f64)
+    };
+    let hg19_match_rate = match_rate("GRCh37")?;
+    let hg38_match_rate = match_rate("GRCh38")?;
     tracing::info!(
-        "Build detection: hg19={:.1}%, hg38={:.1}%",
-        result.hg19_match_rate,
-        result.hg38_match_rate
+        "Build detection: {} sites, hg19={hg19_match_rate:.1}%, hg38={hg38_match_rate:.1}%",
+        sites.len()
     );
 
-    Ok(Some(classify_build(result)))
+    let detected_build = if hg19_match_rate > hg38_match_rate {
+        "GRCh37"
+    } else {
+        "GRCh38"
+    };
+    Ok(Some(BuildDetectionResult {
+        detected_build: detected_build.to_string(),
+        hg19_match_rate,
+        hg38_match_rate,
+        sites: sites.len(),
+    }))
 }
 
-/// Detect genome build from a VCF file using check_build.
-///
-/// Returns "GRCh37" or "GRCh38" based on reference allele matching.
+/// Detect the build of a VCF file from the REF bases of its autosomal SNVs.
 pub fn detect_build_from_vcf(vcf_path: &Path) -> Result<Option<BuildDetectionResult>> {
     let reader = smart_reader::open_input(vcf_path)
         .with_context(|| format!("failed to open input {}", vcf_path.display()))?;
     let mut vcf_reader = vcf::io::Reader::new(reader);
     let header = vcf_reader.read_header()?;
 
-    let mut variants = Vec::with_capacity(1000);
-    let mut records_seen = 0usize;
+    let mut sites = Vec::new();
 
     for result in vcf_reader.record_bufs(&header) {
         let record = match result {
@@ -224,8 +220,7 @@ pub fn detect_build_from_vcf(vcf_path: &Path) -> Result<Option<BuildDetectionRes
             }
         };
 
-        records_seen += 1;
-        if variants.len() >= 1000 {
+        if sites.len() >= BUILD_DETECTION_SITES {
             break;
         }
 
@@ -248,22 +243,10 @@ pub fn detect_build_from_vcf(vcf_path: &Path) -> Result<Option<BuildDetectionRes
             continue;
         }
 
-        variants.push(check_build::Variant {
-            chrom: record.reference_sequence_name().to_string(),
-            pos,
-            ref_base,
-        });
+        sites.push((record.reference_sequence_name().to_string(), pos, base));
     }
 
-    if variants.len() < 100 {
-        tracing::warn!(
-            variants = variants.len(),
-            records = records_seen,
-            "Low variant count for build detection"
-        );
-    }
-
-    detect_build_from_variants(&variants)
+    detect_build_from_sites(&sites)
 }
 
 pub fn detect_build_from_bcf(bcf_path: &Path) -> Result<Option<BuildDetectionResult>> {
@@ -272,8 +255,7 @@ pub fn detect_build_from_bcf(bcf_path: &Path) -> Result<Option<BuildDetectionRes
     let mut bcf_reader = bcf::io::Reader::from(reader);
     let header = bcf_reader.read_header()?;
 
-    let mut variants = Vec::with_capacity(1000);
-    let mut records_seen = 0usize;
+    let mut sites = Vec::new();
 
     for result in bcf_reader.record_bufs(&header) {
         let record = match result {
@@ -284,8 +266,7 @@ pub fn detect_build_from_bcf(bcf_path: &Path) -> Result<Option<BuildDetectionRes
             }
         };
 
-        records_seen += 1;
-        if variants.len() >= 1000 {
+        if sites.len() >= BUILD_DETECTION_SITES {
             break;
         }
 
@@ -308,22 +289,10 @@ pub fn detect_build_from_bcf(bcf_path: &Path) -> Result<Option<BuildDetectionRes
             continue;
         }
 
-        variants.push(check_build::Variant {
-            chrom: record.reference_sequence_name().to_string(),
-            pos,
-            ref_base,
-        });
+        sites.push((record.reference_sequence_name().to_string(), pos, base));
     }
 
-    if variants.len() < 100 {
-        tracing::warn!(
-            variants = variants.len(),
-            records = records_seen,
-            "Low variant count for build detection"
-        );
-    }
-
-    detect_build_from_variants(&variants)
+    detect_build_from_sites(&sites)
 }
 
 pub fn detect_build_from_variant_file(
@@ -461,55 +430,33 @@ pub fn infer_sex_detail_from_variant_file(
     })
 }
 
-/// Detect build from DTC records using check_build.
-///
-/// Builds Variant list from records (positions only), then checks against hg19/hg38.
+/// Detect the build of DTC records from their homozygous autosomal calls, most of which are the
+/// reference base. A heterozygous call does not say which of its bases that is.
 pub fn detect_build_from_dtc(records: &[DtcRecord]) -> Result<BuildDetectionResult> {
-    // Build Variant list for check_build (max 1000 for speed)
-    let mut variants = Vec::with_capacity(1000);
-
-    for rec in records.iter().take(5000) {
-        if variants.len() >= 1000 {
-            break;
-        }
-
-        // Skip sex chromosomes for build detection (less reliable)
-        let chrom_upper = rec.chromosome.to_uppercase();
-        if chrom_upper == "X"
-            || chrom_upper == "Y"
-            || chrom_upper == "CHRX"
-            || chrom_upper == "CHRY"
-            || chrom_upper == "MT"
-            || chrom_upper == "CHRM"
-        {
-            continue;
-        }
-
-        // Parse genotype to find homozygous calls to use as candidate ref bases
-        let alleles = dtc::parse_genotype(&rec.genotype);
-
-        // We only use homozygous calls (e.g. AA, TT) because statistically
-        // the allele is likely to match the reference.
-        // We skip heterozygous calls because we don't know which is ref.
-        if alleles.len() == 2 {
-            if let (Allele::Base(b1), Allele::Base(b2)) = (&alleles[0], &alleles[1]) {
-                if b1 == b2 && b1.len() == 1 {
-                    variants.push(check_build::Variant {
-                        chrom: rec.chromosome.clone(),
-                        pos: rec.position,
-                        ref_base: b1.clone(),
-                    });
-                }
-            }
-        }
-    }
-
-    if variants.len() < 100 {
-        tracing::warn!("Only {} variants for build detection", variants.len());
-    }
-
-    detect_build_from_variants(&variants)?
+    let sites: Vec<_> = records
+        .iter()
+        .filter(|record| {
+            let contig = canonical_key(&record.chromosome);
+            !matches!(contig.as_ref(), "X" | "Y" | "MT")
+        })
+        .filter_map(|record| {
+            let base = homozygous_base(&record.genotype)?;
+            Some((record.chromosome.clone(), record.position, base))
+        })
+        .take(BUILD_DETECTION_SITES)
+        .collect();
+    detect_build_from_sites(&sites)?
         .ok_or_else(|| anyhow::anyhow!("No variants available for build detection"))
+}
+
+fn homozygous_base(genotype: &str) -> Option<char> {
+    let alleles = dtc::parse_genotype(genotype);
+    let [Allele::Base(first), Allele::Base(second)] = alleles.as_slice() else {
+        return None;
+    };
+    let base = first.chars().next()?.to_ascii_uppercase();
+    let is_homozygous = first.len() == 1 && first.eq_ignore_ascii_case(second);
+    (is_homozygous && matches!(base, 'A' | 'C' | 'G' | 'T')).then_some(base)
 }
 
 /// Classify chromosome string into Chromosome enum for infer_sex.
@@ -677,5 +624,25 @@ mod tests {
         assert_eq!(sex(true, "0/0"), Sex::Female);
         assert_eq!(sex(true, "--"), Sex::Female);
         assert_eq!(sex(false, "A/A"), Sex::Male);
+    }
+
+    #[test]
+    fn a_build_is_clear_only_with_a_margin_over_enough_sites() {
+        let confidence = |hg19_match_rate, hg38_match_rate, sites| {
+            BuildDetectionResult {
+                detected_build: "GRCh37".to_string(),
+                hg19_match_rate,
+                hg38_match_rate,
+                sites,
+            }
+            .build_confidence()
+        };
+        let clear = crate::conversion::DEFAULT_MIN_BUILD_CONFIDENCE;
+        // An array's homozygous calls, and the same rates over a handful of sites.
+        assert!(confidence(85.0, 28.0, 1000) > 0.7);
+        assert!(confidence(85.0, 28.0, 40) > clear);
+        assert!(confidence(100.0, 28.0, 5) < clear);
+        assert!(confidence(30.0, 27.0, 1000) < clear);
+        assert_eq!(confidence(0.0, 0.0, 1000), 0.5);
     }
 }
