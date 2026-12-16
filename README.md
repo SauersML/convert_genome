@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/SauersML/convert_genome/main/instal
 3.  **Automatic Inference**:
     *   **Genome Build**: Detects if input is GRCh37/hg19 or GRCh38/hg38 based on coordinate/allele concordance.
     *   **Biological Sex**: Infers sex based on X-chromosome heterozygosity and Y-chromosome variant density (needed to determine ploidy for VCF).
-    *   **Strand Orientation**: Detects if a DTC file is reported on the forward or reverse strand relative to the reference. A file that mixes both strands is refused: more than 90% of the SNPs checked must agree on one.
+    *   **Strand Orientation**: Detects if a DTC file is reported on the forward or reverse strand relative to the reference. A file that mixes both strands is refused: more than 90% of the informative SNPs must agree on one, in the whole file and on every chromosome that has at least 50 of them. The mitochondrion is not checked.
 4.  **Automatic Liftover**: If the detected input build differs from the requested output assembly (e.g., input is hg19, output is GRCh38), the tool automatically downloads UCSC chain files and lifts coordinates over.
 5.  **Standardization & Harmonization**:
     *   **Allele Polarization**: Swaps REF/ALT alleles to match the provided reference genome.
