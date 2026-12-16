@@ -20,20 +20,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # MacOS ARM (Apple Silicon) - GH Actions uses M1
-          - os: macos-14
-            target: aarch64-apple-darwin
-            artifact_name: convert_genome
-            asset_name: convert_genome-macos-arm64
-            cpu: apple-m1
-
-          # MacOS Intel - use macos-15-intel which runs on Intel hardware
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            artifact_name: convert_genome
-            asset_name: convert_genome-macos-intel
-            cpu: x86-64-v3
-
           # Linux x86_64 (ubuntu-22.04 for wider glibc compatibility)
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -47,6 +33,20 @@ jobs:
             artifact_name: convert_genome
             asset_name: convert_genome-linux-arm64
             cpu: neoverse-n1
+
+          # MacOS ARM (Apple Silicon) - GH Actions uses M1
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact_name: convert_genome
+            asset_name: convert_genome-macos-arm64
+            cpu: apple-m1
+
+          # MacOS Intel - use macos-15-intel which runs on Intel hardware
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact_name: convert_genome
+            asset_name: convert_genome-macos-intel
+            cpu: x86-64-v3
 
           # Windows x86_64
           - os: windows-latest

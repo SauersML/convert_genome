@@ -718,7 +718,8 @@ fn overlaps(spans: &[(u64, u64)], start: u64, end: u64) -> bool {
 /// The genotype of the gVCF blocks that together cover `start..=end`, all reference calls.
 fn block_genotype(blocks: &[(u64, u64, String)], start: u64, end: u64) -> Option<&str> {
     let mut next = blocks.partition_point(|block| block.0 <= start);
-    let (_, mut covered, genotype) = blocks.get(next.checked_sub(1)?)?;
+    let (_, covered, genotype) = blocks.get(next.checked_sub(1)?)?;
+    let mut covered = *covered;
     while covered < end {
         let block = blocks.get(next).filter(|block| block.0 == covered + 1)?;
         covered = block.1;
@@ -760,8 +761,8 @@ pub fn fill_absent_panel_records(
             }
             let hom_ref = block.unwrap_or("0/0");
             let is_reference = || {
-                let mut bases = (pos..).zip(site.ref_allele.to_ascii_uppercase().chars());
-                bases.all(|(at, base)| {
+                let bases = site.ref_allele.to_ascii_uppercase();
+                (pos..).zip(bases.chars()).all(|(at, base)| {
                     reference.is_some_and(|r| r.base(&claims.output_name, at).ok() == Some(base))
                 })
             };
