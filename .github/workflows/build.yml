@@ -34,8 +34,8 @@ jobs:
             asset_name: convert_genome-linux-arm64
             cpu: neoverse-n1
 
-          # MacOS ARM (Apple Silicon) - GH Actions uses M1
-          - os: macos-14
+          # MacOS ARM (Apple Silicon)
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact_name: convert_genome
             asset_name: convert_genome-macos-arm64
