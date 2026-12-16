@@ -555,6 +555,8 @@ fn visit_records(
 pub struct VariantFileSource {
     records: SortedRecordIter,
     pub undescribed: Undescribed,
+    /// Whether there are gVCF blocks among the records.
+    pub has_blocks: bool,
     /// Malformed records met while reading, handed to the summary with the first record.
     parse_errors: usize,
 }
@@ -570,6 +572,7 @@ impl VariantFileSource {
         let header = file.header.clone();
         let mut sorter = RecordExternalSorter::new(header.clone(), format, order);
         let mut undescribed = Undescribed::default();
+        let mut has_blocks = false;
 
         let max_records = get_max_records_limit();
         let mut records_read = 0;
@@ -581,6 +584,7 @@ impl VariantFileSource {
                 return Ok(false);
             }
             undescribed.add_from(&record, &header);
+            has_blocks |= crate::panel_apply::block_end(&record).is_some();
             sorter.push(record)?;
             records_read += 1;
             Ok(true)
@@ -590,6 +594,7 @@ impl VariantFileSource {
         Ok(Self {
             records,
             undescribed,
+            has_blocks,
             parse_errors,
         })
     }

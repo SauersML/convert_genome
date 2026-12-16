@@ -560,7 +560,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         }
     }
 
-    let input_qc = input_header
+    let mut input_qc = input_header
         .as_ref()
         .map(crate::panel_apply::InputQcMeta::from_header)
         .unwrap_or_default();
@@ -588,6 +588,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         if let Some(input_header) = &mut input_header {
             describe(input_header, &source.undescribed);
         }
+        input_qc.has_blocks = source.has_blocks;
         Box::new(source)
     };
 
@@ -818,18 +819,19 @@ fn transform_record(
         set_genotypes_missing(&mut record);
     }
 
-    if ctx.input_qc.absent_hom_ref
-        && let Some(panel_cell) = ctx.panel
-    {
+    if let Some(panel) = ctx.panel {
         let chrom = record.reference_sequence_name().to_string();
         let output_name = ctx
             .reference
             .and_then(|r| r.resolve_contig_name(&chrom))
             .map(str::to_string)
             .unwrap_or(chrom);
-        if crate::panel_apply::take_block_record(&record, &mut panel_cell.lock(), &output_name) {
-            return None;
-        }
+        record = crate::panel_apply::read_gvcf_record(
+            record,
+            &mut panel.lock(),
+            ctx.header,
+            &output_name,
+        )?;
     }
 
     let mut final_record = if ctx.config.standardize {
@@ -1031,16 +1033,22 @@ where
         }
     }
 
-    if ctx.input_qc.absent_hom_ref {
-        if let (Some(panel_cell), Some(sorter)) = (ctx.panel, sorter.as_mut()) {
-            let mut panel = panel_cell.lock();
-            crate::panel_apply::fill_absent_panel_records(&mut panel, |record| {
-                summary.record_emission(true);
-                sorter
-                    .push(record)
-                    .context("failed to spill filled panel records")
-            })?;
-        }
+    if ctx.input_qc.covers_absent_sites()
+        && let (Some(panel), Some(sorter)) = (ctx.panel, sorter.as_mut())
+    {
+        let (absent_hom_ref, reference) = (ctx.input_qc.absent_hom_ref, ctx.reference);
+        let fill = |record| {
+            summary.record_emission(true);
+            sorter
+                .push(record)
+                .context("failed to spill filled panel records")
+        };
+        crate::panel_apply::fill_absent_panel_records(
+            &mut panel.lock(),
+            absent_hom_ref,
+            reference,
+            fill,
+        )?;
     }
 
     if let Some(sorter) = sorter {
