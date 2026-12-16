@@ -45,7 +45,7 @@ jobs:
         run: cargo test --all-features
 
       - name: Property tests (release)
-        run: cargo test --release
+        run: cargo test --release --test proptest
 
       - name: Benchmarks
         run: cargo bench --no-fail-fast
