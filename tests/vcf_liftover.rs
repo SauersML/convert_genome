@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use assert_fs::{TempDir, prelude::*};
 use convert_genome::conversion::ConversionConfig;
+use convert_genome::input::InputFormat;
 use convert_genome::liftover::ChainRegistry;
 use convert_genome::reference::ReferenceGenome;
 use convert_genome::{OutputFormat, convert_dtc_file};
@@ -132,6 +133,52 @@ fn find_record_by_id(data: &str, id: &str) -> Option<(String, u64)> {
         }
     }
     None
+}
+
+/// GRCh37 reads the rare allele of factor V Leiden (rs6025) and GRCh38 the common one, so lifting
+/// swaps REF and ALT. The genotype has to change with them.
+#[test]
+#[serial]
+fn a_call_keeps_its_bases_where_the_builds_read_different_ones() -> Result<()> {
+    const HEADER: &str = "##fileformat=VCFv4.2
+##contig=<ID=chr1,length=249250621>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+";
+    let temp = TempDir::new()?;
+    let (hg19, hg38) = ensure_reference_paths()?;
+    let old_base = ReferenceGenome::open(&hg19, None)?.base("chr1", 169_519_049)?;
+    let new_base = ReferenceGenome::open(&hg38, None)?.base("chr1", 169_549_811)?;
+    assert_eq!((old_base, new_base), ('T', 'C'));
+
+    let vcf = temp.child("input.vcf").path().to_path_buf();
+    let bcf = temp.child("input.bcf").path().to_path_buf();
+    let output = temp.child("output.vcf").path().to_path_buf();
+    for (genotype, lifted) in [("0/0", "1/1"), ("0/1", "1/0"), ("1/1", "0/0")] {
+        let record = format!("chr1\t169519049\trs6025\tT\tC\t.\tPASS\t.\tGT\t{genotype}\n");
+        std::fs::write(&vcf, format!("{HEADER}{record}"))?;
+        let mut config = base_config(vcf.clone(), hg19.clone(), bcf.clone());
+        config.assembly = "GRCh37".into();
+        config.input_build = Some("GRCh37".into());
+        config.output_format = OutputFormat::Bcf;
+        convert_dtc_file(config)?;
+
+        for (input, format) in [(&vcf, InputFormat::Vcf), (&bcf, InputFormat::Bcf)] {
+            let mut config = base_config(input.clone(), hg38.clone(), output.clone());
+            config.input_format = format;
+            config.input_build = Some("GRCh37".into());
+            convert_dtc_file(config)?;
+            let written = std::fs::read_to_string(&output)?;
+            let rows = written.lines().filter(|line| !line.starts_with('#'));
+            let row: Vec<&str> = rows.flat_map(|line| line.split('\t')).collect();
+            assert_eq!(
+                (row[1], row[3], row[4], row[9]),
+                ("169549811", "C", "T", lifted),
+                "{format:?} {genotype}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
