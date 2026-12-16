@@ -1215,8 +1215,10 @@ fn an_empty_list_does_not_speak_for_a_call_without_a_read() -> Result<()> {
             format!("1\t{pos}\t.\tA\tG,T\t.\t.\t.\tGT:DP:DS:GP\t0/0:0:{fields}\n")
         })
         .collect();
+    // noodles cannot write a BCF list that is a single missing value.
+    let in_full = body.replace(":.:", ":.,.:").replace(":.\n", ":.,.,.,.,.,.\n");
+    let bcf = as_bcf(&write_sample_vcf(&temp, meta, &in_full)?)?;
     let vcf = write_sample_vcf(&temp, meta, &body)?;
-    let bcf = as_bcf(&vcf)?;
     for (input, format) in [(vcf, InputFormat::Vcf), (bcf, InputFormat::Bcf)] {
         let out = temp.child("out.vcf").path().to_path_buf();
         let mut config = base_config(input, reference.clone(), out.clone());

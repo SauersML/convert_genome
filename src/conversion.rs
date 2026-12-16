@@ -1307,12 +1307,9 @@ pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) -> bool {
             }
             _ => false,
         };
-        let has_no_reads = matches!(field(depth), Some(Value::Integer(0)));
+        let has_no_reads = field(depth).is_some_and(is_zero);
         let is_imputed = [dosage, probabilities].map(field).into_iter().flatten().any(has_a_value);
-        let is_all_zero = matches!(
-            field(probabilities),
-            Some(Value::Array(Array::Float(values))) if !values.is_empty() && values.iter().all(|value| *value == Some(0.0))
-        );
+        let is_all_zero = field(probabilities).is_some_and(is_zero);
         is_reference && (is_all_zero || (has_no_reads && !is_imputed))
     };
     let is_affected = {
@@ -1325,14 +1322,35 @@ pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) -> bool {
     is_affected
 }
 
-/// Whether a field has at least one value: a list such as `.,.` has none.
-fn has_a_value(field: &Value) -> bool {
+/// The numbers in a field, whose type is what the header says. It is text if the header does not
+/// declare the field.
+fn numbers(field: &Value) -> Vec<Option<f32>> {
+    let from_text = |text: &str| text.parse::<f32>().ok();
     match field {
-        Value::Array(Array::Float(values)) => values.iter().any(Option::is_some),
-        Value::Array(Array::Integer(values)) => values.iter().any(Option::is_some),
-        Value::String(text) => text.chars().any(|c| !matches!(c, '.' | ',')),
-        _ => true,
+        Value::Integer(number) => vec![Some(*number as f32)],
+        Value::Float(number) => vec![Some(*number)],
+        Value::Character(text) => vec![from_text(&text.to_string())],
+        Value::String(text) => text.split(',').map(from_text).collect(),
+        Value::Array(Array::Integer(values)) => {
+            values.iter().map(|value| value.map(|number| number as f32)).collect()
+        }
+        Value::Array(Array::Float(values)) => values.clone(),
+        Value::Array(Array::String(values)) => {
+            values.iter().map(|value| value.as_deref().and_then(from_text)).collect()
+        }
+        _ => Vec::new(),
     }
+}
+
+/// Whether a field is 0, or a list of only zeros.
+pub(crate) fn is_zero(field: &Value) -> bool {
+    let numbers = numbers(field);
+    !numbers.is_empty() && numbers.iter().all(|number| *number == Some(0.0))
+}
+
+/// Whether a field has at least one number: a list such as `.,.` has none.
+fn has_a_value(field: &Value) -> bool {
+    numbers(field).iter().any(Option::is_some)
 }
 
 /// `genotype` with `.` for every allele.
@@ -1666,7 +1684,12 @@ pub fn standardize_record(
         None => return Ok(None), // Invalid position
     };
 
+    // INFO is about the input's alleles, except for the mark of a record that lifting added.
+    let mark = record.info().get(REFCHANGED_KEY);
+    let mark = mark.map(|value| (REFCHANGED_KEY.to_string(), value.cloned()));
+
     let mut builder = RecordBuf::builder()
+        .set_info(mark.into_iter().collect())
         .set_reference_sequence_name(canonical_name)
         .set_variant_start(pos_val)
         .set_ids(ids)
@@ -1912,6 +1935,30 @@ mod tests {
     use crate::dtc::parse_genotype;
     use crate::inference::StrandMatches;
     use assert_fs::prelude::*;
+
+    #[test]
+    fn a_number_is_read_in_every_type_that_a_header_can_give_it() {
+        let every_type = |number: Option<i32>| {
+            let float = number.map(|number| number as f32);
+            let text = number.map_or(".".to_string(), |number| number.to_string());
+            let mut fields = vec![
+                Value::Character(text.chars().next().unwrap()),
+                Value::String(text.clone()),
+                Value::String(format!("{text},{text}")),
+                Value::Array(Array::Integer(vec![number; 2])),
+                Value::Array(Array::Float(vec![float; 2])),
+                Value::Array(Array::String(vec![number.map(|_| text); 2])),
+            ];
+            fields.extend(number.map(Value::Integer));
+            fields.extend(float.map(Value::Float));
+            fields
+        };
+        for (number, expected) in [(Some(0), (true, true)), (Some(7), (false, true)), (None, (false, false))] {
+            for field in every_type(number) {
+                assert_eq!((is_zero(&field), has_a_value(&field)), expected, "{field:?}");
+            }
+        }
+    }
 
     #[test]
     fn genotype_parsing() {
