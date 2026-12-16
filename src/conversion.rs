@@ -1,5 +1,5 @@
 use crate::cli::Sex;
-use crate::reference::{ParBoundaries, RCRS_LENGTH, canonical_key};
+use crate::reference::{ParBoundaries, RCRS_LENGTH, UCSC_HG19_CHRM_LENGTH, canonical_key};
 use std::{fs, io, path::PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -477,14 +477,16 @@ fn settle_strand(
     }
 }
 
-/// Whether the input's mitochondrial positions are on the revised Cambridge sequence whatever it
-/// calls the contig: always for arrays (no header), by contig length for a VCF.
-fn mitochondrion_is_rcrs(input_header: Option<&vcf::Header>) -> bool {
-    input_header.is_none_or(|header| {
-        header.contigs().iter().any(|(name, contig)| {
-            canonical_key(name) == "MT" && contig.length().map(|n| n as u64) == Some(RCRS_LENGTH)
-        })
-    })
+/// The length of the mitochondrial sequence that the input is numbered on, if anything but the
+/// contig's name tells it. Arrays (no header) and GRCh38 use the revised Cambridge sequence.
+fn mitochondrion_length(input_header: Option<&vcf::Header>, source_build: &str) -> Option<u64> {
+    let header = match input_header {
+        Some(header) if canonical_build(source_build) != Some("GRCh38") => header,
+        _ => return Some(RCRS_LENGTH),
+    };
+    let mut contigs = header.contigs().iter();
+    let (_, contig) = contigs.find(|(name, _)| canonical_key(name) == "MT")?;
+    contig.length().map(|length| length as u64)
 }
 
 /// Convert the provided input file into VCF, BCF, or PLINK.
@@ -593,7 +595,12 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
     };
 
     let header = build_header(&config, reference.as_ref(), input_header.as_ref())?;
-    let needs_sort = liftover_chain.is_some() || config.standardize || config.panel.is_some();
+    let is_lifted = liftover_chain.is_some();
+    let needs_sort = is_lifted || config.standardize || config.panel.is_some();
+    let source_build = build_detection
+        .as_ref()
+        .map_or(&config.assembly, |d| &d.detected_build);
+    let mitochondrion_length = mitochondrion_length(input_header.as_ref(), source_build);
 
     if let Some(chain) = liftover_chain {
         tracing::info!("Applying liftover adapter...");
@@ -604,12 +611,14 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
             source,
             chain,
             target_reference,
-            mitochondrion_is_rcrs(input_header.as_ref()),
+            mitochondrion_length == Some(RCRS_LENGTH),
         ));
     }
 
     let mut summary = crate::ConversionSummary::default();
     let ctx = ProcessingContext {
+        mitochondrion_length,
+        is_lifted,
         reference: reference.as_ref(),
         header: &header,
         config: &config,
@@ -801,8 +810,28 @@ struct ProcessingContext<'a> {
     config: &'a ConversionConfig,
     panel: Option<&'a parking_lot::Mutex<crate::panel::PaddedPanel>>,
     needs_sort: bool,
+    is_lifted: bool,
+    mitochondrion_length: Option<u64>,
     /// What the input's own header says about it (strand prior, completeness).
     input_qc: crate::panel_apply::InputQcMeta,
+}
+
+impl ProcessingContext<'_> {
+    /// Whether the record is on the other mitochondrial sequence than the reference: hg19 calls an
+    /// older one `chrM`, with other bases at the same positions. `MT` is the revised one.
+    fn is_on_another_mitochondrion(&self, record: &RecordBuf) -> bool {
+        let name = record.reference_sequence_name();
+        if self.is_lifted || canonical_key(name) != "MT" {
+            return false;
+        }
+        let by_name = (!name.ends_with(['M', 'm'])).then_some(RCRS_LENGTH);
+        let known = self.reference.and_then(|reference| reference.contig(name));
+        known
+            .map(|contig| contig.length)
+            .filter(|length| [RCRS_LENGTH, UCSC_HG19_CHRM_LENGTH].contains(length))
+            .zip(self.mitochondrion_length.or(by_name))
+            .is_some_and(|(reference, input)| reference != input)
+    }
 }
 
 /// Apply standardize + panel harmonization + normalize to a single record.
@@ -817,6 +846,11 @@ fn transform_record(
     // First, because a gVCF block passes its genotype on to the panel sites inside it.
     if ctx.config.set_failed_calls_missing && failed_filters(&record).next().is_some() {
         set_genotypes_missing(&mut record);
+    }
+
+    if (ctx.config.standardize || ctx.panel.is_some()) && ctx.is_on_another_mitochondrion(&record) {
+        summary.reference_failures += 1;
+        return None;
     }
 
     if let Some(panel) = ctx.panel {

@@ -51,7 +51,7 @@ The conversion pipeline uses a specific logic flow to ensure coordinates are cor
 4.  **Liftover Execution**:
     *   Required chain files (e.g., `hg19ToHg38.over.chain.gz`) are automatically downloaded from UCSC to a local cache.
     *   Coordinates are remapped. Records on inverted segments are reverse-complemented, and indels there are re-anchored and left-aligned.
-    *   Mitochondrial positions on the revised Cambridge sequence (`MT`, and every DTC export) are the same in both builds and pass through unchanged.
+    *   Mitochondrial positions on the revised Cambridge sequence (`MT`, and every DTC export) are the same in both builds and pass through unchanged. UCSC's hg19 calls an older sequence `chrM`, with other bases at the same positions. With `--standardize` or `--panel`, calls on the one are dropped if the reference has the other.
     *   **Fail-Closed Behavior**: Variants that map to multiple locations (ambiguous), do not map at all, or "straddle" chain boundaries (split indels) are discarded, and so are indels where the two builds differ in length, because the new build may already have the inserted or deleted bases. This is done to preserve data integrity. If no chain file can be loaded for the pair of builds, the run fails.
 
 ### Sex Inference & Ploidy

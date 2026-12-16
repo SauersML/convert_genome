@@ -2,11 +2,12 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use assert_fs::{TempDir, prelude::*};
+use convert_genome::cli::Sex;
 use convert_genome::conversion::ConversionConfig;
 use convert_genome::input::InputFormat;
 use convert_genome::liftover::ChainRegistry;
 use convert_genome::reference::ReferenceGenome;
-use convert_genome::{OutputFormat, convert_dtc_file};
+use convert_genome::{ConversionSummary, OutputFormat, convert_dtc_file};
 use serial_test::serial;
 
 fn ensure_reference_paths() -> Result<(PathBuf, PathBuf)> {
@@ -262,5 +263,86 @@ fn vcf_build_detection_skips_liftover_when_matching() -> Result<()> {
     assert_eq!(actual_chrom, chrom);
     assert_eq!(actual_pos, first_pos);
 
+    Ok(())
+}
+
+/// Convert `records`, with `meta` in their header, against a genome that reads A except for
+/// `other`: position, alleles and genotype of each row, and the summary.
+fn convert_against(
+    contig: (&str, usize),
+    other: Option<(usize, char)>,
+    meta: &str,
+    records: &str,
+    change: impl FnOnce(&mut ConversionConfig),
+) -> Result<(Vec<String>, ConversionSummary)> {
+    let temp = TempDir::new()?;
+    let (name, length) = contig;
+    let mut genome = "A".repeat(length);
+    if let Some((position, base)) = other {
+        genome.replace_range(position - 1..position, &base.to_string());
+    }
+    let reference = temp.child("ref.fa");
+    reference.write_str(&format!(">{name}\n{genome}\n"))?;
+    let input = temp.child("input.vcf");
+    let columns = "#CHROM POS ID REF ALT QUAL FILTER INFO FORMAT S1";
+    let text = format!("{columns}\n{records}\n").replace(' ', "\t");
+    input.write_str(&format!("##fileformat=VCFv4.2\n{meta}{text}"))?;
+
+    let output = temp.child("output.vcf").path().to_path_buf();
+    let mut config = base_config(
+        input.path().to_path_buf(),
+        reference.path().to_path_buf(),
+        output.clone(),
+    );
+    config.standardize = true;
+    config.sex = Some(Sex::Female);
+    change(&mut config);
+    let summary = convert_dtc_file(config)?;
+    let rows = std::fs::read_to_string(&output)?
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+        .map(|row| format!("{} {}>{} {}", row[1], row[3], row[4], row[9]))
+        .collect();
+    Ok((rows, summary))
+}
+
+/// UCSC's hg19 has an older mitochondrial sequence of 16,571 bases, with other bases at the same
+/// positions than the 16,569 that everyone else numbers on.
+#[test]
+fn a_mitochondrial_call_is_not_compared_with_the_other_sequence() -> Result<()> {
+    let (hg19, revised) = (("chrM", 16_571), ("MT", 16_569));
+    let old = "##contig=<ID=chrM,length=16571>\n";
+    let new = "##contig=<ID=chrM,length=16569>\n";
+    for (reference, meta, contig, kept) in [
+        (hg19, "", "MT", None),
+        (hg19, "##contig=<ID=MT,length=16569>\n", "MT", None),
+        (hg19, new, "chrM", None),
+        (hg19, old, "chrM", Some("8860 G>A 0/0")),
+        (revised, "", "MT", Some("8860 G>A 0/0")),
+        (revised, new, "chrM", Some("8860 G>A 0/0")),
+        (revised, old, "chrM", None),
+    ] {
+        let record = format!("{contig} 8860 . A G . PASS . GT 1/1");
+        let (rows, summary) =
+            convert_against(reference, Some((8860, 'G')), meta, &record, |config| {
+                config.assembly = "GRCh37".into();
+                config.input_build = Some("GRCh37".into());
+            })?;
+        assert_eq!(rows, Vec::from_iter(kept), "{reference:?} {meta}{record}");
+        assert_eq!(summary.reference_failures, usize::from(kept.is_none()));
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn grch38s_chrm_keeps_its_positions_without_a_contig_length() -> Result<()> {
+    let record = "chrM 1000 . A G . PASS . GT 1/1";
+    let (rows, _) = convert_against(("MT", 16_569), None, "", record, |config| {
+        config.assembly = "GRCh37".into();
+        config.input_build = Some("GRCh38".into());
+    })?;
+    assert_eq!(rows, ["1000 A>G 1/1"]);
     Ok(())
 }
