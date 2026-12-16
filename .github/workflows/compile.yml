@@ -20,6 +20,7 @@ jobs:
       - run: |
           rustup toolchain install nightly --profile minimal
           rustup default nightly
+          sudo apt-get install -qq -y bcftools > /dev/null
           export CARGO_TARGET_DIR=$PWD/../shared-target
           git worktree add -q ../before 67d1978
           (cd ../before && cargo build -q --bin convert_genome)

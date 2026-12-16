@@ -147,10 +147,14 @@ panels = {
     "panel_rare.vcf": put("panel_rare.vcf", panel_text(short, counts=False)),
 }
 one_sample = put("panel_one.vcf", panel_text(str, samples=("P1",)))
-subprocess.run([OLD, one_sample, path("panel.bcf"), "--format", "bcf", "--input-build", "GRCh38", "--sex", "female", "--min-emitted-variants", "0"], check=True, capture_output=True)
-panels["panel.bcf"] = path("panel.bcf")
-subprocess.run([OLD, vcfs["prior.vcf"], path("prior.bcf"), "--format", "bcf", "--input-build", "GRCh38", "--sex", "female", "--min-emitted-variants", "0"], check=True, capture_output=True)
-vcfs["prior.bcf"] = path("prior.bcf")
+for group, name, source in ((panels, "panel.bcf", one_sample), (vcfs, "prior.bcf", vcfs["prior.vcf"])):
+    for command in ([OLD, source, path(name), "--format", "bcf", "--reference", REF, "--input-build", "GRCh38", "--sex", "female", "--min-emitted-variants", "0", "--max-parse-error-ratio", "1"],
+                    ["bcftools", "view", "-Ob", "-o", path(name), source]):
+        done = subprocess.run(command, capture_output=True, text=True)
+        if done.returncode == 0:
+            group[name] = path(name)
+            break
+        print("could not make", name, "with", os.path.basename(command[0]), (done.stdout + done.stderr)[-1500:])
 
 # ---- cases
 COMMON = ["--reference", REF, "--input-build", "GRCh38"]
@@ -220,7 +224,7 @@ for label, args in cases:
         if isinstance(old.get(key), bytes): distinct.add(hashlib.sha256(old[key]).digest()); tally["files compared"] += 1
     report = next((v for k, v in old.items() if k.endswith("_report.json")), None)
     if report:
-        for k, v in json.loads(report.replace(b"NaN", b"null")).get("statistics", {}).items(): records[k] += v
+        for k, v in json.loads(report.replace(b"NaN", b"null")).get("statistics", {}).items(): records[k] += v if isinstance(v, (int, float)) else 0
         for k, v in (json.loads(report).get("panel_qc") or {}).items(): records["panel " + k] += v if isinstance(v, int) and not isinstance(v, bool) else 0
 print(len(cases), "cases;", dict(tally), ";", len(distinct), "different files among them")
 print("old build's counters, summed:", dict(records))
