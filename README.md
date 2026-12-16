@@ -88,7 +88,7 @@ For preparing data for imputation (e.g., Beagle), strand ambiguity is a major is
 
 ### BCF (Binary Call Format)
 *   **Version**: 2.2.
-*   **Behavior**: Functionally identical to VCF but highly compressed and indexed. Recommended for large-scale pipelines.
+*   **Behavior**: The same records as VCF, compressed. No index is written.
 
 ### PLINK 1.9 (Binary)
 Produces a file trio using the output filename as a prefix:

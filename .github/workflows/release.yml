@@ -101,10 +101,6 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Remove local cargo config
-        shell: bash
-        run: rm -f .cargo/config.toml
-
       - name: Build
         shell: bash
         env:
