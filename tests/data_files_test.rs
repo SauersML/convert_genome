@@ -132,7 +132,10 @@ fn parts_and_mixed_strands_of_real_files_still_show_their_build() -> Result<()> 
         let two_chromosomes = part(&["21", "22"], 1);
         let mut cases = vec![
             ("chromosomes 21 and 22".to_string(), two_chromosomes.clone()),
-            ("100 rows".to_string(), part(&["22"], part(&["22"], 1).len() / 100)),
+            (
+                "100 rows".to_string(),
+                part(&["22"], part(&["22"], 1).len() / 100),
+            ),
         ];
         let sex_chromosomes = part(&["X", "Y", "MT"], 1);
         if !sex_chromosomes.is_empty() {
@@ -149,7 +152,10 @@ fn parts_and_mixed_strands_of_real_files_still_show_their_build() -> Result<()> 
             let confidence = detection.build_confidence();
             println!("file {number}, {name}: {confidence:.3} {detection:?}");
             assert_eq!(detection.detected_build, "GRCh37", "file {number}, {name}");
-            assert!(confidence > DEFAULT_MIN_BUILD_CONFIDENCE, "file {number}, {name}");
+            assert!(
+                confidence > DEFAULT_MIN_BUILD_CONFIDENCE,
+                "file {number}, {name}"
+            );
         }
 
         let mitochondrial = detect_build_from_dtc(&part(&["MT"], 1)).unwrap_err();

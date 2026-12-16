@@ -190,6 +190,23 @@ fn converts_to_vcf_and_bcf() -> Result<()> {
 }
 
 #[test]
+fn calls_whose_id_joins_two_names_are_kept() -> Result<()> {
+    let temp = TempDir::new()?;
+    let reference = write_reference(&temp)?;
+    let input = write_dtc(&temp, "rs1;SNP1-2\t1\t2\tCT\nrs3,SNP1-3\t1\t3\tAG\n")?;
+    let output = temp.child("out.vcf").path().to_path_buf();
+    let mut config = base_config(input, reference, output.clone());
+    config.input_build = Some("GRCh38".into());
+    let summary = convert_dtc_file(config)?;
+    assert_eq!((summary.parse_errors, summary.emitted_records), (0, 2));
+    let written = fs::read_to_string(output)?;
+    let rows = written.lines().filter(|line| !line.starts_with('#'));
+    let ids: Vec<_> = rows.map(|row| row.split('\t').nth(2).unwrap()).collect();
+    assert_eq!(ids, ["rs1;SNP1-2", "rs3,SNP1-3"]);
+    Ok(())
+}
+
+#[test]
 fn plink_output_keeps_homozygous_reference_calls_unless_only_variants_are_wanted() -> Result<()> {
     let temp = TempDir::new()?;
     // chr1 reads ACGT: a homozygous reference call, a heterozygote and a missing call.
@@ -217,6 +234,31 @@ fn plink_output_keeps_homozygous_reference_calls_unless_only_variants_are_wanted
     let (bim, bed) = convert("variants", false)?;
     assert_eq!(bim, ["rs2 0 2 C T"]);
     assert_eq!(bed, [0b10]);
+    Ok(())
+}
+
+#[test]
+fn plink_output_keeps_the_dots_of_its_name() -> Result<()> {
+    let temp = TempDir::new()?;
+    let reference = write_reference(&temp)?;
+    let input = write_dtc(&temp, "rs1\t1\t2\tCT\n")?;
+    let folder = temp.child("run.v1.0").path().to_path_buf();
+    fs::create_dir(&folder)?;
+    for name in ["genotypes", "family.sample1", "family.sample2", "named.bed"] {
+        let mut config = base_config(input.clone(), reference.clone(), folder.join(name));
+        config.input_build = Some("GRCh38".into());
+        config.output_format = OutputFormat::Plink;
+        convert_dtc_file(config)?;
+    }
+    let mut written: Vec<_> = fs::read_dir(&folder)?
+        .map(|entry| Ok(entry?.file_name().into_string().unwrap()))
+        .collect::<Result<_>>()?;
+    written.sort();
+    let expected: Vec<_> = ["family.sample1", "family.sample2", "genotypes", "named"]
+        .iter()
+        .flat_map(|name| [".bed", ".bim", ".fam", "_report.json"].map(|end| format!("{name}{end}")))
+        .collect();
+    assert_eq!(written, expected);
     Ok(())
 }
 
@@ -331,15 +373,15 @@ fn bcf_input_reads_like_the_same_vcf_bgzipped_or_uncompressed() -> Result<()> {
 #[test]
 fn malformed_variant_id_is_skipped_not_crash() -> Result<()> {
     // Regression test for the "failed to spill sorted records / invalid ID"
-    // crash: a DTC record whose ID contains a ';' (forbidden in the VCF ID
+    // crash: a DTC record whose ID contains a space (forbidden in the VCF ID
     // field) used to survive parsing and abort the entire conversion deep in
     // the external-sort spill writer with a bare, unactionable "invalid ID".
     // It must now be rejected at parse time and skipped with a counted parse
     // error, so the surrounding good records still convert cleanly.
     let temp = TempDir::new()?;
     let reference = write_reference(&temp)?;
-    // rs2 carries an ID with a ';' -> must be skipped; rs1 and rs3 are good.
-    let input = write_dtc(&temp, "rs1\t1\t2\tCC\nrs2;bad\t1\t3\tAG\nrs3\t2\t4\tTT\n")?;
+    // rs2 carries an ID with a space -> must be skipped; rs1 and rs3 are good.
+    let input = write_dtc(&temp, "rs1,1,2,CC\nrs2 bad,1,3,AG\nrs3,2,4,TT\n")?;
 
     let vcf_path = temp.child("malformed_id.vcf");
     let config = base_config(input, reference, vcf_path.path().to_path_buf());
@@ -353,7 +395,7 @@ fn malformed_variant_id_is_skipped_not_crash() -> Result<()> {
     let vcf_data = fs::read_to_string(vcf_path.path())?;
     assert!(vcf_data.contains("#CHROM\tPOS"));
     // The forbidden ID never reaches the output.
-    assert!(!vcf_data.contains("rs2;bad"));
+    assert!(!vcf_data.contains("rs2"));
 
     Ok(())
 }
@@ -361,16 +403,16 @@ fn malformed_variant_id_is_skipped_not_crash() -> Result<()> {
 #[test]
 fn genomestudio_malformed_snp_name_is_skipped_not_crash() -> Result<()> {
     // Same robustness guarantee as the DTC case, for Illumina GenomeStudio
-    // Final Reports: a row whose SNP Name carries a ';' (forbidden in the VCF
+    // Final Reports: a row whose SNP Name carries a space (forbidden in the VCF
     // ID field) must be skipped with a counted parse error rather than aborting
     // the whole conversion in the serializer. Declaring input_build == target
     // keeps this fast (no liftover/network path).
     let temp = TempDir::new()?;
     let reference = write_reference(&temp)?;
-    // rs1 (chr1:2 ref C) and rs3 (chr2:4 ref T) are good; rs2;bad is rejected.
+    // rs1 (chr1:2 ref C) and rs3 (chr2:4 ref T) are good; "rs2 bad" is rejected.
     let input = write_genomestudio(
         &temp,
-        "S1,rs1,1,2,C,C\nS1,rs2;bad,1,3,A,G\nS1,rs3,2,4,T,T\n",
+        "S1,rs1,1,2,C,C\nS1,rs2 bad,1,3,A,G\nS1,rs3,2,4,T,T\n",
     )?;
 
     let vcf_path = temp.child("gs_malformed_id.vcf");
@@ -384,7 +426,7 @@ fn genomestudio_malformed_snp_name_is_skipped_not_crash() -> Result<()> {
     assert_eq!(summary.parse_errors, 1);
 
     let vcf_data = fs::read_to_string(vcf_path.path())?;
-    assert!(!vcf_data.contains("rs2;bad"));
+    assert!(!vcf_data.contains("rs2"));
 
     Ok(())
 }
@@ -1112,7 +1154,11 @@ fn dtc_strand_is_judged_on_the_whole_file() -> Result<()> {
     let rows = vcf_rows(&reverse)?;
     assert_eq!(rows.len(), 100);
     for row in rows {
-        let (alt, genotype) = if row[1] == "50" { ("C", "0/1") } else { (".", "0/0") };
+        let (alt, genotype) = if row[1] == "50" {
+            ("C", "0/1")
+        } else {
+            (".", "0/0")
+        };
         assert_eq!((row[3].as_str(), row[4].as_str()), ("A", alt), "{}", row[1]);
         assert_eq!(row[9], genotype, "{}", row[1]);
     }

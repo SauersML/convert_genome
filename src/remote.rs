@@ -287,9 +287,8 @@ mod tests {
     #[test]
     fn a_missing_file_is_reported_at_once() {
         // The server answers once, so a second attempt would report a refused connection.
-        let url = serve(&[
-            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        ]);
+        let url =
+            serve(&["HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"]);
         let error = format!("{:#}", fetch_remote_resource(&url).err().unwrap());
         assert!(error.contains("404"), "unexpected: {error}");
     }

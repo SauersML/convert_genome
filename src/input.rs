@@ -361,20 +361,21 @@ impl DtcSource {
 
         let alternate_bases = AlternateBases::from(formatted_alts);
 
-        let genotype_string =
-            match format_genotype(&normalized_alleles, reference_base, &alt_bases) {
-                Ok(s) => s,
-                Err(e) => {
-                    summary.invalid_genotypes += 1;
-                    tracing::warn!("genotype formatting failed: {}", e);
-                    return None;
-                }
-            };
+        let genotype_string = match format_genotype(&normalized_alleles, reference_base, &alt_bases)
+        {
+            Ok(s) => s,
+            Err(e) => {
+                summary.invalid_genotypes += 1;
+                tracing::warn!("genotype formatting failed: {}", e);
+                return None;
+            }
+        };
 
         // Build RecordBuf with IDs
-        let ids = record.id.as_ref().map(|id| {
-            [id.clone()]
-                .into_iter()
+        let ids = record.id.as_deref().map(|ids| {
+            ids.split(';')
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
                 .collect::<noodles::vcf::variant::record_buf::Ids>()
         });
 
@@ -519,10 +520,7 @@ impl VariantFile {
     ///
     /// A malformed record is skipped; the number of those is returned. A failing read, such as a
     /// truncated file, is an error, because the records after it are lost.
-    pub fn for_each(
-        self,
-        visit: impl FnMut(RecordBuf) -> io::Result<bool>,
-    ) -> io::Result<usize> {
+    pub fn for_each(self, visit: impl FnMut(RecordBuf) -> io::Result<bool>) -> io::Result<usize> {
         let Self { header, mut reader } = self;
         match &mut reader {
             VariantFileReader::Vcf(reader) => visit_records(reader.record_bufs(&header), visit),

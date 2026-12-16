@@ -163,7 +163,14 @@ fn a_filter_missing_from_the_header_gets_a_line_there() -> Result<()> {
 
     // The last input is GRCh37. The run names the filter that it described.
     let run = Command::new(env!("CARGO_BIN_EXE_convert_genome"))
-        .args(["--format", "bcf", "--input-build", "GRCh37", "--sex", "female"])
+        .args([
+            "--format",
+            "bcf",
+            "--input-build",
+            "GRCh37",
+            "--sex",
+            "female",
+        ])
         .args(["--min-emitted-variants", "0"])
         .args([&input, &bcf_output])
         .output()?;
