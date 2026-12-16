@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use tracing_subscriber::{EnvFilter, fmt};
 use url::Url;
 
 use crate::{
     ConversionConfig, ConversionSummary, OutputFormat, convert_dtc_file,
+    inference::UnclearBuild,
     input::InputFormat,
     remote::{self, RemoteResource},
 };
@@ -61,11 +62,8 @@ struct Cli {
     #[arg(long = "output-build", default_value = "GRCh38")]
     assembly: String,
 
-    /// Caller-asserted input build (e.g. GRCh37, GRCh38). When set, skip
-    /// position-based build detection (`check_build`) and treat the input
-    /// as already in this build. Saves ~13 minutes per invocation for
-    /// callers that already know the input build (e.g. fixed-build
-    /// production pipelines).
+    /// Build of the input (e.g. GRCh37, GRCh38), used as given instead of
+    /// detecting it.
     #[arg(long, value_name = "BUILD")]
     input_build: Option<String>,
 
@@ -194,7 +192,16 @@ pub fn run() -> Result<()> {
         max_parse_error_ratio: cli.max_parse_error_ratio,
     };
 
-    let summary = convert_dtc_file(config)?;
+    let summary = convert_dtc_file(config).map_err(|error| {
+        if error.is::<UnclearBuild>() {
+            anyhow!(
+                "{error} Use --input-build GRCh37 or --input-build GRCh38, or lower \
+                 --min-build-confidence to accept the better match."
+            )
+        } else {
+            error
+        }
+    })?;
     print_summary(&summary);
 
     Ok(())

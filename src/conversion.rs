@@ -1,4 +1,5 @@
 use crate::cli::Sex;
+use crate::inference::{BuildDetectionResult, UnclearBuild};
 use crate::reference::ParBoundaries;
 use std::{
     fs,
@@ -99,10 +100,7 @@ pub struct ConversionConfig {
     pub par_boundaries: Option<ParBoundaries>,
     pub standardize: bool,
     pub panel: Option<PathBuf>,
-    /// Caller-asserted source build (e.g. "GRCh37", "GRCh38"). When `Some`,
-    /// position-based build detection (`check_build`) is skipped entirely
-    /// and the asserted value is treated as the detected build. When
-    /// `None` (default), behavior is unchanged from prior releases.
+    /// Build of the input (e.g. "GRCh37", "GRCh38"), used as given. `None` detects it.
     pub input_build: Option<String>,
     /// Clinical-safety floor: if the conversion emits fewer than this many
     /// variant records, [`convert_dtc_file`] returns an `Err` instead of a
@@ -384,20 +382,17 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
                 tracing::info!("Declared build matches target assembly. No liftover needed.");
             }
         } else {
-            // Build Detection using check_build library (position-only, not allele-based)
-            // This avoids false liftover triggers on homozygous-alt sites
-            tracing::info!("Detecting genome build using check_build (position-only)...");
-
-            // This uses check_build's internal caching and does NOT require us to provide a reference
+            tracing::info!("Detecting genome build...");
             match crate::inference::detect_build_from_dtc(&prescan_records) {
                 Ok(detection) => {
                     tracing::info!("Detected input build: {}", detection.detected_build);
+                    require_clear_build(&config, Some(&detection))?;
                     inferred_build_opt = Some(detection.detected_build.clone());
                     build_detection = Some(crate::report::BuildDetection {
                         detected_build: detection.detected_build.clone(),
                         hg19_match_rate: detection.hg19_match_rate,
                         hg38_match_rate: detection.hg38_match_rate,
-                        build_confidence: detection.build_confidence(),
+                        build_confidence: Some(detection.build_confidence()),
                     });
 
                     if !builds_match(&detection.detected_build, &config.assembly) {
@@ -439,6 +434,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
                         tracing::info!("Build matches target assembly. No liftover needed.");
                     }
                 }
+                Err(e) if e.is::<UnclearBuild>() => return Err(e),
                 Err(e) => {
                     return Err(anyhow!(
                         "Build detection failed: {}. Refusing to assume input matches target ({})",
@@ -604,18 +600,19 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
                 tracing::info!("Declared build matches target assembly. No liftover needed.");
             }
         } else {
-            tracing::info!("Detecting genome build using check_build (position-only)...");
+            tracing::info!("Detecting genome build...");
             match crate::inference::detect_build_from_variant_file(
                 &config.input,
                 config.input_format,
             ) {
                 Ok(Some(detection)) => {
                     tracing::info!("Detected input build: {}", detection.detected_build);
+                    require_clear_build(&config, Some(&detection))?;
                     build_detection = Some(crate::report::BuildDetection {
                         detected_build: detection.detected_build.clone(),
                         hg19_match_rate: detection.hg19_match_rate,
                         hg38_match_rate: detection.hg38_match_rate,
-                        build_confidence: detection.build_confidence(),
+                        build_confidence: Some(detection.build_confidence()),
                     });
 
                     if !builds_match(&detection.detected_build, &config.assembly) {
@@ -650,6 +647,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
                     }
                 }
                 Ok(None) => {
+                    require_clear_build(&config, None)?;
                     tracing::warn!(
                         "No records available for build detection; skipping build inference"
                     );
@@ -1009,12 +1007,6 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
     // Ah, `let mut build_detection` was declared but not mutated in some paths?
     // Or maybe I just need to remove `mut`.
 
-    // Capture the build-detection confidence before `build_detection` is moved
-    // into the report builder, so the clinical-safety gate below can inspect it.
-    // `None` means either no detection ran (caller asserted `--input-build`) or
-    // there was no informative signal to compute a confidence from.
-    let detected_confidence = build_detection.as_ref().and_then(|d| d.build_confidence);
-
     let panel_qc = padded_panel.as_ref().map(|p| p.lock().qc.clone());
     if let Some(qc) = &panel_qc {
         tracing::info!(
@@ -1061,9 +1053,21 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         tracing::warn!("Failed to write run report: {}", e);
     }
 
-    enforce_clinical_safety_gates(&config, &summary, detected_confidence)?;
+    enforce_clinical_safety_gates(&config, &summary)?;
 
     Ok(summary)
+}
+
+/// Refuse to go on with a build that detection could not tell from the other one: every position
+/// and allele after this depends on it. A declared build skips detection.
+fn require_clear_build(
+    config: &ConversionConfig,
+    detection: Option<&BuildDetectionResult>,
+) -> Result<()> {
+    if detection.map_or(0.0, BuildDetectionResult::build_confidence) < config.min_build_confidence {
+        return Err(UnclearBuild(detection.cloned()).into());
+    }
+    Ok(())
 }
 
 /// Fail loud (return `Err`, i.e. nonzero exit) when a conversion produced output
@@ -1078,16 +1082,12 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
 /// 1. **Parse-error ratio** — most of the input could not be parsed, so the
 ///    file is almost certainly the wrong format (binary data, a non-genome CSV
 ///    read as DTC, etc.).
-/// 2. **Build confidence** — the coordinates match neither reference build
-///    decisively, so silently assuming GRCh38 could score against the wrong
-///    coordinates. Skipped when the caller asserted `--input-build`.
-/// 3. **Minimum emitted variants** — a real genome/array yields tens of
+/// 2. **Minimum emitted variants** — a real genome/array yields tens of
 ///    thousands of variant sites; a handful (or zero) means empty/malformed
 ///    input or a mis-detected format.
 fn enforce_clinical_safety_gates(
     config: &ConversionConfig,
     summary: &ConversionSummary,
-    detected_confidence: Option<f64>,
 ) -> Result<()> {
     // Gate 1: parse-error ratio.
     let considered = summary.total_records + summary.parse_errors;
@@ -1107,24 +1107,7 @@ fn enforce_clinical_safety_gates(
         }
     }
 
-    // Gate 2: build confidence. Only meaningful when position-based detection
-    // actually ran; a caller-asserted `--input-build` yields `None` here and
-    // deliberately bypasses this gate (the caller took responsibility).
-    if config.input_build.is_none()
-        && let Some(confidence) = detected_confidence
-        && confidence < config.min_build_confidence
-    {
-        return Err(anyhow!(
-            "could not confidently determine genome build (confidence {:.2} < {:.2}); the \
-             coordinates match neither GRCh37 nor GRCh38 decisively. Refusing to silently \
-             assume a build for clinical scoring. Re-run with an explicit --input-build, or \
-             lower --min-build-confidence if you accept the risk.",
-            confidence,
-            config.min_build_confidence,
-        ));
-    }
-
-    // Gate 3: minimum emitted variant records.
+    // Gate 2: minimum emitted variant records.
     if summary.variant_records < config.min_emitted_variants {
         return Err(anyhow!(
             "emitted {} variant records, below the minimum of {} — input appears \
@@ -2027,6 +2010,7 @@ fn is_remote_source(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inference::StrandMatches;
     use assert_fs::prelude::*;
 
     #[test]
@@ -2307,7 +2291,7 @@ mod tests {
         let config = config_with_default_gates();
         // Plenty of variants, no parse errors, confident build.
         let summary = summary_with(600_000, 600_000, 0);
-        assert!(enforce_clinical_safety_gates(&config, &summary, Some(0.98)).is_ok());
+        assert!(enforce_clinical_safety_gates(&config, &summary).is_ok());
     }
 
     #[test]
@@ -2315,7 +2299,7 @@ mod tests {
         let config = config_with_default_gates();
         // Zero emitted variants (empty / header-only input).
         let summary = summary_with(0, 0, 0);
-        let err = enforce_clinical_safety_gates(&config, &summary, Some(0.98)).unwrap_err();
+        let err = enforce_clinical_safety_gates(&config, &summary).unwrap_err();
         assert!(
             err.to_string().contains("below the minimum"),
             "unexpected: {err}"
@@ -2327,7 +2311,7 @@ mod tests {
         let config = config_with_default_gates();
         // A handful of variants, well under the floor.
         let summary = summary_with(12, 12, 0);
-        let err = enforce_clinical_safety_gates(&config, &summary, Some(0.98)).unwrap_err();
+        let err = enforce_clinical_safety_gates(&config, &summary).unwrap_err();
         assert!(err.to_string().contains("emitted 12 variant records"));
     }
 
@@ -2337,7 +2321,7 @@ mod tests {
         // 900 of 1000 lines unparseable (binary garbage / wrong-format CSV).
         // Even with enough variants, the parse-error gate must fire first.
         let summary = summary_with(2_000, 100, 900);
-        let err = enforce_clinical_safety_gates(&config, &summary, Some(0.98)).unwrap_err();
+        let err = enforce_clinical_safety_gates(&config, &summary).unwrap_err();
         assert!(
             err.to_string().contains("failed to parse"),
             "unexpected: {err}"
@@ -2347,25 +2331,31 @@ mod tests {
     #[test]
     fn gate_rejects_low_build_confidence() {
         let config = config_with_default_gates();
-        let summary = summary_with(600_000, 600_000, 0);
-        // Coordinates match neither build decisively (≈ tie).
-        let err = enforce_clinical_safety_gates(&config, &summary, Some(0.50)).unwrap_err();
+        let detection = |hg19, hg38| BuildDetectionResult {
+            detected_build: "GRCh37".to_string(),
+            hg19_match_rate: 0.0,
+            hg38_match_rate: 0.0,
+            sites: 1000,
+            hg19_matches: StrandMatches {
+                plus: 41,
+                minus: hg19,
+            },
+            hg38_matches: StrandMatches {
+                plus: hg38,
+                minus: 42,
+            },
+        };
+        assert!(require_clear_build(&config, Some(&detection(850, 280))).is_ok());
+        assert!(require_clear_build(&config, None).is_err());
+        let error = require_clear_build(&config, Some(&detection(281, 280))).unwrap_err();
+        assert!(error.is::<UnclearBuild>());
         assert!(
-            err.to_string()
-                .contains("could not confidently determine genome build"),
-            "unexpected: {err}"
+            error.to_string().contains(
+                "Of 1000 positions checked, GRCh37 (hg19) has the file's letters at 41 as written \
+                 and at 281 on the opposite strand; GRCh38 (hg38) at 280 and 42."
+            ),
+            "{error}"
         );
-    }
-
-    #[test]
-    fn build_confidence_gate_is_bypassed_by_explicit_input_build() {
-        let mut config = config_with_default_gates();
-        config.input_build = Some("GRCh37".into());
-        let summary = summary_with(600_000, 600_000, 0);
-        // Low confidence is ignored because the caller asserted the build.
-        assert!(enforce_clinical_safety_gates(&config, &summary, Some(0.10)).is_ok());
-        // And None confidence (no detection ran) is also fine.
-        assert!(enforce_clinical_safety_gates(&config, &summary, None).is_ok());
     }
 
     #[test]
@@ -2373,7 +2363,7 @@ mod tests {
         let config = config_with_default_gates();
         // 5 bad lines out of ~600k is well under the 50% ceiling.
         let summary = summary_with(600_000, 600_000, 5);
-        assert!(enforce_clinical_safety_gates(&config, &summary, Some(0.98)).is_ok());
+        assert!(enforce_clinical_safety_gates(&config, &summary).is_ok());
     }
 
     #[test]
@@ -2382,6 +2372,7 @@ mod tests {
         config.min_emitted_variants = 10;
         config.min_build_confidence = 0.0;
         let summary = summary_with(50, 50, 0);
-        assert!(enforce_clinical_safety_gates(&config, &summary, Some(0.51)).is_ok());
+        assert!(require_clear_build(&config, None).is_ok());
+        assert!(enforce_clinical_safety_gates(&config, &summary).is_ok());
     }
 }

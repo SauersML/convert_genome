@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/SauersML/convert_genome/main/instal
 1.  **Format Conversion**: Transforms generic CSV/TSV genotype tables into compliant VCF v4.5, BCF v2.2, or PLINK 1.9 binary formats.
 2.  **Smart Input Handling**: Transparently handles plain text, GZIP-compressed files, and ZIP archives.
 3.  **Automatic Inference**:
-    *   **Genome Build**: Detects if input is GRCh37/hg19 or GRCh38/hg19 based on coordinate/allele concordance.
+    *   **Genome Build**: Detects if input is GRCh37/hg19 or GRCh38/hg38 from its bases, on whichever strand they are reported. The run stops if neither build clearly fits better; `--input-build` names the build instead.
     *   **Biological Sex**: Infers sex based on X-chromosome heterozygosity and Y-chromosome variant density (needed to determine ploidy for VCF).
     *   **Strand Orientation**: Detects if the input file is reported on the forward or reverse strand relative to the reference.
 4.  **Automatic Liftover**: If the detected input build differs from the requested output assembly (e.g., input is hg19, output is GRCh38), the tool automatically downloads UCSC chain files and lifts coordinates over.
