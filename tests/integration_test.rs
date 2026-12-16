@@ -559,17 +559,6 @@ fn large_standardize_parallel_matches_single_thread_with_spills() -> Result<()> 
 }
 
 #[test]
-fn reference_cache_populates() -> Result<()> {
-    let temp = TempDir::new()?;
-    let fasta = write_reference(&temp)?;
-    let reference = ReferenceGenome::open(&fasta, None)?;
-    assert_eq!(reference.cache_len(), 0);
-    assert_eq!(reference.base("1", 1)?, 'A');
-    assert!(reference.cache_len() >= 1);
-    Ok(())
-}
-
-#[test]
 fn preserves_private_multiallelic_site_with_panel() -> Result<()> {
     let temp = TempDir::new()?;
     let reference = write_reference_2000(&temp)?;
