@@ -1,6 +1,8 @@
 use crate::changed_sites::{ChangedSites, REFCHANGED_KEY};
 use crate::cli::Sex;
-use crate::reference::{ParBoundaries, RCRS_LENGTH, UCSC_HG19_CHRM_LENGTH, canonical_key};
+use crate::reference::{
+    ParBoundaries, RCRS_LENGTH, UCSC_HG19_CHRM_LENGTH, canonical_key, contig_order,
+};
 use std::{collections::HashSet, fs, io, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, anyhow};
@@ -39,7 +41,7 @@ use time::{OffsetDateTime, macros::format_description};
 use crate::{
     ConversionSummary,
     dtc::{self, Allele as DtcAllele, ReadError},
-    external_sort::{RecordExternalSorter, RecordOrder, SortFormat},
+    external_sort::{RecordExternalSorter, SortFormat},
     inference::{BuildDetectionResult, SexInference, UnclearBuild},
     input::{VariantFile, VariantFileSource, VariantSource},
     liftover::{ChainMap, ChainRegistry, LiftoverAdapter},
@@ -581,7 +583,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         build_dtc_like_source(&config, reference.as_ref(), lifted_from, strand)?
     } else {
         let file = VariantFile::open(&config.input, config.input_format)?;
-        let source = VariantFileSource::new(file, reference.as_ref())
+        let source = VariantFileSource::new(file)
             .with_context(|| format!("failed to read input {}", config.input.display()))?;
         if let Some(input_header) = &mut input_header {
             describe(input_header, &source.undescribed);
@@ -967,14 +969,11 @@ where
     W: VariantWriter,
 {
     let mut sorter = ctx.needs_sort.then(|| {
-        let order = ctx
-            .reference
-            .map_or(RecordOrder::Natural, RecordOrder::from_reference);
         let format = match ctx.config.output_format {
             OutputFormat::Bcf => SortFormat::Bcf,
             OutputFormat::Vcf | OutputFormat::Plink => SortFormat::Vcf,
         };
-        RecordExternalSorter::new(ctx.header.clone(), format, order)
+        RecordExternalSorter::new(ctx.header.clone(), format)
     });
     // Records only depend on each other through what the panel collects, and the sorter restores
     // the order that a parallel run loses.
@@ -1563,6 +1562,10 @@ fn build_header(
         // the unnumbered entries above; number every entry in written order instead.
         crate::vcf_utils::clear_dictionary_indices(&mut header);
     }
+    // The records come in this order too, and some readers insist that the two agree.
+    header
+        .contigs_mut()
+        .sort_by_cached_key(|name, _| contig_order(name));
 
     insert_other_record(
         &mut header,
