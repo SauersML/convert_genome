@@ -355,7 +355,9 @@ impl ChainMap {
             return Ok(Vec::new());
         };
         let mut landings: HashMap<u32, Vec<Interval<u64, ()>>> = HashMap::new();
-        let chromosomes = self.map.iter().filter(|(name, _)| is_chromosome(name));
+        // The map has each contig twice, with and without "chr".
+        let is_counted = |name: &str| name.starts_with("chr") && is_chromosome(name);
+        let chromosomes = self.map.iter().filter(|(name, _)| is_counted(name));
         for block in chromosomes.flat_map(|(_, blocks)| blocks.iter()) {
             let std::ops::Range { start, end: stop } = block.val.landing();
             let landing = landings.entry(block.val.dest_chrom_id).or_default();
