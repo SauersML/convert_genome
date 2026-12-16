@@ -71,10 +71,10 @@ struct Cli {
     #[arg(long)]
     variants_only: bool,
 
-    /// PLINK output: keep the genotypes of records that failed a filter instead
-    /// of writing them as missing. VCF and BCF keep them, with their FILTER.
+    /// Write genotypes whose FILTER is neither PASS nor "." as missing. They are
+    /// used otherwise.
     #[arg(long)]
-    keep_failed_calls: bool,
+    set_failed_calls_missing: bool,
 
     /// Standardize/normalize the input file without format conversion.
     /// Performs: chromosome naming normalization, allele polarization against
@@ -187,7 +187,7 @@ pub fn run() -> Result<()> {
         sample_id,
         assembly: cli.assembly.clone(),
         include_reference_sites: !cli.variants_only,
-        keep_failed_calls: cli.keep_failed_calls,
+        set_failed_calls_missing: cli.set_failed_calls_missing,
         sex: cli.sex,
         par_boundaries: crate::reference::ParBoundaries::new(&cli.assembly),
         standardize: cli.standardize,
@@ -210,15 +210,19 @@ pub fn run() -> Result<()> {
     })?;
     print_summary(&summary);
     if summary.failed_filter_records > 0 {
+        let names: Vec<_> = summary
+            .failed_filters
+            .iter()
+            .map(|(filter, count)| format!("{filter}: {count}"))
+            .collect();
         println!(
-            "{} records failed a filter in the input; {}.",
+            "{} records failed a filter in the input ({}). Their genotypes were {}.",
             summary.failed_filter_records,
-            if !matches!(cli.format, OutputFormat::Plink) {
-                "the output keeps their FILTER"
-            } else if cli.keep_failed_calls {
-                "their genotypes were kept"
+            names.join(", "),
+            if cli.set_failed_calls_missing {
+                "set to missing"
             } else {
-                "their genotypes were set to missing (--keep-failed-calls keeps them)"
+                "used; --set-failed-calls-missing makes them missing"
             }
         );
     }

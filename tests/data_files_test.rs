@@ -39,7 +39,7 @@ fn base_config(input: PathBuf, output: PathBuf, assembly: &str) -> ConversionCon
         sample_id: "SAMPLE".into(),
         assembly: assembly.into(),
         include_reference_sites: true,
-        keep_failed_calls: false,
+        set_failed_calls_missing: false,
         sex: None, // Auto-detect
         par_boundaries: None,
         standardize: false,

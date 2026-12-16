@@ -91,7 +91,7 @@ fn create_config(input: PathBuf, reference: PathBuf, output: PathBuf) -> Convers
         sample_id: "SAMPLE".into(),
         assembly: "GRCh38".into(),
         include_reference_sites: true,
-        keep_failed_calls: false,
+        set_failed_calls_missing: false,
         sex: Some(convert_genome::cli::Sex::Female),
         par_boundaries: None,
         standardize: false,

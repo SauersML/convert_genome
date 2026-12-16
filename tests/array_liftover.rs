@@ -103,7 +103,7 @@ fn convert(export: &str, input_build: Option<&str>) -> Result<String> {
         sample_id: "SAMPLE".into(),
         assembly: "GRCh38".into(),
         include_reference_sites: true,
-        keep_failed_calls: false,
+        set_failed_calls_missing: false,
         sex: Some(Sex::Male),
         par_boundaries: ParBoundaries::new("GRCh38"),
         standardize: false,

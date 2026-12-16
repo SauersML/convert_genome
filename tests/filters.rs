@@ -50,7 +50,7 @@ fn config(
         sample_id: "S1".into(),
         assembly: "GRCh38".into(),
         include_reference_sites: true,
-        keep_failed_calls: false,
+        set_failed_calls_missing: false,
         sex: Some(Sex::Female),
         par_boundaries: ParBoundaries::new("GRCh38"),
         standardize: false,
@@ -62,52 +62,61 @@ fn config(
     }
 }
 
-fn assert_filters_are_kept(output: &Path, case: &str) -> Result<()> {
+fn assert_calls(output: &Path, genotypes: [&str; 4], case: &str) -> Result<()> {
     let output = fs::read_to_string(output)?;
     for id in ["LowQual", "q10"] {
         let line = format!("##FILTER=<ID={id},");
         assert_eq!(output.matches(&line).count(), 1, "{case}: {output}");
     }
     let rows = output.lines().filter(|line| !line.starts_with('#'));
-    let filters: Vec<_> = rows.map(|row| row.split('\t').nth(6).unwrap()).collect();
-    assert_eq!(filters, FILTERS, "{case}");
+    let calls: Vec<_> = rows
+        .map(|row| row.split('\t').collect::<Vec<_>>())
+        .map(|row| (row[6], row[9]))
+        .collect();
+    let expected: Vec<_> = FILTERS.into_iter().zip(genotypes).collect();
+    assert_eq!(calls, expected, "{case}");
     Ok(())
 }
 
 #[test]
 #[serial]
-fn failed_calls_stay_marked_in_vcf_and_bcf_and_are_missing_in_plink() -> Result<()> {
+fn failed_calls_are_used_and_counted_unless_they_are_to_be_missing() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("input.vcf");
     for (input_build, standardize) in [("GRCh38", false), ("GRCh38", true), ("GRCh37", false)] {
-        let case = format!("from {input_build}, standardize={standardize}");
         fs::write(&input, vcf(input_build)?)?;
-        let convert = |name: &str, format, keep_failed_calls| -> Result<ConversionSummary> {
-            let mut config = config(&input, input_build, &dir.path().join(name), format);
-            config.standardize = standardize;
-            config.keep_failed_calls = keep_failed_calls;
-            convert_dtc_file(config)
-        };
-
-        let summary = convert("out.vcf", OutputFormat::Vcf, false)?;
-        assert_eq!(summary.failed_filter_records, 2, "{case}");
-        assert_filters_are_kept(&dir.path().join("out.vcf"), &case)?;
-
-        convert("out.bcf", OutputFormat::Bcf, false)?;
-        let (bcf, read_back) = (dir.path().join("out.bcf"), dir.path().join("back.vcf"));
-        let mut from_bcf = config(&bcf, "GRCh38", &read_back, OutputFormat::Vcf);
-        from_bcf.input_format = InputFormat::Bcf;
-        convert_dtc_file(from_bcf)?;
-        assert_filters_are_kept(&read_back, &format!("{case}, through BCF"))?;
-
         // In .bed, 2 is heterozygous and 1 is missing.
-        for (keep, expected) in [(false, [2, 2, 1, 1]), (true, [2, 2, 2, 2])] {
-            let summary = convert("plink", OutputFormat::Plink, keep)?;
-            assert_eq!(summary.failed_filter_records, 2, "{case}, keep={keep}");
-            let bed = fs::read(dir.path().join("plink.bed"))?;
-            assert_eq!(bed[3..], expected, "{case}, keep={keep}");
+        for (missing, genotypes, bed) in [
+            (false, ["0/1", "0/1", "0/1", "0/1"], [2, 2, 2, 2]),
+            (true, ["0/1", "0/1", "./.", "./."], [2, 2, 1, 1]),
+        ] {
+            let case = format!("{input_build}, standardize={standardize}, missing={missing}");
+            let convert = |name: &str, format| -> Result<ConversionSummary> {
+                let mut config = config(&input, input_build, &dir.path().join(name), format);
+                config.standardize = standardize;
+                config.set_failed_calls_missing = missing;
+                convert_dtc_file(config)
+            };
+
+            let summary = convert("out.vcf", OutputFormat::Vcf)?;
+            assert_eq!(summary.failed_filter_records, 2, "{case}");
+            let counts: Vec<_> = summary.failed_filters.into_iter().collect();
+            let expected = [("LowQual".to_string(), 2), ("q10".to_string(), 1)];
+            assert_eq!(counts, expected, "{case}");
+            assert_calls(&dir.path().join("out.vcf"), genotypes, &case)?;
+
+            convert("out.bcf", OutputFormat::Bcf)?;
+            let (bcf, read_back) = (dir.path().join("out.bcf"), dir.path().join("back.vcf"));
+            let mut from_bcf = config(&bcf, "GRCh38", &read_back, OutputFormat::Vcf);
+            from_bcf.input_format = InputFormat::Bcf;
+            convert_dtc_file(from_bcf)?;
+            assert_calls(&read_back, genotypes, &format!("{case}, through BCF"))?;
+
+            let summary = convert("plink", OutputFormat::Plink)?;
+            assert_eq!(summary.failed_filter_records, 2, "{case}");
+            assert_eq!(fs::read(dir.path().join("plink.bed"))?[3..], bed, "{case}");
             let bim = fs::read_to_string(dir.path().join("plink.bim"))?;
-            assert_eq!(bim.lines().count(), 4, "{case}, keep={keep}");
+            assert_eq!(bim.lines().count(), 4, "{case}");
         }
     }
     Ok(())

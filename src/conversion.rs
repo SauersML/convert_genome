@@ -96,9 +96,8 @@ pub struct ConversionConfig {
     pub sample_id: String,
     pub assembly: String,
     pub include_reference_sites: bool,
-    /// Keep the genotypes of records that failed a filter in PLINK output, which has no FILTER
-    /// column to mark them. Otherwise they are written as missing.
-    pub keep_failed_calls: bool,
+    /// Write the genotypes of records that failed a filter as missing instead of using them.
+    pub set_failed_calls_missing: bool,
     pub sex: Option<Sex>,
     pub par_boundaries: Option<ParBoundaries>,
     pub standardize: bool,
@@ -1201,13 +1200,15 @@ fn transform_record(
     }
 
     normalize_record(&mut final_record);
-    let mut filters = final_record.filters().as_ref().iter();
-    if filters.any(|filter| filter != "PASS") {
+    let filters = final_record.filters().as_ref().iter();
+    let failed: Vec<_> = filters.filter(|filter| *filter != "PASS").cloned().collect();
+    if !failed.is_empty() {
         summary.failed_filter_records += 1;
-        if matches!(ctx.config.output_format, OutputFormat::Plink) && !ctx.config.keep_failed_calls
-        {
-            let without_genotypes = vec![Vec::new(); final_record.samples().values().count()];
-            *final_record.samples_mut() = Samples::new(Default::default(), without_genotypes);
+        for filter in failed {
+            *summary.failed_filters.entry(filter).or_default() += 1;
+        }
+        if ctx.config.set_failed_calls_missing {
+            set_genotypes_missing(&mut final_record);
         }
     }
     summary.record_emission(has_alt);
@@ -1390,6 +1391,9 @@ fn merge_summary(into: &mut crate::ConversionSummary, delta: &crate::ConversionS
     into.missing_genotype_records += delta.missing_genotype_records;
     into.skipped_reference_sites += delta.skipped_reference_sites;
     into.failed_filter_records += delta.failed_filter_records;
+    for (filter, count) in &delta.failed_filters {
+        *into.failed_filters.entry(filter.clone()).or_default() += count;
+    }
     into.unknown_chromosomes += delta.unknown_chromosomes;
     into.reference_failures += delta.reference_failures;
     into.invalid_genotypes += delta.invalid_genotypes;
@@ -1484,6 +1488,31 @@ fn normalize_record(record: &mut RecordBuf) {
     if needs_fix {
         *record.samples_mut() = Samples::new(keys, new_values);
     }
+}
+
+/// Replace every called allele with `.`, for genotypes that [`normalize_record`] made text.
+fn set_genotypes_missing(record: &mut RecordBuf) {
+    let keys = record.samples().keys().clone();
+    let Some(gt) = keys.as_ref().get_index_of(format_key::GENOTYPE) else {
+        return;
+    };
+    let mut samples: Vec<Vec<_>> = record
+        .samples()
+        .values()
+        .map(|sample| sample.values().to_vec())
+        .collect();
+    for sample in &mut samples {
+        if let Some(Some(Value::String(genotype))) = sample.get_mut(gt) {
+            *genotype = genotype
+                .split_inclusive(['/', '|'])
+                .map(|allele| match allele.chars().next_back() {
+                    Some(separator @ ('/' | '|')) => format!(".{separator}"),
+                    _ => ".".to_string(),
+                })
+                .collect();
+        }
+    }
+    *record.samples_mut() = Samples::new(keys, samples);
 }
 
 fn genotype_to_string(
@@ -2133,7 +2162,7 @@ mod tests {
             sample_id: "SAMPLE".to_string(),
             assembly: "GRCh38".to_string(),
             include_reference_sites: true,
-            keep_failed_calls: false,
+            set_failed_calls_missing: false,
             sex: Some(Sex::Female),
             par_boundaries: None,
             standardize: false,
@@ -2177,7 +2206,7 @@ mod tests {
             sample_id: String::from("sample"),
             assembly: String::from("GRCh38"),
             include_reference_sites: true,
-            keep_failed_calls: false,
+            set_failed_calls_missing: false,
             sex: Some(Sex::Female),
             par_boundaries: None,
             standardize: false,
@@ -2221,7 +2250,7 @@ mod tests {
             sample_id: String::from("S1"),
             assembly: String::from("GRCh38"),
             include_reference_sites: true,
-            keep_failed_calls: false,
+            set_failed_calls_missing: false,
             sex: Some(Sex::Female),
             par_boundaries: None,
             standardize: false,
@@ -2279,7 +2308,7 @@ mod tests {
             sample_id: "SAMPLE".into(),
             assembly: "GRCh38".into(),
             include_reference_sites: true,
-            keep_failed_calls: false,
+            set_failed_calls_missing: false,
             sex: Some(Sex::Female),
             par_boundaries: None,
             standardize: false,

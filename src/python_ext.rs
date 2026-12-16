@@ -107,7 +107,7 @@ fn convert(
         sample_id,
         assembly: assembly.to_string(),
         include_reference_sites: !variants_only,
-        keep_failed_calls: false,
+        set_failed_calls_missing: false,
         sex: None,
         par_boundaries: crate::reference::ParBoundaries::new(assembly),
         standardize,
@@ -131,6 +131,7 @@ fn convert(
     d.set_item("missing_genotype_records", summary.missing_genotype_records)?;
     d.set_item("skipped_reference_sites", summary.skipped_reference_sites)?;
     d.set_item("failed_filter_records", summary.failed_filter_records)?;
+    d.set_item("failed_filters", summary.failed_filters)?;
     d.set_item("unknown_chromosomes", summary.unknown_chromosomes)?;
     d.set_item("reference_failures", summary.reference_failures)?;
     d.set_item("invalid_genotypes", summary.invalid_genotypes)?;

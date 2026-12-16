@@ -114,7 +114,7 @@ fn build_config(input: PathBuf, reference: PathBuf, output: PathBuf) -> Conversi
         sample_id: "GOLDEN".into(),
         assembly: "GRCh38".into(),
         include_reference_sites: true,
-        keep_failed_calls: false,
+        set_failed_calls_missing: false,
         sex: Some(convert_genome::cli::Sex::Female),
         par_boundaries: convert_genome::reference::ParBoundaries::new("GRCh38"),
         standardize: false,

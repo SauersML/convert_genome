@@ -181,6 +181,7 @@ class Statistics:
     symbolic_allele_records: int
     parse_errors: int
     failed_filter_records: int = 0
+    failed_filters: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
