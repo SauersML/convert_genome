@@ -101,7 +101,9 @@ pub(crate) struct ChangedBase {
 fn is_chromosome(name: &str) -> bool {
     let key = canonical_key(name);
     matches!(key.as_ref(), "X" | "Y" | "MT")
-        || key.parse().is_ok_and(|number: u8| (1..=22).contains(&number))
+        || key
+            .parse()
+            .is_ok_and(|number: u8| (1..=22).contains(&number))
 }
 
 /// A map of genomic intervals from Source to Destination.
@@ -248,11 +250,14 @@ impl ChainMap {
             if name.starts_with("chr") && is_chromosome(name) {
                 for block in blocks.iter() {
                     let place = landing(block);
-                    taken.entry(&block.val.dest_chrom).or_default().push(Interval {
-                        start: place.start,
-                        stop: place.end,
-                        val: (),
-                    });
+                    taken
+                        .entry(&block.val.dest_chrom)
+                        .or_default()
+                        .push(Interval {
+                            start: place.start,
+                            stop: place.end,
+                            val: (),
+                        });
                 }
             }
         }
@@ -481,7 +486,9 @@ impl<S> LiftoverAdapter<S> {
                 let mut lifts_to = |target: u64| {
                     let source = match strand {
                         Strand::Forward => (source_start + target).checked_sub(lifted),
-                        Strand::Reverse => (source_start + ref_len + lifted).checked_sub(target + 1),
+                        Strand::Reverse => {
+                            (source_start + ref_len + lifted).checked_sub(target + 1)
+                        }
                     };
                     let place = (contig.clone(), target, strand);
                     source.is_some_and(|at| self.lift_span(&source_contig, at, 1) == Ok(place))
@@ -578,9 +585,7 @@ impl<S> LiftoverAdapter<S> {
     fn indel_reach(&self, reference: &str, alt: &str, contig: &str, position: u64) -> (u64, u64) {
         let (reference, alt) = (reference.as_bytes(), alt.as_bytes());
         let shorter = reference.len().min(alt.len());
-        let prefix = (0..shorter)
-            .take_while(|&i| reference[i] == alt[i])
-            .count();
+        let prefix = (0..shorter).take_while(|&i| reference[i] == alt[i]).count();
         let suffix = (1..=shorter - prefix)
             .take_while(|&i| reference[reference.len() - i] == alt[alt.len() - i])
             .count();
@@ -730,14 +735,13 @@ impl<S: VariantSource> VariantSource for LiftoverAdapter<S> {
 mod tests {
     use super::*;
 
-    use assert_fs::TempDir;
-    use assert_fs::prelude::*;
+    use tempfile::TempDir;
 
     // Helper to create a dummy chain file
     fn create_dummy_chain(dir: &TempDir, filename: &str, content: &str) -> PathBuf {
-        let path = dir.child(filename);
-        path.write_str(content).unwrap();
-        path.path().to_path_buf()
+        let path = dir.path().join(filename);
+        std::fs::write(&path, content).unwrap();
+        path
     }
 
     #[test]
@@ -917,10 +921,8 @@ mod tests {
         use noodles::vcf::variant::record_buf::{Samples, samples::sample::Value};
 
         let dir = TempDir::new().unwrap();
-        let fasta = dir.child("target.fa");
-        fasta
-            .write_str(&format!(">{}\n{}\n", target.0, target.1))
-            .unwrap();
+        let fasta = dir.path().join("target.fa");
+        std::fs::write(&fasta, format!(">{}\n{}\n", target.0, target.1)).unwrap();
 
         let alts: Vec<String> = alts.iter().map(|a| a.to_string()).collect();
         let record = RecordBuf::builder()

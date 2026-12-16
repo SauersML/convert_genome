@@ -615,7 +615,11 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
     if mitochondrion_length.is_none() && input_header.as_ref().is_some_and(has_chrm) {
         tracing::warn!(
             "The input's header gives no length for chrM. In GRCh37 files that name stands for two sequences, of 16,569 and 16,571 bases, with different positions. Mitochondrial calls are taken as if on {}.",
-            if is_lifted { "the longer one" } else { "the reference's" }
+            if is_lifted {
+                "the longer one"
+            } else {
+                "the reference's"
+            }
         );
     }
 
@@ -1182,7 +1186,11 @@ pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) -> bool {
             _ => false,
         };
         let has_no_reads = field(depth).is_some_and(is_zero);
-        let is_imputed = [dosage, probabilities].map(field).into_iter().flatten().any(has_a_value);
+        let is_imputed = [dosage, probabilities]
+            .map(field)
+            .into_iter()
+            .flatten()
+            .any(has_a_value);
         let is_all_zero = field(probabilities).is_some_and(is_zero);
         is_reference && (is_all_zero || (has_no_reads && !is_imputed))
     };
@@ -1205,13 +1213,15 @@ fn numbers(field: &Value) -> Vec<Option<f32>> {
         Value::Float(number) => vec![Some(*number)],
         Value::Character(text) => vec![from_text(&text.to_string())],
         Value::String(text) => text.split(',').map(from_text).collect(),
-        Value::Array(Array::Integer(values)) => {
-            values.iter().map(|value| value.map(|number| number as f32)).collect()
-        }
+        Value::Array(Array::Integer(values)) => values
+            .iter()
+            .map(|value| value.map(|number| number as f32))
+            .collect(),
         Value::Array(Array::Float(values)) => values.clone(),
-        Value::Array(Array::String(values)) => {
-            values.iter().map(|value| value.as_deref().and_then(from_text)).collect()
-        }
+        Value::Array(Array::String(values)) => values
+            .iter()
+            .map(|value| value.as_deref().and_then(from_text))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -1602,7 +1612,6 @@ mod tests {
     use super::*;
     use crate::dtc::parse_genotype;
     use crate::inference::StrandMatches;
-    use assert_fs::prelude::*;
 
     #[test]
     fn a_number_is_read_in_every_type_that_a_header_can_give_it() {
@@ -1621,9 +1630,17 @@ mod tests {
             fields.extend(float.map(Value::Float));
             fields
         };
-        for (number, expected) in [(Some(0), (true, true)), (Some(7), (false, true)), (None, (false, false))] {
+        for (number, expected) in [
+            (Some(0), (true, true)),
+            (Some(7), (false, true)),
+            (None, (false, false)),
+        ] {
             for field in every_type(number) {
-                assert_eq!((is_zero(&field), has_a_value(&field)), expected, "{field:?}");
+                assert_eq!(
+                    (is_zero(&field), has_a_value(&field)),
+                    expected,
+                    "{field:?}"
+                );
             }
         }
     }
@@ -1741,14 +1758,14 @@ mod tests {
 
     #[test]
     fn build_header_sets_contigs_and_metadata() {
-        let temp = assert_fs::TempDir::new().unwrap();
-        let fasta_path = temp.child("ref.fa");
-        fasta_path.write_str(">1\nACGT\n").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let fasta = temp.path().join("ref.fa");
+        fs::write(&fasta, ">1\nACGT\n").unwrap();
 
-        let reference = ReferenceGenome::open(fasta_path.path(), None).unwrap();
+        let reference = ReferenceGenome::open(&fasta, None).unwrap();
         let config = ConversionConfig {
             input_format: crate::input::InputFormat::Dtc,
-            reference_fasta: Some(fasta_path.path().to_path_buf()),
+            reference_fasta: Some(fasta),
             ..ConversionConfig::new(PathBuf::from("input.txt"), PathBuf::from("out.vcf"))
         };
 

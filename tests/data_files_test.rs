@@ -4,7 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use assert_fs::TempDir;
 use convert_genome::conversion::{DEFAULT_MIN_BUILD_CONFIDENCE, prescan_dtc_records};
 use convert_genome::dtc::Record;
 use convert_genome::inference::{UnclearBuild, detect_build_from_dtc};
@@ -12,6 +11,7 @@ use convert_genome::input::InputFormat;
 use convert_genome::reference::ReferenceGenome;
 use convert_genome::source_ref::load_source_reference;
 use convert_genome::{ConversionConfig, ConversionSummary, convert_dtc_file};
+use tempfile::TempDir;
 
 fn data_files() -> Result<Vec<PathBuf>> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
