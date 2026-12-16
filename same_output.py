@@ -67,10 +67,11 @@ def vcf_header(extra="", samples=("S1",), naming=str, idx=False):
             + '##FORMAT=<ID=GT,Number=1,Type=String,Description="g">\n##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="q">\n##FORMAT=<ID=DP,Number=1,Type=Integer,Description="d">\n##FORMAT=<ID=AD,Number=R,Type=Integer,Description="a">\n'
             + "".join(f"##contig=<ID={naming(n)},length={l}>\n" for n, l in LENGTHS.items()) + "##contig=<ID=odd,length=1000>\n"
             + "\t".join(["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"] + (["FORMAT", *samples] if samples else [])) + "\n")
+BARE = [False]  # a lone "." stops the BCF writer, so only one file has it
 def gt(n_alts, wild=True):
     r = R.random()
     sep = R.choice("/|")
-    if r < 0.05: return R.choice([".", "./.", ".|.", f"./{R.randint(0, n_alts)}", f"0{sep}."])
+    if r < 0.05: return R.choice([*(["."] if BARE[0] else []), "./.", ".|.", f"./{R.randint(0, n_alts)}", f"0{sep}."])
     if r < 0.12 and wild: return str(R.randint(0, n_alts))
     return f"{R.randint(0, n_alts)}{sep}{R.randint(0, n_alts)}"
 def vcf_record(chrom, pos, name, samples=1, blocks=False):
@@ -112,8 +113,12 @@ def vcf_text(n, header="", naming=str, shuffle=False, blocks=False, samples=1, d
     lines = [vcf_record(c, p, naming(c), samples, blocks) for c, p in places]
     lines.append("\t".join(["odd", "5", ".", "A", "C", ".", ".", ".", "GT", *["0/1"] * samples]))
     return vcf_header(header, [f"S{i + 1}" for i in range(samples)], naming) + "\n".join(lines) + "\n"
+BARE[0] = True
+bare_missing = put("bare_missing.vcf", vcf_text(1500))
+BARE[0] = False
 PRIOR, HOMREF = "##pgsStrandFlipPrior=0.08\n", "##pgsAbsentGenotypes=HomRef\n"
 vcfs = {
+    "bare_missing.vcf": bare_missing,
     "plain.vcf": put("plain.vcf", vcf_text(4000)),
     "bare_names.vcf.gz": put("bare_names.vcf.gz", vcf_text(4000, naming=short, shuffle=True)),
     "prior.vcf": put("prior.vcf", vcf_text(6000, PRIOR, dense=True)),
@@ -202,13 +207,17 @@ def run(binary, side, args):
     return results
 
 print("BEGIN")
-tally, distinct, records, bad = Counter(), set(), Counter(), 0
+tally, distinct, records, bad, reasons = Counter(), set(), Counter(), 0, {}
 for label, args in cases:
     if args is None: args, tag = [arrays["quoted.csv"], "--sex", "male"], "-closed"
     else: tag = ""
     old, again, new = run(OLD, "old" + tag, args), run(OLD, "old" + tag, args), run(NEW, "new" + tag, args)
     tally["runs"] += 2
-    tally["failed runs"] += sum(1 for k, v in old.items() if k.endswith("exit") and v)
+    for how in ("out", "--output-dir dir"):
+        if old[how + " exit"]:
+            tally["failed runs"] += 1
+            reason = " / ".join(l.strip() for l in old[how + " error"].splitlines() if l.strip()) or f"exit {old[how + ' exit']}"
+            reasons.setdefault(re.sub(r"[0-9]+|/\S+", "#", reason)[:300], []).append(label)
     for key in sorted(old.keys() | new.keys()):
         if old.get(key) != again.get(key):
             tally["not repeatable with the old build"] += 1
@@ -228,5 +237,7 @@ for label, args in cases:
         for k, v in (json.loads(report).get("panel_qc") or {}).items(): records["panel " + k] += v if isinstance(v, int) and not isinstance(v, bool) else 0
 print(len(cases), "cases;", dict(tally), ";", len(distinct), "different files among them")
 print("old build's counters, summed:", dict(records))
+for reason, labels in sorted(reasons.items(), key=lambda x: -len(x[1])):
+    print("FAILED IN THE OLD BUILD", len(labels), "times:", reason, "| such as", "; ".join(R.sample(sorted(set(labels)), min(6, len(set(labels))))))
 print("END", "failed" if bad else "passed")
 sys.exit(bool(bad))
