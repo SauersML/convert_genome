@@ -20,9 +20,9 @@ curl -fsSL https://raw.githubusercontent.com/SauersML/convert_genome/main/instal
 1.  **Format Conversion**: Transforms generic CSV/TSV genotype tables into compliant VCF v4.5, BCF v2.2, or PLINK 1.9 binary formats.
 2.  **Smart Input Handling**: Transparently handles plain text, GZIP-compressed files, and ZIP archives.
 3.  **Automatic Inference**:
-    *   **Genome Build**: Detects if input is GRCh37/hg19 or GRCh38/hg38 based on coordinate/allele concordance.
+    *   **Genome Build**: Detects if input is GRCh37/hg19 or GRCh38/hg38 from its bases, on whichever strand they are reported. The run stops if neither build clearly fits better; `--input-build` names the build instead.
     *   **Biological Sex**: Infers sex based on X-chromosome heterozygosity and Y-chromosome variant density (needed to determine ploidy for VCF).
-    *   **Strand Orientation**: Detects if a DTC file is reported on the forward or reverse strand relative to the reference. A file that mixes both strands is refused: more than 90% of the SNPs checked must agree on one.
+    *   **Strand Orientation**: Detects if a DTC file is reported on the forward or reverse strand relative to the reference. A file that mixes both strands is refused: more than 90% of the informative SNPs must agree on one, in the whole file and on every chromosome that has at least 50 of them. The mitochondrion is not checked.
 4.  **Automatic Liftover**: If the detected input build differs from the requested output assembly (e.g., input is hg19, output is GRCh38), the tool automatically downloads UCSC chain files and lifts coordinates over.
 5.  **Standardization & Harmonization**:
     *   **Allele Polarization**: Swaps REF/ALT alleles to match the provided reference genome.
@@ -94,6 +94,7 @@ For preparing data for imputation (e.g., Beagle), strand ambiguity is a major is
 Produces a file trio using the output filename as a prefix:
 1.  **`.bed`**: Primary binary genotype matrix.
 2.  **`.bim`**: Variant information (Chromosome, SNP ID, cM, Position, Allele 1, Allele 2).
+    *   *Note*: Allele 1 is REF and Allele 2 is ALT. A site without an ALT, such as a homozygous reference call, has `0` as Allele 2, PLINK's code for an unknown allele. `--variants-only` leaves these sites out.
 3.  **`.fam`**: Sample information (FID, IID, Paternal ID, Maternal ID, Sex, Phenotype).
     *   *Note*: Sex is encoded as 1 (Male) or 2 (Female). Phenotype is set to -9 (Missing).
 
@@ -132,6 +133,9 @@ convert_genome INPUT --output-dir DIR [OPTIONS]
 *   `--standardize`: Enable reference-based allele polarization and normalization.
 *   `--panel`: Path to a VCF/BCF reference panel for harmonization.
 *   `--variants-only`: Output only sites where the sample differs from the reference.
+*   `--set-failed-calls-missing`: Write genotypes that failed a filter as missing.
+
+**Calls that failed a filter:** A record has failed when its FILTER names anything but `PASS`; `.` means that it was not filtered. Failed calls are used like all others, and the run says how many there were and which filters they failed. With `--set-failed-calls-missing` their genotypes come out as missing. VCF and BCF output keep the FILTER in both cases. PLINK files have no place for it, so a failed call that was used looks like any other there. Use the option for a single genome from a sequencing lab, where a failed filter marks calls that are often wrong. A name that the input's header does not describe gets a header line, and the run names it.
 
 ---
 

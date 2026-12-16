@@ -1,119 +1,61 @@
-use convert_genome::dtc::Record as DtcRecord;
+use convert_genome::dtc::Record;
 use convert_genome::reference::ReferenceGenome;
 use convert_genome::source_ref::{InferredStrand, infer_strand_lock};
-use std::io::Write;
 
-fn create_source_reference(dir: &tempfile::TempDir) -> ReferenceGenome {
-    let fasta_path = dir.path().join("source.fa");
-    let mut file = std::fs::File::create(&fasta_path).unwrap();
-    // chr1: A at 100, G at 200
-    writeln!(file, ">chr1").unwrap();
-    // 0123456789...
-    // Create a sequence long enough.
-    // We'll put A at 100 and G at 200.
-    // Let's just make a dummy sequence where we control specific positions.
-    // Indexing is 0-based in file, 1-based in DtcRecord? ReferenceGenome::base uses 0-based if I remember correctly or converts?
-    // Let's check ReferenceGenome::base implementation again. conversion.rs passes rec.position directly.
-    // DtcRecord uses 1-based coordinates usually?
-    // Wait, let's verify ReferenceGenome::base checks.
-    // It says: "position {position} is outside".
-    // "let pos = usize::try_from(position)..."
-    // "let start = Position::try_from(pos)?;"
-    // noodles Position is 1-based.
-    // So ReferenceGenome::base expects 1-based coordinates.
+/// `count` SNPs from position 1 on, called `odd` and `even` in turn.
+fn snps(chromosome: &str, [odd, even]: [&str; 2], count: u64) -> Vec<Record> {
+    (1..=count)
+        .map(|position| Record {
+            id: None,
+            chromosome: chromosome.into(),
+            position,
+            genotype: [even, odd][position as usize % 2].into(),
+            metrics: None,
+        })
+        .collect()
+}
 
-    // We need 200 bases.
-    let mut seq = vec!['N'; 300];
-    seq[99] = 'A'; // Position 100 (1-based)
-    seq[199] = 'G'; // Position 200
+/// Infer the strand against a reference that reads AGAG... on every chromosome.
+fn infer(records: &[Record]) -> Result<InferredStrand, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.fa");
+    let bases = "AG".repeat(1500);
+    let fasta = ["chr1", "chr2", "chrM"].map(|name| format!(">{name}\n{bases}\n"));
+    std::fs::write(&path, fasta.concat()).unwrap();
+    let reference = ReferenceGenome::open(&path, None).unwrap();
+    infer_strand_lock(records, &reference).map_err(|e| e.to_string())
+}
 
-    // Write in chunks of 80 chars
-    let seq_str: String = seq.into_iter().collect();
-    writeln!(file, "{}", seq_str).unwrap();
+const PLUS: [&str; 2] = ["AA", "GG"];
+const MINUS: [&str; 2] = ["TT", "CC"];
 
-    ReferenceGenome::open(&fasta_path, None).unwrap()
+#[test]
+fn a_file_on_one_strand_is_recognized() {
+    assert_eq!(infer(&snps("1", PLUS, 60)), Ok(InferredStrand::Forward));
+    assert_eq!(infer(&snps("1", MINUS, 60)), Ok(InferredStrand::Reverse));
 }
 
 #[test]
-fn test_infer_forward_strand() {
-    let dir = tempfile::tempdir().unwrap();
-    let reference = create_source_reference(&dir);
-
-    // We need >= 50 informative SNPs to trigger inference.
-    let mut records = Vec::new();
-    for _ in 0..30 {
-        records.push(DtcRecord {
-            chromosome: "1".to_string(),
-            position: 100,
-            genotype: "AA".to_string(), // Matches Ref A
-            id: None,
-            metrics: None,
-        });
-        records.push(DtcRecord {
-            chromosome: "1".to_string(),
-            position: 200,
-            genotype: "GG".to_string(), // Matches Ref G
-            id: None,
-            metrics: None,
-        });
-    }
-
-    let result = infer_strand_lock(&records, &reference).unwrap();
-    assert_eq!(result, InferredStrand::Forward);
-}
-
-#[test]
-fn test_infer_reverse_strand() {
-    let dir = tempfile::tempdir().unwrap();
-    let reference = create_source_reference(&dir);
-
-    // Ref is A at 100, G at 200.
-    // Reverse Complement of A is T.
-    // Reverse Complement of G is C.
-
-    // We need > 50 records to trigger inference
-    let mut records = Vec::new();
-    for _ in 0..30 {
-        records.push(DtcRecord {
-            chromosome: "1".to_string(),
-            position: 100,
-            genotype: "TT".to_string(), // Matches RC(A)
-            id: None,
-            metrics: None,
-        });
-        records.push(DtcRecord {
-            chromosome: "1".to_string(),
-            position: 200,
-            genotype: "CC".to_string(), // Matches RC(G)
-            id: None,
-            metrics: None,
-        });
-    }
-
-    let result = infer_strand_lock(&records, &reference).unwrap();
-    assert_eq!(result, InferredStrand::Reverse);
-}
-
-#[test]
-fn test_infer_ambiguous_skips() {
-    let dir = tempfile::tempdir().unwrap();
-    let reference = create_source_reference(&dir);
-
-    // A/T SNPs are ambiguous (A -> T flip looks like T)
-    // The code should skip these.
-
-    let records = vec![DtcRecord {
-        chromosome: "1".to_string(),
-        position: 100,
-        genotype: "AT".to_string(), // Transversion check should return false
-        id: None,
-        metrics: None,
-    }];
-
-    // If all skipped, strand inference is fail-closed (tested < 50)
-    let err = infer_strand_lock(&records, &reference).unwrap_err();
+fn heterozygotes_that_read_the_same_on_both_strands_say_nothing() {
+    let error = infer(&snps("1", ["AT", "CG"], 60)).unwrap_err();
     assert!(
-        err.to_string().contains("Too few informative SNPs"),
-        "unexpected error: {err}"
+        error.contains("Too few informative SNPs (0)"),
+        "unexpected: {error}"
     );
+}
+
+#[test]
+fn a_flipped_chromosome_is_found_after_thousands_of_good_snps() {
+    let records = [snps("1", PLUS, 2500), snps("2", MINUS, 100)].concat();
+    let error = infer(&records).unwrap_err();
+    assert!(
+        error.contains("Inconsistent strand orientation on chromosome 2: 0.0% Plus"),
+        "unexpected: {error}"
+    );
+}
+
+#[test]
+fn the_mitochondrion_does_not_count() {
+    let records = [snps("1", PLUS, 60), snps("MT", MINUS, 100)].concat();
+    assert_eq!(infer(&records), Ok(InferredStrand::Forward));
 }

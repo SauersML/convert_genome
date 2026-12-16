@@ -4,8 +4,9 @@ use thiserror::Error;
 use url::Url;
 
 use crate::dtc::{self, Record as DtcRecord};
-use crate::reference::ReferenceGenome;
+use crate::reference::{ReferenceGenome, canonical_key};
 use crate::remote::{self};
+use std::collections::BTreeMap;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io;
@@ -196,63 +197,103 @@ pub enum StrandInferenceError {
     )]
     TooFewSnps { tested: usize },
     #[error(
-        "Inconsistent strand orientation: {plus:.1}% Plus vs {minus:.1}% Minus. File may be mixed or corrupted."
+        "Inconsistent strand orientation {place}: {plus:.1}% Plus vs {minus:.1}% Minus. File may be mixed or corrupted."
     )]
-    Inconsistent { plus: f64, minus: f64 },
+    Inconsistent {
+        place: String,
+        plus: f64,
+        minus: f64,
+    },
+}
+
+/// Informative SNPs needed to judge the strand of a file, or of one chromosome in it.
+const MIN_STRAND_SNPS: usize = 50;
+
+/// How many informative SNPs read as each strand.
+#[derive(Clone, Copy, Default)]
+struct StrandCounts {
+    plus: usize,
+    minus: usize,
+}
+
+impl StrandCounts {
+    fn tested(self) -> usize {
+        self.plus + self.minus
+    }
+
+    /// The strand that more than 90% of the SNPs are on.
+    fn strand(self) -> Option<InferredStrand> {
+        if self.plus * 10 > self.tested() * 9 {
+            Some(InferredStrand::Forward)
+        } else if self.minus * 10 > self.tested() * 9 {
+            Some(InferredStrand::Reverse)
+        } else {
+            None
+        }
+    }
+
+    fn inconsistent(self, place: String) -> StrandInferenceError {
+        let percent = |n: usize| 100.0 * n as f64 / self.tested() as f64;
+        StrandInferenceError::Inconsistent {
+            place,
+            plus: percent(self.plus),
+            minus: percent(self.minus),
+        }
+    }
 }
 
 /// Infer the strand of the input file by comparing against source reference.
+///
+/// Every chromosome with enough SNPs has to be on the strand of the whole file.
 pub fn infer_strand_lock(
     records: &[DtcRecord],
     reference: &ReferenceGenome,
 ) -> Result<InferredStrand, StrandInferenceError> {
-    let mut plus = 0usize;
-    let mut minus = 0usize;
+    let mut chromosomes: BTreeMap<String, StrandCounts> = BTreeMap::new();
+    let mut file = StrandCounts::default();
 
     for rec in records {
-        if plus + minus >= 2000 {
-            break;
+        let chromosome = canonical_key(&rec.chromosome);
+        // UCSC hg19 has another mitochondrial sequence than the one arrays are numbered on.
+        if chromosome == "MT" {
+            continue;
         }
         let Some(bases) = strand_informative_bases(rec) else {
             continue;
         };
-        let Ok(ref_base) = reference.base(&rec.chromosome, rec.position) else {
+        let Ok(ref_base) = reference.base(&chromosome, rec.position) else {
             continue;
         };
-        match (
-            bases.contains(&ref_base),
-            bases.contains(&complement(ref_base)),
-        ) {
-            (true, false) => plus += 1,
-            (false, true) => minus += 1,
-            _ => continue,
+        let plus = bases.contains(&ref_base);
+        if plus == bases.contains(&complement(ref_base)) {
+            continue;
+        }
+        for counts in [
+            &mut file,
+            chromosomes.entry(chromosome.into_owned()).or_default(),
+        ] {
+            if plus {
+                counts.plus += 1;
+            } else {
+                counts.minus += 1;
+            }
         }
     }
 
-    let tested = plus + minus;
-    if tested < 50 {
+    let tested = file.tested();
+    if tested < MIN_STRAND_SNPS {
         return Err(StrandInferenceError::TooFewSnps { tested });
     }
-
-    let plus_percent = 100.0 * plus as f64 / tested as f64;
-    let minus_percent = 100.0 * minus as f64 / tested as f64;
-    tracing::info!(
-        "Strand Inference: {} tested, {:.1}% match Plus, {:.1}% match Minus",
-        tested,
-        plus_percent,
-        minus_percent
-    );
-
-    if plus_percent > 90.0 {
-        Ok(InferredStrand::Forward)
-    } else if minus_percent > 90.0 {
-        Ok(InferredStrand::Reverse)
-    } else {
-        Err(StrandInferenceError::Inconsistent {
-            plus: plus_percent,
-            minus: minus_percent,
-        })
+    let strand = file
+        .strand()
+        .ok_or_else(|| file.inconsistent("in the file".into()))?;
+    for (chromosome, counts) in chromosomes {
+        if counts.tested() >= MIN_STRAND_SNPS && counts.strand() != Some(strand) {
+            return Err(counts.inconsistent(format!("on chromosome {chromosome}")));
+        }
     }
+    tracing::info!(?strand, tested, "inferred the strand of the file");
+    Ok(strand)
 }
 
 /// The called bases of a SNP, or `None` when they say nothing about strand: indels, no-calls, and
@@ -271,7 +312,7 @@ fn strand_informative_bases(rec: &DtcRecord) -> Option<Vec<char>> {
     (!bases.is_empty() && !palindromic).then_some(bases)
 }
 
-fn complement(c: char) -> char {
+pub(crate) fn complement(c: char) -> char {
     match c {
         'A' => 'T',
         'T' => 'A',
