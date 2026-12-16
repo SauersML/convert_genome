@@ -1,3 +1,4 @@
+pub mod changed_sites;
 pub mod cli;
 pub mod conversion;
 pub mod dtc;
@@ -45,12 +46,18 @@ pub struct ConversionSummary {
     pub invalid_genotypes: usize,
     pub symbolic_allele_records: usize,
     pub parse_errors: usize,
+    /// Records whose reference call had a depth of 0 or no probability above 0, and was read as
+    /// missing.
+    pub calls_without_reads: usize,
     // Records dropped by liftover, by reason. A caller gates on these: a file whose sites mostly
     // fail to lift is not in the build it was detected as.
     pub liftover_unmapped: usize,       // No chain interval found
     pub liftover_ambiguous: usize,      // Multiple chain intervals (rejected)
     pub liftover_incompatible: usize,   // Alleles incompatible with target reference
     pub liftover_straddled: usize,      // Indel spans multiple intervals
+    /// Records that lifting added where the builds have different bases and the input has no
+    /// record. The counts of emitted, variant and reference records leave them out.
+    pub changed_reference_records: usize,
     pub liftover_contig_missing: usize, // Target contig not in reference
 }
 

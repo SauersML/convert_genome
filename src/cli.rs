@@ -290,10 +290,24 @@ fn print_summary(summary: &ConversionSummary) {
         );
     }
 
+    if summary.changed_reference_records > 0 {
+        println!(
+            "Added {count} records, marked REFCHANGED, where the builds have different bases and the input has no record.",
+            count = summary.changed_reference_records
+        );
+    }
+
     if summary.parse_errors > 0 {
         println!(
             "Ignored {count} malformed input lines.",
             count = summary.parse_errors
+        );
+    }
+
+    if summary.calls_without_reads > 0 {
+        println!(
+            "Read {count} reference calls as missing: a depth of 0, or a GP of only zeros, means that there was no data.",
+            count = summary.calls_without_reads
         );
     }
 }

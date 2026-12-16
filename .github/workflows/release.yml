@@ -1,10 +1,16 @@
 name: Build and Release
 
-# Only by hand or on a tag: install.sh downloads whatever this released last.
+# A tag publishes. By hand, only with the box ticked: install.sh downloads whatever this
+# released last.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release. Otherwise everything runs up to that step.
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -27,8 +33,14 @@ jobs:
         with:
           path: artifacts
 
-      - name: Display structure of downloaded files
-        run: ls -R artifacts
+      - name: Compare the archives with the ones that install.sh asks for
+        run: |
+          (cd artifacts && sha256sum */*)
+          sed -nE 's/.* asset=([a-z]+-[a-z0-9]+).*/convert_genome-\1/p' install.sh |
+            sed -E '/windows/s/$/.zip/; /windows/!s/$/.tar.gz/' | sort > wanted
+          ls artifacts/* | grep '^convert_genome' | sort > built
+          [ "$(wc -l < wanted)" = 6 ]
+          diff wanted built
 
       - name: Generate release tag
         id: tag
@@ -38,9 +50,10 @@ jobs:
           else
             TAG="v$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')-$(date +'%Y%m%d-%H%M%S')"
           fi
-          echo "release_tag=$TAG" >> $GITHUB_OUTPUT
+          echo "release_tag=$TAG" | tee -a "$GITHUB_OUTPUT"
 
       - name: Create Release
+        if: github.event_name == 'push' || inputs.publish
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.release_tag }}

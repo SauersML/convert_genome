@@ -106,10 +106,15 @@ fn convert(
     d.set_item("invalid_genotypes", summary.invalid_genotypes)?;
     d.set_item("symbolic_allele_records", summary.symbolic_allele_records)?;
     d.set_item("parse_errors", summary.parse_errors)?;
+    d.set_item("calls_without_reads", summary.calls_without_reads)?;
     d.set_item("liftover_unmapped", summary.liftover_unmapped)?;
     d.set_item("liftover_ambiguous", summary.liftover_ambiguous)?;
     d.set_item("liftover_incompatible", summary.liftover_incompatible)?;
     d.set_item("liftover_straddled", summary.liftover_straddled)?;
+    d.set_item(
+        "changed_reference_records",
+        summary.changed_reference_records,
+    )?;
     d.set_item("liftover_contig_missing", summary.liftover_contig_missing)?;
     Ok(d.into())
 }

@@ -8,12 +8,15 @@ use std::io::{self, BufRead};
 use std::path::Path;
 use tracing;
 
-use crate::conversion::{ConversionConfig, Ploidy, determine_ploidy, format_genotype};
+use crate::conversion::{
+    ConversionConfig, Ploidy, determine_ploidy, format_genotype, set_calls_without_reads_missing,
+};
 use crate::dtc::{Allele as DtcAllele, ReadError, Record as DtcRecord};
 use crate::external_sort::{
     DtcExternalSorter, DtcOrder, RecordExternalSorter, RecordOrder, SortFormat, SortedRecordIter,
 };
 use crate::harmonize::complement;
+use crate::panel_apply::{ABSENT_GENOTYPES_KEY, InputQcMeta};
 use crate::reference::{ReferenceGenome, UCSC_HG19_CHRM_LENGTH, canonical_key};
 use clap::ValueEnum;
 
@@ -396,6 +399,15 @@ impl Undescribed {
     }
 }
 
+/// What was found while reading the records of a [`VariantFile`].
+#[derive(Default)]
+pub struct ReadCounts {
+    /// Records that were skipped.
+    pub malformed: usize,
+    /// Records with a reference call that no read supports, which was read as missing.
+    pub calls_without_reads: usize,
+}
+
 /// A VCF or BCF opened for one pass over its records.
 pub struct VariantFile {
     header: vcf::Header,
@@ -431,23 +443,42 @@ impl VariantFile {
 
     /// Visit the records in file order until `visit` returns `false`.
     ///
-    /// A malformed record is skipped; the number of those is returned. A failing read, such as a
-    /// truncated file, is an error, because the records after it are lost.
-    pub fn for_each(self, visit: impl FnMut(RecordBuf) -> io::Result<bool>) -> io::Result<usize> {
+    /// A malformed record is skipped, but is an error in a file that says it is complete: its site
+    /// would count as homozygous reference. A failing read, such as a truncated file, is always an
+    /// error, because the records after it are lost.
+    pub fn for_each(
+        self,
+        mut visit: impl FnMut(RecordBuf) -> io::Result<bool>,
+    ) -> io::Result<ReadCounts> {
         let Self { header, mut reader } = self;
-        match &mut reader {
-            VariantFileReader::Vcf(reader) => visit_records(reader.record_bufs(&header), visit),
-            VariantFileReader::Bcf(reader) => visit_records(reader.record_bufs(&header), visit),
-        }
+        let is_complete = InputQcMeta::from_header(&header).absent_hom_ref;
+        let mut calls_without_reads = 0;
+        let visit = |mut record: RecordBuf| {
+            calls_without_reads += usize::from(set_calls_without_reads_missing(&mut record));
+            visit(record)
+        };
+        let malformed = match &mut reader {
+            VariantFileReader::Vcf(reader) => {
+                visit_records(reader.record_bufs(&header), is_complete, visit)
+            }
+            VariantFileReader::Bcf(reader) => {
+                visit_records(reader.record_bufs(&header), is_complete, visit)
+            }
+        }?;
+        Ok(ReadCounts {
+            malformed,
+            calls_without_reads,
+        })
     }
 }
 
 fn visit_records(
     records: impl Iterator<Item = io::Result<RecordBuf>>,
+    is_complete: bool,
     mut visit: impl FnMut(RecordBuf) -> io::Result<bool>,
 ) -> io::Result<usize> {
     let mut malformed = 0;
-    for result in records {
+    for (number, result) in (1..).zip(records) {
         match result {
             Ok(record) => {
                 if !visit(record)? {
@@ -455,6 +486,11 @@ fn visit_records(
                 }
             }
             Err(e) if crate::dtc::is_truncating(&e) => return Err(e),
+            Err(e) if is_complete => {
+                return Err(io::Error::other(format!(
+                    "record {number} cannot be read ({e}). The header says ##{ABSENT_GENOTYPES_KEY}=HomRef, so its site would count as homozygous reference. Correct the record, or remove that header line."
+                )));
+            }
             Err(e) => {
                 malformed += 1;
                 tracing::warn!("skipping malformed record: {}", e);
@@ -468,8 +504,10 @@ fn visit_records(
 pub struct VariantFileSource {
     records: SortedRecordIter,
     pub undescribed: Undescribed,
-    /// Malformed records met while reading, handed to the summary with the first record.
-    parse_errors: usize,
+    /// Whether there are gVCF blocks among the records.
+    pub has_blocks: bool,
+    /// Handed to the summary with the first record.
+    counts: ReadCounts,
 }
 
 impl VariantFileSource {
@@ -483,9 +521,11 @@ impl VariantFileSource {
         let header = file.header.clone();
         let mut sorter = RecordExternalSorter::new(header.clone(), format, order);
         let mut undescribed = Undescribed::default();
+        let mut has_blocks = false;
 
-        let parse_errors = file.for_each(|record| {
+        let counts = file.for_each(|record| {
             undescribed.add_from(&record, &header);
+            has_blocks |= crate::panel_apply::block_end(&record).is_some();
             sorter.push(record)?;
             Ok(true)
         })?;
@@ -494,7 +534,8 @@ impl VariantFileSource {
         Ok(Self {
             records,
             undescribed,
-            parse_errors,
+            has_blocks,
+            counts,
         })
     }
 }
@@ -504,7 +545,9 @@ impl VariantSource for VariantFileSource {
         &mut self,
         summary: &mut crate::ConversionSummary,
     ) -> Option<io::Result<RecordBuf>> {
-        summary.parse_errors += std::mem::take(&mut self.parse_errors);
+        let counts = std::mem::take(&mut self.counts);
+        summary.parse_errors += counts.malformed;
+        summary.calls_without_reads += counts.calls_without_reads;
         let record = self.records.next()?;
         summary.total_records += 1;
         Some(record)

@@ -16,7 +16,8 @@
 //!   a missing genotype) or under a called deletion. Every panel record the
 //!   input did not write is then emitted, so an imputation run downstream has
 //!   the genome's own genotype at every panel site and imputes only true
-//!   no-calls. Absent: nothing is filled, which is right for an array.
+//!   no-calls. Absent: only the panel sites in the blocks of a gVCF are filled,
+//!   so none for an array.
 
 use anyhow::Result;
 use noodles::core::Position;
@@ -29,6 +30,7 @@ use noodles::vcf::{
 
 use crate::harmonize::{Resolution, complement_seq, resolve_snv};
 use crate::panel::{ChromClaims, PaddedPanel, PanelSite};
+use crate::reference::ReferenceGenome;
 
 /// Header key: `HomRef` means sites absent from the input are homozygous reference.
 pub const ABSENT_GENOTYPES_KEY: &str = "pgsAbsentGenotypes";
@@ -40,6 +42,8 @@ pub const STRAND_FLIP_PRIOR_KEY: &str = "pgsStrandFlipPrior";
 pub struct InputQcMeta {
     pub absent_hom_ref: bool,
     pub strand_prior: f64,
+    /// Whether records with an END stand for whole stretches, which only reading them tells.
+    pub has_blocks: bool,
 }
 
 impl InputQcMeta {
@@ -60,7 +64,13 @@ impl InputQcMeta {
         Self {
             absent_hom_ref,
             strand_prior,
+            has_blocks: false,
         }
+    }
+
+    /// Whether the input says anything about sites that it has no record for.
+    pub fn covers_absent_sites(&self) -> bool {
+        self.absent_hom_ref || self.has_blocks
     }
 }
 
@@ -173,44 +183,95 @@ fn samples_with_gt(samples: &Samples, gt: String) -> Samples {
     Samples::new(new_keys, vec![values])
 }
 
-fn is_symbolic_block_allele(alt: &str) -> bool {
-    alt == "<*>" || alt.eq_ignore_ascii_case("<NON_REF>") || alt == "*" || alt == "."
+/// Whether an ALT is a gVCF's stand-in for every allele it does not name.
+pub fn is_unnamed(alt: &str) -> bool {
+    alt == "<*>" || alt.eq_ignore_ascii_case("<NON_REF>")
 }
 
-fn info_end(record: &RecordBuf) -> Option<u64> {
+/// The last position of a gVCF block: a record with an END that names no ALT.
+pub fn block_end(record: &RecordBuf) -> Option<u64> {
     use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
+    let mut alts = record.alternate_bases().as_ref().iter();
     match record.info().get("END")? {
-        Some(InfoValue::Integer(n)) => u64::try_from(*n).ok(),
+        Some(InfoValue::Integer(end)) if alts.all(|alt| is_unnamed(alt)) => (*end).try_into().ok(),
         _ => None,
     }
 }
 
-/// Handle a gVCF-style block record (END in INFO, no real ALT) in fill mode.
+/// Whether a depth or a quality of zero says that the genotype rests on nothing.
+fn had_no_data(record: &RecordBuf) -> bool {
+    let samples = record.samples();
+    let keys = samples.keys().as_ref().iter();
+    samples.values().next().is_some_and(|sample| {
+        keys.zip(sample.values()).any(|(key, value)| {
+            matches!(key.as_str(), "DP" | "MIN_DP" | "GQ" | "RGQ")
+                && match value {
+                    Some(Value::Integer(n)) => *n == 0,
+                    Some(Value::Float(x)) => *x == 0.0,
+                    _ => false,
+                }
+        })
+    })
+}
+
+/// Whether the genotype is homozygous reference and, in a record that names no ALT, had data.
+pub fn is_reference_call(record: &RecordBuf) -> bool {
+    let mut alts = record.alternate_bases().as_ref().iter();
+    first_sample_gt(record).is_some_and(|gt| gt.alleles.iter().all(|a| *a == Some(0)))
+        && !(alts.all(|alt| is_unnamed(alt)) && had_no_data(record))
+}
+
+/// Read a record the way a gVCF means it, before the panel sees it.
 ///
-/// A block with a missing genotype becomes a no-call span: panel sites inside
-/// it are written as missing, never as homozygous reference. A block with a
-/// called genotype is reference-confident and needs nothing (absent sites are
-/// already homozygous reference). Either way the block itself is not emitted.
-/// Returns true when `record` was such a block.
-pub fn take_block_record(record: &RecordBuf, panel: &mut PaddedPanel, output_name: &str) -> bool {
+/// A record that names no ALT is a reference call, but missing when the file says that it had no
+/// data, or when the genotype has a copy of the unnamed allele. A block of such positions is kept
+/// for the panel sites inside it, and is no record of its own. In other records the unnamed
+/// allele is taken out, because the panel does not have it.
+pub fn read_gvcf_record(
+    record: RecordBuf,
+    panel: &mut PaddedPanel,
+    header: &vcf::Header,
+    output_name: &str,
+) -> Option<RecordBuf> {
     let alts = record.alternate_bases().as_ref();
-    if !alts.iter().all(|a| is_symbolic_block_allele(a)) {
-        return false;
+    let named: Vec<String> = alts.iter().filter(|alt| !is_unnamed(alt)).cloned().collect();
+    let has_only_names = !named.is_empty() && named.len() == alts.len();
+    if has_only_names || record.samples().values().next().is_none() {
+        return Some(record);
     }
-    let Some(end) = info_end(record) else {
-        return false;
-    };
-    let Some(start) = record.variant_start().map(|p| usize::from(p) as u64) else {
-        return false;
-    };
-    let no_call = first_sample_gt(record).is_none_or(|gt| gt.alleles.iter().all(Option::is_none));
-    if no_call {
-        let chrom = record.reference_sequence_name().to_string();
-        if let Some(claims) = panel.claims_for(&chrom, output_name) {
-            claims.no_call_spans.push((start, end.max(start)));
+    let mut gt = first_sample_gt(&record).unwrap_or_else(|| Gt {
+        alleles: vec![None; 2],
+        separators: vec!['/'],
+    });
+    let new_index = |index: usize| match index {
+        0 => Some(0),
+        _ => {
+            let alt = alts.get(index - 1)?;
+            Some(1 + named.iter().position(|name| name == alt)?)
         }
+    };
+    for allele in &mut gt.alleles {
+        *allele = allele.and_then(new_index);
     }
-    true
+    let is_missing = named.is_empty() && (gt.alleles.contains(&None) || had_no_data(&record));
+
+    if let Some(end) = block_end(&record) {
+        let start = usize::from(record.variant_start()?) as u64;
+        let claims = panel.claims_for(record.reference_sequence_name(), output_name)?;
+        if is_missing {
+            claims.no_call_spans.push((start, end));
+        }
+        gt.alleles.fill(Some(0));
+        claims.blocks.push((start, end, gt.render()));
+        return None;
+    }
+    if is_missing {
+        gt = gt.missing_like();
+    } else if alts.is_empty() {
+        return Some(record);
+    }
+    let reference = record.reference_bases();
+    Some(rebuild(&record, header, reference, &named, gt.render()))
 }
 
 /// Bases a called non-SNV variant changes: the whole REF span, or all but the
@@ -236,9 +297,9 @@ struct Place<'a> {
 }
 
 impl Place<'_> {
-    /// The chromosome's claims, which only a complete call set needs.
+    /// The chromosome's claims, for an input that says anything about sites without a record.
     fn claims(&mut self) -> Option<&mut ChromClaims> {
-        if !self.meta.absent_hom_ref {
+        if !self.meta.covers_absent_sites() {
             return None;
         }
         self.panel.claims_for(&self.chrom, &self.chrom)
@@ -280,22 +341,33 @@ impl Place<'_> {
             claims.emitted.insert(emitted_key(site));
             claims.snv_calls.insert(pos, called);
         }
-        let mut builder = RecordBuf::builder()
-            .set_reference_sequence_name(record.reference_sequence_name())
-            .set_ids(record.ids().clone())
-            .set_filters(record.filters().clone())
-            .set_reference_bases(site.ref_allele.clone())
-            .set_alternate_bases(AlternateBases::from(site.alt_alleles.clone()))
-            .set_info(strip_allele_indexed_info(record, self.header))
-            .set_samples(samples_with_gt(record.samples(), gt));
-        if let Some(start) = record.variant_start() {
-            builder = builder.set_variant_start(start);
-        }
-        if let Some(qual) = record.quality_score() {
-            builder = builder.set_quality_score(qual);
-        }
-        builder.build()
+        rebuild(record, self.header, &site.ref_allele, &site.alt_alleles, gt)
     }
+}
+
+/// `record` with other alleles and the genotype `gt` on them.
+fn rebuild(
+    record: &RecordBuf,
+    header: &vcf::Header,
+    reference: &str,
+    alts: &[String],
+    gt: String,
+) -> RecordBuf {
+    let mut builder = RecordBuf::builder()
+        .set_reference_sequence_name(record.reference_sequence_name())
+        .set_ids(record.ids().clone())
+        .set_filters(record.filters().clone())
+        .set_reference_bases(reference)
+        .set_alternate_bases(AlternateBases::from(alts.to_vec()))
+        .set_info(strip_allele_indexed_info(record, header))
+        .set_samples(samples_with_gt(record.samples(), gt));
+    if let Some(start) = record.variant_start() {
+        builder = builder.set_variant_start(start);
+    }
+    if let Some(qual) = record.quality_score() {
+        builder = builder.set_quality_score(qual);
+    }
+    builder.build()
 }
 
 fn strip_allele_indexed_info(
@@ -522,11 +594,28 @@ fn overlaps(spans: &[(u64, u64)], start: u64, end: u64) -> bool {
     spans.get(i).is_some_and(|&(s, _)| s <= end)
 }
 
-/// Emit every panel record the input did not write, for each chromosome the
-/// input touched, as homozygous reference (or missing, inside a no-call block
-/// or under a called deletion, or at a position whose own call was missing).
+/// The genotype of the gVCF blocks that together cover `start..=end`, all reference calls.
+fn block_genotype(blocks: &[(u64, u64, String)], start: u64, end: u64) -> Option<&str> {
+    let mut next = blocks.partition_point(|block| block.0 <= start);
+    let (_, covered, genotype) = blocks.get(next.checked_sub(1)?)?;
+    let mut covered = *covered;
+    while covered < end {
+        let block = blocks.get(next).filter(|block| block.0 == covered + 1)?;
+        covered = block.1;
+        next += 1;
+    }
+    (covered >= start).then_some(genotype)
+}
+
+/// Emit the panel records that the input covers and did not write, for each
+/// chromosome the input touched: in a complete call set all of them, otherwise
+/// those in its gVCF blocks. They are homozygous reference, or missing: inside a
+/// no-call block, under a called deletion, at a position whose own call was
+/// missing, and where the panel's REF is not what the genome reads.
 pub fn fill_absent_panel_records(
     panel: &mut PaddedPanel,
+    absent_hom_ref: bool,
+    reference: Option<&ReferenceGenome>,
     mut push: impl FnMut(RecordBuf) -> Result<()>,
 ) -> Result<()> {
     let all_claims = std::mem::take(&mut panel.claims);
@@ -536,37 +625,52 @@ pub fn fill_absent_panel_records(
     for (panel_chrom, claims) in all_claims {
         let no_call = merge_spans(claims.no_call_spans);
         let altered = merge_spans(claims.altered_spans);
+        let mut blocks = claims.blocks;
+        blocks.sort_unstable();
         for site in index.sites_on(&panel_chrom) {
             if claims.emitted.contains(&emitted_key(&site)) {
                 continue;
             }
             let pos = site.pos;
             let end = pos + (site.ref_allele.len() as u64).saturating_sub(1);
+            let block = block_genotype(&blocks, pos, end);
+            if block.is_none() && !absent_hom_ref {
+                continue;
+            }
+            let hom_ref = block.unwrap_or("0/0");
+            let is_reference = || {
+                let bases = site.ref_allele.to_ascii_uppercase();
+                (pos..).zip(bases.chars()).all(|(at, base)| {
+                    reference.is_some_and(|r| r.base(&claims.output_name, at).ok() == Some(base))
+                })
+            };
             let call = claims.snv_calls.get(&pos);
-            let missing = "./.".to_string();
-            let gt = if overlaps(&no_call, pos, end) {
-                qc.fill_missing_no_call += 1;
-                missing
-            } else if overlaps(&altered, pos, end) {
-                qc.fill_missing_overlap += 1;
-                missing
-            } else if let Some(None) = call {
-                qc.fill_missing_no_call += 1;
-                missing
-            } else {
-                let codes: Vec<String> = match call {
-                    // Split representation: an allele that is not this
-                    // record's ALT counts as its REF.
-                    Some(Some(alleles)) if site.is_snv() => alleles
+            let missing_because = match call {
+                Some(Some(_)) if site.is_snv() => None,
+                Some(None) => Some(&mut qc.fill_missing_no_call),
+                _ if overlaps(&no_call, pos, end) => Some(&mut qc.fill_missing_no_call),
+                _ if overlaps(&altered, pos, end) => Some(&mut qc.fill_missing_overlap),
+                _ if !is_reference() => Some(&mut qc.snv_reference_mismatch),
+                _ => None,
+            };
+            let gt = match (missing_because, call) {
+                (Some(count), _) => {
+                    *count += 1;
+                    hom_ref.replace('0', ".")
+                }
+                // Split representation: an allele that is not this record's ALT counts as its REF.
+                (None, Some(Some(alleles))) if site.is_snv() => {
+                    let codes: Vec<String> = alleles
                         .iter()
                         .map(|a| site.allele_index(a).unwrap_or(0).to_string())
-                        .collect(),
-                    _ => vec!["0".to_string(); 2],
-                };
-                if codes.iter().all(|c| c == "0") {
-                    qc.fill_hom_ref += 1;
+                        .collect();
+                    qc.fill_hom_ref += usize::from(codes.iter().all(|code| code == "0"));
+                    codes.join("/")
                 }
-                codes.join("/")
+                _ => {
+                    qc.fill_hom_ref += 1;
+                    hom_ref.to_string()
+                }
             };
             let Ok(start) = Position::try_from(pos as usize) else {
                 continue;

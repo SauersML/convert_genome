@@ -19,20 +19,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # MacOS ARM (Apple Silicon) - GH Actions uses M1
-          - os: macos-14
-            target: aarch64-apple-darwin
-            artifact_name: convert_genome
-            asset_name: convert_genome-macos-arm64
-            cpu: apple-m1
-
-          # MacOS Intel - use macos-15-intel which runs on Intel hardware
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            artifact_name: convert_genome
-            asset_name: convert_genome-macos-intel
-            cpu: x86-64-v3
-
           # Linux x86_64 (ubuntu-22.04 for wider glibc compatibility)
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -46,6 +32,20 @@ jobs:
             artifact_name: convert_genome
             asset_name: convert_genome-linux-arm64
             cpu: neoverse-n1
+
+          # MacOS ARM (Apple Silicon)
+          - os: macos-15
+            target: aarch64-apple-darwin
+            artifact_name: convert_genome
+            asset_name: convert_genome-macos-arm64
+            cpu: apple-m1
+
+          # MacOS Intel - use macos-15-intel which runs on Intel hardware
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact_name: convert_genome
+            asset_name: convert_genome-macos-intel
+            cpu: x86-64-v3
 
           # Windows x86_64
           - os: windows-latest
@@ -93,6 +93,22 @@ jobs:
         run: |
           Copy-Item target/${{ matrix.target }}/release/${{ matrix.artifact_name }} -Destination ${{ matrix.asset_name }}.exe
           Compress-Archive -Path ${{ matrix.asset_name }}.exe -DestinationPath ${{ matrix.asset_name }}.zip
+
+      # Unpacked the way install.sh does it.
+      - name: Start the packaged program
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset_name }}
+        run: |
+          unpacked=$(mktemp -d)
+          if [ "$RUNNER_OS" = Windows ]; then
+            "$SYSTEMROOT/System32/tar.exe" -xf "$PWD/$ASSET.zip" -C "$unpacked"
+          else
+            tar -xzf "$ASSET.tar.gz" -C "$unpacked"
+          fi
+          version=$("$unpacked/$ASSET" --version)
+          echo "$version"
+          [ "$version" = "convert_genome $(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" ]
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4

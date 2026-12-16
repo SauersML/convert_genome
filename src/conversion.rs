@@ -1,5 +1,6 @@
+use crate::changed_sites::{ChangedSites, REFCHANGED_KEY};
 use crate::cli::Sex;
-use crate::reference::{ParBoundaries, RCRS_LENGTH, canonical_key};
+use crate::reference::{ParBoundaries, RCRS_LENGTH, UCSC_HG19_CHRM_LENGTH, canonical_key};
 use std::{collections::HashSet, fs, io, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, anyhow};
@@ -24,7 +25,10 @@ use noodles::vcf::{
         io::Write as VariantRecordWrite,
         record::samples::keys::key as format_key,
         record::samples::series::value::genotype::Phasing,
-        record_buf::{RecordBuf, Samples, samples::sample::Value},
+        record_buf::{
+            RecordBuf, Samples,
+            samples::sample::{Value, value::Array},
+        },
     },
 };
 use rayon::prelude::*;
@@ -478,14 +482,16 @@ fn settle_strand(
     }
 }
 
-/// Whether the input's mitochondrial positions are on the revised Cambridge sequence whatever it
-/// calls the contig: always for arrays (no header), by contig length for a VCF.
-fn mitochondrion_is_rcrs(input_header: Option<&vcf::Header>) -> bool {
-    input_header.is_none_or(|header| {
-        header.contigs().iter().any(|(name, contig)| {
-            canonical_key(name) == "MT" && contig.length().map(|n| n as u64) == Some(RCRS_LENGTH)
-        })
-    })
+/// The length of the mitochondrial sequence that the input is numbered on, if anything but the
+/// contig's name tells it. Arrays (no header) and GRCh38 use the revised Cambridge sequence.
+fn mitochondrion_length(input_header: Option<&vcf::Header>, source_build: &str) -> Option<u64> {
+    let header = match input_header {
+        Some(header) if canonical_build(source_build) != Some("GRCh38") => header,
+        _ => return Some(RCRS_LENGTH),
+    };
+    let mut contigs = header.contigs().iter();
+    let (_, contig) = contigs.find(|(name, _)| canonical_key(name) == "MT")?;
+    contig.length().map(|length| length as u64)
 }
 
 /// Convert the provided input file into VCF, BCF, or PLINK.
@@ -556,7 +562,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         }
     }
 
-    let input_qc = input_header
+    let mut input_qc = input_header
         .as_ref()
         .map(crate::panel_apply::InputQcMeta::from_header)
         .unwrap_or_default();
@@ -584,27 +590,71 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         if let Some(input_header) = &mut input_header {
             describe(input_header, &source.undescribed);
         }
+        input_qc.has_blocks = source.has_blocks;
         Box::new(source)
     };
 
-    let header = build_header(&config, reference.as_ref(), input_header.as_ref())?;
-    let needs_sort = liftover_chain.is_some() || config.standardize || config.panel.is_some();
+    if liftover_chain.is_some() && config.panel.is_some() && input_qc.covers_absent_sites() {
+        return Err(anyhow!(
+            "The input does not name its homozygous reference sites one by one, so they cannot be lifted to {}, and the panel's sites would get wrong genotypes. Use a panel in the input's own build, and convert to that build.",
+            config.assembly
+        ));
+    }
+
+    let mut header = build_header(&config, reference.as_ref(), input_header.as_ref())?;
+    let is_lifted = liftover_chain.is_some();
+    let needs_sort = is_lifted || config.standardize || config.panel.is_some();
+    let source_build = build_detection
+        .as_ref()
+        .map_or(&config.assembly, |d| &d.detected_build);
+    let mitochondrion_length = mitochondrion_length(input_header.as_ref(), source_build);
+    let has_chrm = |header: &vcf::Header| {
+        let mut names = header.contigs().keys();
+        names.any(|name| canonical_key(name) == "MT" && name.ends_with(['M', 'm']))
+    };
+    if mitochondrion_length.is_none() && input_header.as_ref().is_some_and(has_chrm) {
+        tracing::warn!(
+            "The input's header gives no length for chrM. In GRCh37 files that name stands for two sequences, of 16,569 and 16,571 bases, with different positions. Mitochondrial calls are taken as if on {}.",
+            if is_lifted { "the longer one" } else { "the reference's" }
+        );
+    }
 
     if let Some(chain) = liftover_chain {
         tracing::info!("Applying liftover adapter...");
         let target_reference = reference
             .clone()
             .context("liftover needs the target reference")?;
-        source = Box::new(LiftoverAdapter::new(
-            source,
-            chain,
-            target_reference,
-            mitochondrion_is_rcrs(input_header.as_ref()),
-        ));
+        let is_rcrs = mitochondrion_length == Some(RCRS_LENGTH);
+        let mut adapter = LiftoverAdapter::new(source, chain, target_reference, is_rcrs);
+        if input_qc.covers_absent_sites() {
+            header.infos_mut().insert(
+                REFCHANGED_KEY.to_string(),
+                Map::<InfoMap>::new(
+                    Number::Count(0),
+                    Type::Flag,
+                    "Not in the input: the genotype follows from the base that the input's build has here",
+                ),
+            );
+            adapter = adapter.with_changed_sites(ChangedSites::new(
+                load_source_reference(source_build)?,
+                input_qc.absent_hom_ref,
+                config.set_failed_calls_missing,
+                config.sex.unwrap_or(Sex::Unknown),
+                config.par_boundaries.clone(),
+            ));
+        } else if input_header.is_some() {
+            tracing::warn!(
+                "Where {} has another base than {source_build}, a site without a record now stands for the wrong genotype if the input lists only differences from {source_build}. If it is complete, add the header line ##pgsAbsentGenotypes=HomRef, and these sites get records.",
+                config.assembly
+            );
+        }
+        source = Box::new(adapter);
     }
 
     let mut summary = crate::ConversionSummary::default();
     let ctx = ProcessingContext {
+        mitochondrion_length,
+        is_lifted,
         reference: reference.as_ref(),
         header: &header,
         config: &config,
@@ -784,8 +834,28 @@ struct ProcessingContext<'a> {
     config: &'a ConversionConfig,
     panel: Option<&'a parking_lot::Mutex<crate::panel::PaddedPanel>>,
     needs_sort: bool,
+    is_lifted: bool,
+    mitochondrion_length: Option<u64>,
     /// What the input's own header says about it (strand prior, completeness).
     input_qc: crate::panel_apply::InputQcMeta,
+}
+
+impl ProcessingContext<'_> {
+    /// Whether the record is on the other mitochondrial sequence than the reference: hg19 calls an
+    /// older one `chrM`, with other bases at the same positions. `MT` is the revised one.
+    fn is_on_another_mitochondrion(&self, record: &RecordBuf) -> bool {
+        let name = record.reference_sequence_name();
+        if self.is_lifted || canonical_key(name) != "MT" {
+            return false;
+        }
+        let by_name = (!name.ends_with(['M', 'm'])).then_some(RCRS_LENGTH);
+        let known = self.reference.and_then(|reference| reference.contig(name));
+        known
+            .map(|contig| contig.length)
+            .filter(|length| [RCRS_LENGTH, UCSC_HG19_CHRM_LENGTH].contains(length))
+            .zip(self.mitochondrion_length.or(by_name))
+            .is_some_and(|(reference, input)| reference != input)
+    }
 }
 
 /// Apply standardize + panel harmonization + normalize to a single record.
@@ -799,21 +869,27 @@ fn transform_record(
 ) -> Option<RecordBuf> {
     // First, because a gVCF block passes its genotype on to the panel sites inside it.
     if ctx.config.set_failed_calls_missing && failed_filters(&record).next().is_some() {
-        set_genotypes_missing(&mut record);
+        set_genotypes_missing(&mut record, |_| true);
     }
 
-    if ctx.input_qc.absent_hom_ref
-        && let Some(panel_cell) = ctx.panel
-    {
+    if (ctx.config.standardize || ctx.panel.is_some()) && ctx.is_on_another_mitochondrion(&record) {
+        summary.reference_failures += 1;
+        return None;
+    }
+
+    if let Some(panel) = ctx.panel {
         let chrom = record.reference_sequence_name().to_string();
         let output_name = ctx
             .reference
             .and_then(|r| r.resolve_contig_name(&chrom))
             .map(str::to_string)
             .unwrap_or(chrom);
-        if crate::panel_apply::take_block_record(&record, &mut panel_cell.lock(), &output_name) {
-            return None;
-        }
+        record = crate::panel_apply::read_gvcf_record(
+            record,
+            &mut panel.lock(),
+            ctx.header,
+            &output_name,
+        )?;
     }
 
     let mut final_record = if ctx.config.standardize {
@@ -874,7 +950,11 @@ fn transform_record(
     }
     summary.failed_filter_records += usize::from(has_failed);
     normalize_record(&mut final_record);
-    summary.record_emission(!final_record.alternate_bases().as_ref().is_empty());
+    if ctx.is_lifted && final_record.info().get(REFCHANGED_KEY).is_some() {
+        summary.changed_reference_records += 1;
+    } else {
+        summary.record_emission(!final_record.alternate_bases().as_ref().is_empty());
+    }
     Some(final_record)
 }
 
@@ -955,13 +1035,18 @@ where
         }
     }
 
-    if ctx.input_qc.absent_hom_ref
+    if ctx.input_qc.covers_absent_sites()
         && let Some(panel) = ctx.panel
     {
-        crate::panel_apply::fill_absent_panel_records(&mut panel.lock(), |record| {
-            summary.record_emission(true);
-            emit(record)
-        })?;
+        crate::panel_apply::fill_absent_panel_records(
+            &mut panel.lock(),
+            ctx.input_qc.absent_hom_ref,
+            ctx.reference,
+            |record| {
+                summary.record_emission(true);
+                emit(record)
+            },
+        )?;
     }
 
     if let Some(sorter) = sorter {
@@ -995,10 +1080,12 @@ fn merge_summary(into: &mut crate::ConversionSummary, delta: &crate::ConversionS
     into.invalid_genotypes += delta.invalid_genotypes;
     into.symbolic_allele_records += delta.symbolic_allele_records;
     into.parse_errors += delta.parse_errors;
+    into.calls_without_reads += delta.calls_without_reads;
     into.liftover_unmapped += delta.liftover_unmapped;
     into.liftover_ambiguous += delta.liftover_ambiguous;
     into.liftover_incompatible += delta.liftover_incompatible;
     into.liftover_straddled += delta.liftover_straddled;
+    into.changed_reference_records += delta.changed_reference_records;
     into.liftover_contig_missing += delta.liftover_contig_missing;
 }
 
@@ -1044,13 +1131,14 @@ fn normalize_record(record: &mut RecordBuf) {
 }
 
 /// The filters that the record failed.
-fn failed_filters(record: &RecordBuf) -> impl Iterator<Item = &String> {
+pub(crate) fn failed_filters(record: &RecordBuf) -> impl Iterator<Item = &String> {
     let filters = record.filters().as_ref().iter();
     filters.filter(|filter| *filter != "PASS")
 }
 
-/// Make the genotypes missing, and the dosages and probabilities that say the same.
-fn set_genotypes_missing(record: &mut RecordBuf) {
+/// Make the genotypes of the chosen samples missing, and the dosages and probabilities that say the
+/// same.
+fn set_genotypes_missing(record: &mut RecordBuf, chosen: impl Fn(&[Option<Value>]) -> bool) {
     let keys = record.samples().keys().clone();
     let without_call = |(name, value): (&String, &Option<Value>)| match (name.as_str(), value) {
         ("DS" | "HDS" | "GP", _) => None,
@@ -1064,11 +1152,61 @@ fn set_genotypes_missing(record: &mut RecordBuf) {
         .samples()
         .values()
         .map(|sample| {
+            if !chosen(sample.values()) {
+                return sample.values().to_vec();
+            }
             let fields = keys.as_ref().iter().zip(sample.values());
             fields.map(without_call).collect()
         })
         .collect();
     *record.samples_mut() = Samples::new(keys, samples);
+}
+
+/// Set reference calls without data to missing, and say whether there were any. They have a depth
+/// of 0, as in a joint call where only other people had reads. A dosage or probabilities of its own
+/// protect such a call, because it was imputed. Probabilities that are all 0 mean no data too.
+pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) -> bool {
+    let keys = record.samples().keys().as_ref();
+    let index = |name: &str| keys.get_index_of(name);
+    let Some(genotype) = index(format_key::GENOTYPE) else {
+        return false;
+    };
+    let [depth, dosage, probabilities] = ["DP", "DS", "GP"].map(index);
+    let is_without_reads = |sample: &[Option<Value>]| {
+        let field = |index: Option<usize>| sample.get(index?).and_then(Option::as_ref);
+        let is_reference = match field(Some(genotype)) {
+            Some(Value::Genotype(call)) => {
+                let mut alleles = call.as_ref().iter();
+                alleles.all(|allele| allele.position() == Some(0))
+            }
+            _ => false,
+        };
+        let has_no_reads = matches!(field(depth), Some(Value::Integer(0)));
+        let is_imputed = [dosage, probabilities].map(field).into_iter().flatten().any(has_a_value);
+        let is_all_zero = matches!(
+            field(probabilities),
+            Some(Value::Array(Array::Float(values))) if !values.is_empty() && values.iter().all(|value| *value == Some(0.0))
+        );
+        is_reference && (is_all_zero || (has_no_reads && !is_imputed))
+    };
+    let is_affected = {
+        let mut samples = record.samples().values();
+        samples.any(|sample| is_without_reads(sample.values()))
+    };
+    if is_affected {
+        set_genotypes_missing(record, is_without_reads);
+    }
+    is_affected
+}
+
+/// Whether a field has at least one value: a list such as `.,.` has none.
+fn has_a_value(field: &Value) -> bool {
+    match field {
+        Value::Array(Array::Float(values)) => values.iter().any(Option::is_some),
+        Value::Array(Array::Integer(values)) => values.iter().any(Option::is_some),
+        Value::String(text) => text.chars().any(|c| !matches!(c, '.' | ',')),
+        _ => true,
+    }
 }
 
 /// `0|12` as `.|.`
