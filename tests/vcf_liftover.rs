@@ -4,9 +4,11 @@ use anyhow::{Context, Result};
 use assert_fs::{TempDir, prelude::*};
 use convert_genome::cli::Sex;
 use convert_genome::conversion::ConversionConfig;
+use convert_genome::inference::detect_build_from_variant_file;
 use convert_genome::input::InputFormat;
 use convert_genome::liftover::ChainRegistry;
 use convert_genome::reference::ReferenceGenome;
+use convert_genome::source_ref::canonical_build;
 use convert_genome::{ConversionSummary, OutputFormat, convert_dtc_file};
 use serial_test::serial;
 
@@ -179,6 +181,31 @@ fn a_call_keeps_its_bases_where_the_builds_read_different_ones() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// A large cohort can have more than the sites that detection looks at on the first 177 kb of
+/// chromosome 1, which are the same in both builds.
+#[test]
+#[serial]
+fn the_shared_start_of_chromosome_1_does_not_use_up_the_sites_for_detection() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (hg19, hg38) = ensure_reference_paths()?;
+    let hg19 = ReferenceGenome::open(&hg19, None)?;
+    let hg38 = ReferenceGenome::open(&hg38, None)?;
+    let telling = find_positions_with_base_diff(&hg19, &hg38, None, "chr1", 20)?;
+    let positions: Vec<u64> = (20_001..170_001).step_by(100).chain(telling).collect();
+    let refs = positions
+        .iter()
+        .map(|position| Ok(hg19.base("chr1", *position)?.to_ascii_uppercase()))
+        .collect::<Result<Vec<_>>>()?;
+    let input = temp.child("input.vcf");
+    write_vcf(input.path(), "chr1", &positions, &refs)?;
+
+    let detection = detect_build_from_variant_file(input.path(), InputFormat::Vcf)?.unwrap();
+    assert_eq!((detection.sites, detection.hg19_matches.plus), (20, 20));
+    assert_eq!(detection.hg38_matches.plus, 0);
+    assert_eq!(canonical_build(&detection.detected_build), Some("GRCh37"));
     Ok(())
 }
 

@@ -19,6 +19,9 @@ use crate::source_ref::{canonical_build, complement, load_source_reference};
 
 /// Sites compared with both builds; the match rates settle long before this many.
 const BUILD_DETECTION_SITES: usize = 1000;
+/// Chromosome 1 starts with the same 177 kb in GRCh37 and GRCh38. The first sites of a large cohort
+/// can all lie there.
+const SHARED_START_OF_CHR1: u64 = 200_000;
 
 /// Matches credited to each build up front, so that a few sites cannot look decisive.
 const PRIOR_MATCHES: f64 = 50.0;
@@ -272,6 +275,7 @@ pub fn detect_build_from_variant_file(
             && let [base] = record.reference_bases().to_ascii_uppercase().as_bytes()
             && b"ACGT".contains(base)
             && canonical_key(chrom) != "MT"
+            && (canonical_key(chrom) != "1" || usize::from(start) as u64 > SHARED_START_OF_CHR1)
         {
             sites.push((
                 chrom.to_string(),
