@@ -52,7 +52,7 @@ directories = "6.0.0"
 pyo3 = { version = "0.26", optional = true }
 
 [build-dependencies]
-grep = "0.4"
+regex = "1"
 walkdir = "2.5"
 
 [dev-dependencies]

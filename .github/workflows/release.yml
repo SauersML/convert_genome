@@ -12,7 +12,6 @@ on:
         default: false
 
 env:
-  GNOMON_SKIP_LINT_CHECKS: "1"
   CARGO_TERM_COLOR: always
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -109,7 +108,6 @@ jobs:
       - name: Build
         shell: bash
         env:
-          GNOMON_SKIP_LINT_CHECKS: "1"
           RUSTFLAGS: "-C target-cpu=${{ matrix.cpu }}"
         run: cargo build --release --target ${{ matrix.target }}
 
