@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{self, Write},
+    io::{self, Seek, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -14,7 +14,7 @@ use zip::ZipArchive;
 
 const FASTA_EXTENSIONS: &[&str] = &["fa", "fasta", "fna", "fa.gz", "fasta.gz", "fna.gz"];
 
-/// How often to try a download whose connection is refused or dropped.
+/// How many times in a row a download may fail without getting further.
 const DOWNLOAD_ATTEMPTS: u32 = 4;
 
 pub struct RemoteResource {
@@ -54,19 +54,26 @@ pub fn fetch_remote_resource(url: &Url) -> Result<RemoteResource> {
     })
 }
 
+/// Download `url`, going on from where a dropped connection stopped.
 fn download_with_retries(url: &Url, destination: &Path) -> Result<()> {
-    let mut wait = Duration::from_secs(2);
-    for attempt in 1..DOWNLOAD_ATTEMPTS {
-        match download_to_path(url, destination) {
-            Err(error) if is_connection_failure(&error) => {
-                tracing::warn!(%url, attempt, %error, "download failed, trying again");
-                std::thread::sleep(wait);
-                wait *= 2;
-            }
-            outcome => return outcome,
+    let mut file = File::create(destination)
+        .with_context(|| format!("failed to create {}", destination.display()))?;
+    let mut furthest = 0;
+    let mut failures = 0;
+    while let Err(error) = download_rest(url, &mut file) {
+        let received = file.stream_position()?;
+        if received > furthest {
+            furthest = received;
+            failures = 0;
         }
+        failures += 1;
+        if failures == DOWNLOAD_ATTEMPTS || !is_connection_failure(&error) {
+            return Err(error);
+        }
+        tracing::warn!(%url, received, %error, "download interrupted, trying again");
+        std::thread::sleep(Duration::from_secs(1u64 << failures));
     }
-    download_to_path(url, destination)
+    Ok(())
 }
 
 /// Whether the connection failed, which may pass, rather than the server refusing the request.
@@ -83,17 +90,17 @@ fn is_connection_failure(error: &anyhow::Error) -> bool {
     })
 }
 
-fn download_to_path(url: &Url, destination: &Path) -> Result<()> {
+/// Append to `file` the part of `url` that it does not hold yet.
+fn download_rest(url: &Url, file: &mut File) -> Result<()> {
+    let received = file.stream_position()?;
     let mut easy = Easy::new();
     easy.url(url.as_str())?;
     easy.follow_location(true)?;
     easy.accept_encoding("identity")?;
     easy.fail_on_error(true)?;
+    easy.resume_from(received)?;
 
-    let mut file = File::create(destination)
-        .with_context(|| format!("failed to create {}", destination.display()))?;
     let mut write_error: Option<io::Error> = None;
-
     let performed = {
         let mut transfer = easy.transfer();
         transfer.write_function(|data| {
@@ -108,16 +115,17 @@ fn download_to_path(url: &Url, destination: &Path) -> Result<()> {
     };
 
     if let Some(err) = write_error {
-        return Err(err).with_context(|| {
-            format!(
-                "failed to write downloaded data to {}",
-                destination.display()
-            )
-        });
+        return Err(err).context("failed to write downloaded data");
     }
-
-    performed?;
-    Ok(())
+    match performed {
+        Err(err) if received > 0 && err.is_range_error() => {
+            // This server only sends whole files.
+            file.set_len(0)?;
+            file.rewind()?;
+            download_rest(url, file)
+        }
+        outcome => Ok(outcome?),
+    }
 }
 
 fn prepare_downloaded_file(base_dir: &Path, path: &Path) -> Result<PathBuf> {
@@ -227,13 +235,26 @@ mod tests {
         Url::parse(&format!("http://{address}/ref.fa")).unwrap()
     }
 
+    const CUT_SHORT: &str =
+        "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n>chr1\nAC";
+    const WHOLE: &str =
+        "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n>chr1\nACGT\n";
+
     #[test]
-    fn a_dropped_connection_is_tried_again_from_the_start() {
+    fn a_dropped_download_goes_on_where_it_stopped() {
         let url = serve(&[
             "",
-            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n>chr1\nAC",
-            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n>chr1\nACGT\n",
+            CUT_SHORT,
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-10/11\r\nContent-Length: 3\r\nConnection: close\r\n\r\nGT\n",
         ]);
+        let resource = fetch_remote_resource(&url).unwrap();
+        let contents = fs::read_to_string(resource.local_path()).unwrap();
+        assert_eq!(contents, ">chr1\nACGT\n");
+    }
+
+    #[test]
+    fn a_server_that_cannot_resume_is_asked_for_the_whole_file() {
+        let url = serve(&[CUT_SHORT, WHOLE, WHOLE]);
         let resource = fetch_remote_resource(&url).unwrap();
         let contents = fs::read_to_string(resource.local_path()).unwrap();
         assert_eq!(contents, ">chr1\nACGT\n");
