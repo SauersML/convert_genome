@@ -178,8 +178,9 @@ fn main() {
     }
 
     // As a dependency, this crate has fixed sources: a lint could only break someone else's build.
-    if std::env::var_os("DOCS_RS").is_some() || std::env::var_os("CARGO_PRIMARY_PACKAGE").is_none()
-    {
+    // Cargo sets this variable when it compiles a build script, not when it runs one.
+    let is_dependency = option_env!("CARGO_PRIMARY_PACKAGE").is_none();
+    if is_dependency || std::env::var_os("DOCS_RS").is_some() {
         return;
     }
 
