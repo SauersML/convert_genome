@@ -186,20 +186,17 @@ fn detect_build_from_variants(
         tracing::warn!("Only {} variants for build detection", variants.len());
     }
 
-    // Ensure we have cached references (downloads if needed, uses cache otherwise)
     let refs_dir = crate::source_ref::convert_genome_refs_dir()?;
     let hg19_path = refs_dir.join("hg19.fa");
     let hg38_path = refs_dir.join("hg38.fa");
 
-    // Pre-cache both references if they don't exist
-    // This downloads once and reuses forever
     if !hg19_path.exists() || !hg38_path.exists() {
         tracing::info!("Caching reference genomes for build detection");
         crate::source_ref::load_source_reference("GRCh37")?;
         crate::source_ref::load_source_reference("GRCh38")?;
     }
 
-    // Call check_build with our cached paths - no downloads, no MD5 checks
+    // Given paths, check_build neither downloads nor checksums the references.
     let result = check_build::detect_build_from_positions_with_refs(
         variants,
         hg19_path.to_string_lossy().as_ref(),
@@ -273,28 +270,22 @@ pub fn infer_sex_detail_from_variant_file(
 /// A homozygous call stands in for the reference base, which it usually is; a heterozygous one does
 /// not say which of its alleles is the reference.
 pub fn detect_build_from_dtc(records: &[DtcRecord]) -> Result<BuildDetectionResult> {
-    let mut variants = Vec::with_capacity(MAX_BUILD_SITES);
-    for rec in records
+    let variants: Vec<_> = records
         .iter()
-        .filter(|rec| is_autosome(&rec.chromosome))
+        .filter(|record| is_autosome(&record.chromosome))
         .take(5 * MAX_BUILD_SITES)
-    {
-        if variants.len() >= MAX_BUILD_SITES {
-            break;
-        }
-        if let [Allele::Base(first), Allele::Base(second)] =
-            dtc::parse_genotype(&rec.genotype).as_slice()
-            && first == second
-            && first.len() == 1
-        {
-            variants.push(check_build::Variant {
-                chrom: rec.chromosome.clone(),
-                pos: rec.position,
-                ref_base: first.clone(),
-            });
-        }
-    }
-
+        .filter_map(|record| match &dtc::parse_genotype(&record.genotype)[..] {
+            [Allele::Base(a), Allele::Base(b)] if a == b && a.len() == 1 => {
+                Some(check_build::Variant {
+                    chrom: record.chromosome.clone(),
+                    pos: record.position,
+                    ref_base: a.clone(),
+                })
+            }
+            _ => None,
+        })
+        .take(MAX_BUILD_SITES)
+        .collect();
     detect_build_from_variants(&variants)?
         .ok_or_else(|| anyhow::anyhow!("No variants available for build detection"))
 }
@@ -311,53 +302,30 @@ fn classify_chromosome(chrom: &str) -> Chromosome {
 
 /// Check if a genotype string represents a heterozygous call.
 fn is_heterozygous(genotype: &str) -> bool {
-    let alleles = dtc::parse_genotype(genotype);
-
-    if alleles.len() != 2 {
-        return false;
-    }
-
-    // Heterozygous if the two alleles are different (and neither is missing)
-    match (&alleles[0], &alleles[1]) {
-        (Allele::Base(a), Allele::Base(b)) => !a.eq_ignore_ascii_case(b),
-        (Allele::Missing, _) | (_, Allele::Missing) => false,
-        (a, b) => a != b,
+    match dtc::parse_genotype(genotype).as_slice() {
+        [Allele::Missing, _] | [_, Allele::Missing] => false,
+        [a, b] => a != b,
+        _ => false,
     }
 }
 
+/// `None` when the record has no call. Readers give a GT as a parsed genotype.
 fn first_sample_is_heterozygous(record: &noodles::vcf::variant::RecordBuf) -> Option<bool> {
-    let keys = record.samples().keys();
-    let gt_index = keys.as_ref().iter().position(|k| k.as_str() == "GT")?;
-    let mut samples = record.samples().values();
-    let first_sample = samples.next()?;
-    let value = first_sample.values().get(gt_index)?.as_ref()?;
-
-    match value {
-        Value::Genotype(genotype) => {
-            let alleles = genotype.as_ref();
-            if alleles.is_empty() {
-                return None;
-            }
-            let observed: Vec<usize> = alleles.iter().filter_map(|a| a.position()).collect();
-            if observed.is_empty() {
-                return None;
-            }
-            if observed.len() == 1 {
-                return Some(false);
-            }
-            Some(observed[0] != observed[1])
-        }
-        Value::String(genotype) => {
-            let parts: Vec<&str> = genotype.split(['/', '|']).collect();
-            if parts.is_empty() || parts.iter().any(|p| p.is_empty() || *p == ".") {
-                return None;
-            }
-            if parts.len() == 1 {
-                return Some(false);
-            }
-            Some(parts[0] != parts[1])
-        }
-        _ => None,
+    let samples = record.samples();
+    let gt_index = samples.keys().as_ref().get_index_of("GT")?;
+    let sample = samples.values().next()?;
+    let Some(Some(Value::Genotype(genotype))) = sample.values().get(gt_index) else {
+        return None;
+    };
+    let called: Vec<usize> = genotype
+        .as_ref()
+        .iter()
+        .filter_map(|allele| allele.position())
+        .collect();
+    match called[..] {
+        [] => None,
+        [_] => Some(false),
+        [a, b, ..] => Some(a != b),
     }
 }
 

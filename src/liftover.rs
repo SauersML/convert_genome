@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -9,6 +10,7 @@ use noodles::vcf::variant::record_buf::RecordBuf;
 use rust_lapper::{Interval, Lapper};
 use url::Url;
 
+use crate::harmonize::complement;
 use crate::input::VariantSource;
 use crate::reference::{RCRS_LENGTH, ReferenceError, ReferenceGenome, canonical_key};
 use crate::remote::fetch_remote_resource;
@@ -57,25 +59,18 @@ impl From<ReferenceError> for LiftoverError {
     }
 }
 
-/// A mapped segment in the destination genome.
+/// A block of a chain: where its first base lies in both genomes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ChainMapping {
-    /// Chain ID (from chain header)
+struct ChainBlock {
     chain_id: u32,
-    /// Chain score (from chain header)
     chain_score: u64,
-    /// Destination chromosome ID (internal)
-    dest_chrom_id: u32,
-    /// Destination start (qStart)
-    dest_start: u64,
-    /// Destination end (qEnd)
-    dest_end: u64,
-    /// Destination strand (qStrand)
-    dest_strand: Strand,
-    /// Destination size (qSize) - needed for reverse strand coordinate correction
-    dest_size: u64,
-    /// Source start (tStart) - needed for offset calculation
     source_start: u64,
+    dest_chrom: Arc<str>,
+    /// Counted from the end of the contig when the strand is reverse.
+    dest_start: u64,
+    dest_strand: Strand,
+    /// Length of the destination contig.
+    dest_size: u64,
 }
 
 /// A map of genomic intervals from Source to Destination.
@@ -84,10 +79,8 @@ struct ChainMapping {
 /// - Source = Target (tName)
 /// - Destination = Query (qName)
 pub struct ChainMap {
-    /// Map from Source Chromosome -> IntervalTree of Mappings
-    map: HashMap<String, Arc<Lapper<u64, ChainMapping>>>,
-    /// Intern table for target chromosomes
-    target_chroms: Vec<String>,
+    /// Source contig, with and without its `chr` prefix, to its blocks.
+    map: HashMap<String, Arc<Lapper<u64, ChainBlock>>>,
 }
 
 impl ChainMap {
@@ -99,267 +92,120 @@ impl ChainMap {
     }
 
     /// Parse chain file content.
-    pub fn from_reader<R: BufRead>(mut reader: R) -> Result<Self> {
-        let mut map: HashMap<String, Vec<Interval<u64, ChainMapping>>> = HashMap::new();
-        let mut target_chroms: Vec<String> = Vec::new();
-        let mut target_chrom_indices: HashMap<String, u32> = HashMap::new();
-        let mut line = String::new();
+    pub fn from_reader<R: BufRead>(reader: R) -> Result<Self> {
+        let mut blocks: HashMap<String, Vec<Interval<u64, ChainBlock>>> = HashMap::new();
+        // The source contig of the current chain, and its next block.
+        let mut chain: Option<(String, ChainBlock)> = None;
 
-        // Current header info
-        struct Header {
-            score: u64,
-            t_name: String,
-            // t_size: u64,
-            // t_strand: char,
-            t_start: u64,
-            // t_end: u64, // Unused
-            q_name: String,
-            q_size: u64,
-            q_strand: Strand,
-            q_start: u64,
-            chain_id: u32,
-            // q_end: u64,
-            // id: String,
-        }
-        let mut current_header: Option<Header> = None;
-
-        while reader.read_line(&mut line)? > 0 {
-            if line.trim().is_empty() || line.starts_with('#') {
-                line.clear();
-                continue;
-            }
-
-            let mut it = line.split_whitespace();
-            let Some(first) = it.next() else {
-                line.clear();
-                continue;
-            };
-
-            if first == "chain" {
-                // chain score tName tSize tStrand tStart tEnd qName qSize qStrand qStart qEnd id
-                let Some(score_s) = it.next() else {
-                    line.clear();
-                    continue;
-                };
-                let Some(t_name_s) = it.next() else {
-                    line.clear();
-                    continue;
-                };
-                // Skip tSize, tStrand
-                let _ = it.next();
-                let _ = it.next();
-                let Some(t_start_s) = it.next() else {
-                    line.clear();
-                    continue;
-                };
-                // let t_end: u64 = parts[6].parse()?; // Unused
-
-                // Skip tEnd
-                let _ = it.next();
-
-                let Some(q_name_s) = it.next() else {
-                    line.clear();
-                    continue;
-                };
-                let Some(q_size_s) = it.next() else {
-                    line.clear();
-                    continue;
-                };
-                let Some(q_strand_s) = it.next() else {
-                    line.clear();
-                    continue;
-                };
-                let Some(q_start_s) = it.next() else {
-                    line.clear();
-                    continue;
-                };
-
-                // Skip qEnd
-                let _ = it.next();
-
-                let Some(chain_id_s) = it.next() else {
-                    line.clear();
-                    continue;
-                };
-
-                let score: u64 = score_s.parse()?;
-                let t_name = t_name_s.to_string();
-                let t_start: u64 = t_start_s.parse()?;
-
-                let q_name = q_name_s.to_string();
-                let q_size: u64 = q_size_s.parse()?;
-                let q_strand = Strand::from_char(q_strand_s.chars().next().unwrap())?;
-                let q_start: u64 = q_start_s.parse()?;
-                let chain_id: u32 = chain_id_s.parse()?;
-
-                current_header = Some(Header {
+        for line in reader.lines() {
+            let line = line?;
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            match fields[..] {
+                [] => {}
+                [first, ..] if first.starts_with('#') => {}
+                [
+                    "chain",
                     score,
                     t_name,
+                    _,
+                    _,
                     t_start,
-                    // t_end,
+                    _,
                     q_name,
                     q_size,
                     q_strand,
                     q_start,
-                    chain_id,
-                });
-            } else {
-                // Data line: size [dt dq]
-                // size: length of ungapped alignment
-                // dt: gap in target (source) to next block
-                // dq: gap in query (dest) to next block
-                if let Some(ref mut header) = current_header {
-                    let size_s = first;
-                    let size: u64 = size_s.parse()?;
-
-                    // Create interval for this block
-                    let t_block_start = header.t_start;
-                    let t_block_end = t_block_start + size;
-
-                    let q_block_start = header.q_start;
-                    let q_block_end = q_block_start + size;
-
-                    // Intern target chromosome
-                    let dest_chrom_id = *target_chrom_indices
-                        .entry(header.q_name.clone())
-                        .or_insert_with(|| {
-                            let id = target_chroms.len() as u32;
-                            target_chroms.push(header.q_name.clone());
-                            id
-                        });
-
-                    let mapping = ChainMapping {
-                        chain_id: header.chain_id,
-                        chain_score: header.score,
-                        dest_chrom_id,
-                        dest_start: q_block_start,
-                        dest_end: q_block_end,
-                        dest_strand: header.q_strand,
-                        dest_size: header.q_size,
-                        source_start: t_block_start,
+                    _,
+                    id,
+                    ..,
+                ] => {
+                    let block = ChainBlock {
+                        chain_id: id.parse()?,
+                        chain_score: score.parse()?,
+                        source_start: t_start.parse()?,
+                        dest_chrom: q_name.into(),
+                        dest_start: q_start.parse()?,
+                        dest_strand: Strand::from_char(q_strand.chars().next().unwrap())?,
+                        dest_size: q_size.parse()?,
                     };
-
-                    map.entry(header.t_name.clone())
-                        .or_default()
-                        .push(Interval {
-                            start: t_block_start,
-                            stop: t_block_end,
-                            val: mapping,
-                        });
-
-                    // Update header current position
-                    header.t_start += size;
-                    header.q_start += size;
-
-                    let dt_opt = it.next();
-                    let dq_opt = it.next();
-                    if let (Some(dt_s), Some(dq_s)) = (dt_opt, dq_opt) {
-                        let dt: u64 = dt_s.parse()?;
-                        let dq: u64 = dq_s.parse()?;
-                        header.t_start += dt;
-                        header.q_start += dq;
+                    chain = Some((t_name.to_string(), block));
+                }
+                ["chain", ..] => {}
+                // The length of a block, then the gaps to the next one in source and destination.
+                [size, ref gaps @ ..] => {
+                    let Some((contig, next)) = &mut chain else {
+                        continue;
+                    };
+                    let size: u64 = size.parse()?;
+                    blocks.entry(contig.clone()).or_default().push(Interval {
+                        start: next.source_start,
+                        stop: next.source_start + size,
+                        val: next.clone(),
+                    });
+                    next.source_start += size;
+                    next.dest_start += size;
+                    if let [source_gap, dest_gap, ..] = gaps {
+                        next.source_start += source_gap.parse::<u64>()?;
+                        next.dest_start += dest_gap.parse::<u64>()?;
                     }
                 }
             }
-            line.clear();
         }
 
-        // Build Lappers and insert both chr and non-chr aliases to avoid allocations in lift().
-        let mut final_map: HashMap<String, Arc<Lapper<u64, ChainMapping>>> = HashMap::new();
-        for (chrom, intervals) in map {
-            let lapper = Arc::new(Lapper::new(intervals));
-
-            // Insert exact key
-            final_map.insert(chrom.clone(), Arc::clone(&lapper));
-
-            // Insert alias key with/without "chr" prefix.
-            if let Some(stripped) = chrom.strip_prefix("chr") {
-                final_map.insert(stripped.to_string(), Arc::clone(&lapper));
-            } else {
-                final_map.insert(format!("chr{}", chrom), Arc::clone(&lapper));
-            }
+        let mut map = HashMap::new();
+        for (contig, blocks) in blocks {
+            let blocks = Arc::new(Lapper::new(blocks));
+            let alias = match contig.strip_prefix("chr") {
+                Some(bare) => bare.to_string(),
+                None => format!("chr{contig}"),
+            };
+            map.insert(alias, Arc::clone(&blocks));
+            map.insert(contig, blocks);
         }
-
-        Ok(Self {
-            map: final_map,
-            target_chroms,
-        })
+        Ok(Self { map })
     }
 
     /// Lift a single coordinate (0-based) from source to destination.
-    /// Returns (new_chrom, new_pos, strand) or an error if unmapped/ambiguous.
     ///
-    /// Fails closed: ambiguous mappings (multiple chain hits) are rejected.
+    /// Of overlapping chains the one with the highest score counts; a tie is ambiguous.
     pub fn lift(&self, chrom: &str, pos: u64) -> Result<(String, u64, Strand), LiftoverError> {
-        let intervals = self.intervals(chrom).ok_or(LiftoverError::Unmapped)?;
-        self.lift_with_intervals(intervals, pos)
-    }
-
-    /// Chain blocks of a source contig, under any of its names.
-    fn intervals(&self, chrom: &str) -> Option<&Arc<Lapper<u64, ChainMapping>>> {
-        self.map
-            .get(chrom)
-            .or_else(|| match canonical_key(chrom).as_ref() {
-                "MT" => self.map.get("chrM"),
-                key => self.map.get(key),
-            })
-    }
-
-    fn lift_with_intervals(
-        &self,
-        intervals: &Lapper<u64, ChainMapping>,
-        pos: u64,
-    ) -> Result<(String, u64, Strand), LiftoverError> {
-        // Resolve overlaps by selecting the highest-score chain.
-        // If there is a score tie across different chain IDs, fail-closed as ambiguous.
-        let iter = intervals.find(pos, pos + 1);
-        let mut best: Option<&Interval<u64, ChainMapping>> = None;
+        let blocks = self.blocks(chrom).ok_or(LiftoverError::Unmapped)?;
+        let mut best: Option<&ChainBlock> = None;
         let mut tied = false;
-        for hit in iter {
-            match best {
-                None => {
+        for Interval { val: hit, .. } in blocks.find(pos, pos + 1) {
+            match best.map(|best| (hit.chain_score.cmp(&best.chain_score), best.chain_id)) {
+                None | Some((Ordering::Greater, _)) => {
                     best = Some(hit);
                     tied = false;
                 }
-                Some(current) => {
-                    let a = &current.val;
-                    let b = &hit.val;
-                    if b.chain_score > a.chain_score {
-                        best = Some(hit);
-                        tied = false;
-                    } else if b.chain_score == a.chain_score && b.chain_id != a.chain_id {
-                        tied = true;
-                    }
-                }
+                Some((Ordering::Equal, id)) if id != hit.chain_id => tied = true,
+                Some(_) => {}
             }
         }
-
-        let best = best.ok_or(LiftoverError::Unmapped)?;
+        let block = best.ok_or(LiftoverError::Unmapped)?;
         if tied {
             return Err(LiftoverError::Ambiguous);
         }
 
-        let mapping = &best.val;
-        let offset = pos - mapping.source_start;
-
-        let new_pos = if mapping.dest_strand == Strand::Forward {
-            mapping.dest_start + offset
-        } else {
-            // Reverse strand logic
-            let q_rev_pos = mapping.dest_start + offset;
-            mapping
+        let dest_pos = block.dest_start + (pos - block.source_start);
+        let dest_pos = match block.dest_strand {
+            Strand::Forward => dest_pos,
+            Strand::Reverse => block
                 .dest_size
-                .checked_sub(1 + q_rev_pos)
-                .ok_or(LiftoverError::Unmapped)?
+                .checked_sub(1 + dest_pos)
+                .ok_or(LiftoverError::Unmapped)?,
         };
+        Ok((block.dest_chrom.to_string(), dest_pos, block.dest_strand))
+    }
 
-        let dest_chrom = self
-            .target_chroms
-            .get(mapping.dest_chrom_id as usize)
-            .cloned()
-            .ok_or(LiftoverError::Unmapped)?;
-
-        Ok((dest_chrom, new_pos, mapping.dest_strand))
+    /// Chain blocks of a source contig, under any of its names.
+    fn blocks(&self, chrom: &str) -> Option<&Lapper<u64, ChainBlock>> {
+        let named = self.map.get(chrom);
+        let blocks = named.or_else(|| match canonical_key(chrom).as_ref() {
+            "MT" => self.map.get("chrM"),
+            key => self.map.get(key),
+        });
+        blocks.map(|blocks| &**blocks)
     }
 }
 
@@ -407,21 +253,6 @@ impl ChainRegistry {
     }
 }
 
-/// Helper to reverse complement a DNA string.
-fn reverse_complement_string(s: &str) -> String {
-    s.chars()
-        .rev()
-        .map(|c| match c {
-            'A' | 'a' => 'T',
-            'T' | 't' => 'A',
-            'C' | 'c' => 'G',
-            'G' | 'g' => 'C',
-            'N' | 'n' => 'N',
-            _ => c,
-        })
-        .collect()
-}
-
 /// Adapter that lifts variants from Source to Target.
 pub struct LiftoverAdapter<S> {
     source: S,
@@ -430,8 +261,6 @@ pub struct LiftoverAdapter<S> {
     /// Whether mitochondrial positions are on the revised Cambridge sequence whatever the input
     /// calls the contig, as arrays report them.
     mitochondrion_is_rcrs: bool,
-    /// Chain blocks of the last contig seen. Inputs come sorted by contig.
-    last_intervals: Option<(String, Arc<Lapper<u64, ChainMapping>>)>,
 }
 
 impl<S> LiftoverAdapter<S> {
@@ -446,26 +275,7 @@ impl<S> LiftoverAdapter<S> {
             chain,
             target_reference,
             mitochondrion_is_rcrs,
-            last_intervals: None,
         }
-    }
-
-    fn intervals_for(
-        &mut self,
-        chrom: &str,
-    ) -> Result<Arc<Lapper<u64, ChainMapping>>, LiftoverError> {
-        if let Some((name, intervals)) = &self.last_intervals
-            && name == chrom
-        {
-            return Ok(Arc::clone(intervals));
-        }
-        let intervals = self
-            .chain
-            .intervals(chrom)
-            .cloned()
-            .ok_or(LiftoverError::Unmapped)?;
-        self.last_intervals = Some((chrom.to_string(), Arc::clone(&intervals)));
-        Ok(intervals)
     }
 
     /// Whether a mitochondrial position needs no lifting.
@@ -484,7 +294,7 @@ impl<S> LiftoverAdapter<S> {
 
     /// Lift `len` bases from the 0-based `start`: the target contig, leftmost position and strand.
     fn lift_span(
-        &mut self,
+        &self,
         chrom: &str,
         start: u64,
         len: u64,
@@ -493,16 +303,13 @@ impl<S> LiftoverAdapter<S> {
             return Ok((chrom.to_string(), start, Strand::Forward));
         }
 
-        let intervals = self.intervals_for(chrom)?;
-        let (contig, first, strand) = self.chain.lift_with_intervals(&intervals, start)?;
+        let (contig, first, strand) = self.chain.lift(chrom, start)?;
         if len == 1 {
             return Ok((contig, first, strand));
         }
 
-        let (last_contig, last, last_strand) = self
-            .chain
-            .lift_with_intervals(&intervals, start + len - 1)
-            .map_err(|error| {
+        let (last_contig, last, last_strand) =
+            self.chain.lift(chrom, start + len - 1).map_err(|error| {
                 tracing::debug!(?error, "end of the reference allele does not lift");
                 LiftoverError::Straddled
             })?;
@@ -516,7 +323,7 @@ impl<S> LiftoverAdapter<S> {
         Ok((contig, first.min(last), strand))
     }
 
-    fn lift_record(&mut self, mut record: RecordBuf) -> Result<RecordBuf, LiftoverError> {
+    fn lift_record(&self, mut record: RecordBuf) -> Result<RecordBuf, LiftoverError> {
         // Alleles in index order: REF, then the ALTs.
         let mut alleles: Vec<String> = std::iter::once(record.reference_bases())
             .chain(record.alternate_bases().as_ref().iter().map(String::as_str))
@@ -544,7 +351,7 @@ impl<S> LiftoverAdapter<S> {
 
         if strand == Strand::Reverse {
             for allele in &mut alleles {
-                *allele = reverse_complement_string(allele);
+                *allele = allele.chars().rev().map(complement).collect();
             }
         }
 
@@ -624,9 +431,9 @@ impl<S> LiftoverAdapter<S> {
         let mapping = (0..alleles.len())
             .map(|old_index| {
                 let new_index = match old_index.cmp(&new_ref) {
-                    std::cmp::Ordering::Less => old_index + 1,
-                    std::cmp::Ordering::Equal => 0,
-                    std::cmp::Ordering::Greater => old_index,
+                    Ordering::Less => old_index + 1,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => old_index,
                 };
                 (old_index, new_index)
             })
@@ -745,8 +552,7 @@ mod tests {
         assert!(chain_map.map.contains_key("chr1"));
         let lapper = chain_map.map.get("chr1").unwrap();
         assert_eq!(lapper.len(), 1);
-        assert_eq!(chain_map.target_chroms.len(), 1);
-        assert_eq!(chain_map.target_chroms[0], "chr1");
+        assert_eq!(&*lapper.iter().next().unwrap().val.dest_chrom, "chr1");
     }
 
     #[test]
@@ -1073,7 +879,11 @@ mod tests {
         let registry = ChainRegistry {
             cache_dir: dir.path().to_path_buf(),
         };
-        for (source, target) in [("hg19", "GRCh38"), ("GRCh37", "hg38"), ("b37", "GRCh38.p14")] {
+        for (source, target) in [
+            ("hg19", "GRCh38"),
+            ("GRCh37", "hg38"),
+            ("b37", "GRCh38.p14"),
+        ] {
             let chain = registry.get_chain(source, target).unwrap();
             assert!(chain.lift("1", 5).is_ok(), "{source} -> {target}");
         }

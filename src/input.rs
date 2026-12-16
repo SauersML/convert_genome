@@ -17,14 +17,6 @@ use crate::harmonize::complement;
 use crate::reference::{ReferenceGenome, UCSC_HG19_CHRM_LENGTH, canonical_key};
 use clap::ValueEnum;
 
-/// Get optional max records limit from environment variable.
-/// Set `CONVERT_GENOME_MAX_RECORDS=N` to limit buffered records (for OOM protection).
-pub fn get_max_records_limit() -> Option<usize> {
-    std::env::var("CONVERT_GENOME_MAX_RECORDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-}
-
 #[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
 pub enum InputFormat {
     /// Direct-to-consumer text output (23andMe, etc.)
@@ -48,43 +40,30 @@ impl InputFormat {
         matches!(self, Self::Dtc | Self::GenomeStudio)
     }
 
+    /// By content under any compression, or else by file name. Other text is taken for an array.
     pub fn detect(path: &Path) -> Self {
-        // Use smart reader to peel off compression layers (GZIP, ZIP, etc.)
-        if let Ok(mut reader) = crate::smart_reader::open_input(path) {
-            // Peek at the beginning of the stream
-            if let Ok(buf) = reader.fill_buf() {
-                if buf.len() >= 3 && &buf[..3] == b"BCF" {
-                    return Self::Bcf;
-                }
-                // Illumina GenomeStudio Final Report: starts with a [Header]
-                // (or [Data]) section marker, or a "GSGT Version" line.
-                if crate::genomestudio::looks_like_genome_studio(buf) {
-                    return Self::GenomeStudio;
-                }
-                // VCF files typically start with '#' (0x23) for header
-                if !buf.is_empty() && buf[0] == b'#' {
-                    // It could be a comment in DTC, but usually VCF starts with ##fileformat=VCF
-                    // We only confidently return VCF if we see the strict header.
-                    if buf.starts_with(b"##fileformat=VCF") {
-                        return Self::Vcf;
-                    }
-                    // If it starts with '#' but not the strict header, it might be DTC with comments.
-                    // We fall through to extension check or DTC default.
-                }
-            }
-        }
-
-        // Fallback: Check file extension if content detection failed or ambiguous
-        // (Though smart_reader failure usually means file error)
-        if let Some(filename) = path.file_name().map(|n| n.to_string_lossy().to_lowercase()) {
-            if filename.ends_with(".vcf.gz") || filename.ends_with(".vcf") {
-                return Self::Vcf;
-            } else if filename.ends_with(".bcf") || filename.ends_with(".bcf.gz") {
+        // An unreadable file is reported when it is opened for conversion.
+        if let Ok(mut reader) = crate::smart_reader::open_input(path)
+            && let Ok(start) = reader.fill_buf()
+        {
+            if start.starts_with(b"BCF") {
                 return Self::Bcf;
             }
+            if crate::genomestudio::looks_like_genome_studio(start) {
+                return Self::GenomeStudio;
+            }
+            // A single `#` also starts the comments of array exports.
+            if start.starts_with(b"##fileformat=VCF") {
+                return Self::Vcf;
+            }
         }
-
-        Self::Dtc // Default fallback for text formats
+        let name = path.file_name().unwrap_or_default();
+        let name = name.to_string_lossy().to_lowercase();
+        match name.strip_suffix(".gz").unwrap_or(&name) {
+            name if name.ends_with(".vcf") => Self::Vcf,
+            name if name.ends_with(".bcf") => Self::Bcf,
+            _ => Self::Dtc,
+        }
     }
 }
 
@@ -154,32 +133,14 @@ impl DtcSource {
             vec![String::from("GT")].into_iter().collect()
         };
 
-        // Get optional limit from environment
-        let max_records = get_max_records_limit();
-
-        let order = if let Some(ref r) = reference {
-            DtcOrder::from_reference(r)
-        } else {
-            DtcOrder::Natural
-        };
+        let order = reference
+            .as_ref()
+            .map_or(DtcOrder::Natural, DtcOrder::from_reference);
         let mut sorter = DtcExternalSorter::new(order);
-
-        // Read records (with optional limit for OOM protection)
         let mut parse_errors = 0;
-        let mut records_read = 0;
-
-        for res in records {
-            if let Some(limit) = max_records
-                && records_read >= limit
-            {
-                tracing::warn!(limit, "reached max_records limit, output is incomplete");
-                break;
-            }
-            match res {
-                Ok(rec) => {
-                    sorter.push(rec)?;
-                    records_read += 1;
-                }
+        for record in records {
+            match record {
+                Ok(record) => sorter.push(record)?,
                 Err(e) if e.is_read_failure() => return Err(io::Error::other(e)),
                 Err(e) => {
                     parse_errors += 1;
@@ -187,7 +148,6 @@ impl DtcSource {
                 }
             }
         }
-
         let records = sorter.finish()?;
 
         Ok(Self {
@@ -487,17 +447,8 @@ impl VariantFileSource {
         let order = reference.map_or(RecordOrder::Natural, RecordOrder::from_reference);
         let mut sorter = RecordExternalSorter::new(file.header.clone(), format, order);
 
-        let max_records = get_max_records_limit();
-        let mut records_read = 0;
         let parse_errors = file.for_each(|record| {
-            if let Some(limit) = max_records
-                && records_read >= limit
-            {
-                tracing::warn!(limit, "reached max_records limit, output is incomplete");
-                return Ok(false);
-            }
             sorter.push(record)?;
-            records_read += 1;
             Ok(true)
         })?;
         let records = sorter.finish()?;
