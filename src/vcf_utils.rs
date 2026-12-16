@@ -1,6 +1,9 @@
 use noodles::vcf;
 use noodles::vcf::variant::record::samples::keys::key as format_key;
-use noodles::vcf::variant::record_buf::{Samples, samples::sample::Value};
+use noodles::vcf::variant::record_buf::{
+    Samples,
+    samples::sample::{Value, value::genotype::Allele as GenotypeAllele},
+};
 use std::collections::HashMap;
 use tracing;
 
@@ -31,10 +34,9 @@ pub fn clear_dictionary_indices(header: &mut vcf::Header) {
 ///
 /// `mapping` maps Old Index -> New Index.
 /// Index 0 is REF. Indices 1+ are ALTs.
-/// Remap genotype indices in all samples based on mapping.
 ///
-/// `mapping` maps Old Index -> New Index.
-/// Index 0 is REF. Indices 1+ are ALTs.
+/// VCF and BCF readers yield `Value::Genotype`, while records built here carry `Value::String`;
+/// both hold allele indices and both are remapped.
 pub fn remap_sample_genotypes(samples: &Samples, mapping: &HashMap<usize, usize>) -> Samples {
     let keys = samples.keys();
 
@@ -72,24 +74,11 @@ pub fn remap_sample_genotypes(samples: &Samples, mapping: &HashMap<usize, usize>
 
         for (idx, is_gt) in &extraction_map {
             let val_opt = sample.values().get(*idx).cloned().flatten();
-            if *is_gt {
-                if let Some(Value::String(gt_str)) = &val_opt {
-                    let new_gt = remap_gt_string(gt_str, mapping);
-                    if !mapping.is_empty() && gt_str != &new_gt {
-                        tracing::debug!(
-                            "Remapped GT: {} -> {} (mapping: {:?})",
-                            gt_str,
-                            new_gt,
-                            mapping
-                        );
-                    }
-                    new_sample_vals.push(Some(Value::String(new_gt)));
-                } else {
-                    new_sample_vals.push(val_opt);
-                }
+            new_sample_vals.push(if *is_gt {
+                val_opt.map(|value| remap_genotype_value(value, mapping))
             } else {
-                new_sample_vals.push(val_opt);
-            }
+                val_opt
+            });
         }
 
         new_values.push(new_sample_vals);
@@ -98,85 +87,41 @@ pub fn remap_sample_genotypes(samples: &Samples, mapping: &HashMap<usize, usize>
     Samples::new(new_keys, new_values)
 }
 
-/// Remap genotype indices in a GT string (e.g., "0/1" -> "1/0")
-/// Handles standard separators (/, |) and ignores '.'
+fn remap_genotype_value(value: Value, mapping: &HashMap<usize, usize>) -> Value {
+    match value {
+        Value::String(gt) => Value::String(remap_gt_string(&gt, mapping)),
+        Value::Genotype(genotype) => Value::Genotype(
+            genotype
+                .as_ref()
+                .iter()
+                .map(|allele| {
+                    let position = allele
+                        .position()
+                        .map(|index| mapping.get(&index).copied().unwrap_or(index));
+                    GenotypeAllele::new(position, allele.phasing())
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Remap genotype indices in a GT string (e.g., "0/1" -> "1/0").
+/// Keeps the separators (/, |), missing alleles, and indices absent from `mapping`.
 pub fn remap_gt_string(gt: &str, mapping: &HashMap<usize, usize>) -> String {
-    // Fast path: if all allele indices are single ASCII digits (0-9), remap byte-by-byte.
-    // This covers the overwhelmingly common cases like 0/0, 0/1, 1|0, ./., ./0, etc.
-    // If we detect any multi-digit index, fall back to the general parser below.
-    if gt
-        .as_bytes()
-        .iter()
-        .all(|&b| matches!(b, b'0'..=b'9' | b'.' | b'/' | b'|'))
-    {
-        // Detect multi-digit indices by checking for adjacent digits.
-        let bytes = gt.as_bytes();
-        let mut has_multi_digit = false;
-        for w in bytes.windows(2) {
-            if w[0].is_ascii_digit() && w[1].is_ascii_digit() {
-                has_multi_digit = true;
-                break;
-            }
-        }
-
-        if !has_multi_digit {
-            let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-            for &b in bytes {
-                if b.is_ascii_digit() {
-                    let idx = (b - b'0') as usize;
-                    if let Some(&new_idx) = mapping.get(&idx)
-                        && new_idx < 10
-                    {
-                        out.push((new_idx as u8) + b'0');
-                    } else {
-                        // Keep original if not in mapping or not representable as single digit.
-                        out.push(b);
-                    }
-                } else {
-                    out.push(b);
-                }
-            }
-            return String::from_utf8(out).unwrap_or_else(|_| gt.to_string());
-        }
-    }
-
     let mut result = String::with_capacity(gt.len());
-    let mut current_num = String::new();
-
-    for c in gt.chars() {
-        if c.is_ascii_digit() {
-            current_num.push(c);
-        } else {
-            // End of number
-            if !current_num.is_empty() {
-                if let Ok(idx) = current_num.parse::<usize>() {
-                    if let Some(new_idx) = mapping.get(&idx) {
-                        result.push_str(&new_idx.to_string());
-                    } else {
-                        // Keep original if not in mapping (shouldn't happen for valid indices)
-                        result.push_str(&current_num);
-                    }
-                } else {
-                    result.push_str(&current_num);
-                }
-                current_num.clear();
-            }
-            result.push(c);
+    for token in gt.split_inclusive(['/', '|']) {
+        let allele = token.trim_end_matches(['/', '|']);
+        match allele
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| mapping.get(&index))
+        {
+            Some(new_index) => result.push_str(&new_index.to_string()),
+            None => result.push_str(allele),
         }
+        result.push_str(&token[allele.len()..]);
     }
-    // Final number
-    if !current_num.is_empty() {
-        if let Ok(idx) = current_num.parse::<usize>() {
-            if let Some(new_idx) = mapping.get(&idx) {
-                result.push_str(&new_idx.to_string());
-            } else {
-                result.push_str(&current_num);
-            }
-        } else {
-            result.push_str(&current_num);
-        }
-    }
-
     result
 }
 
@@ -195,5 +140,49 @@ mod tests {
         assert_eq!(remap_gt_string("1|2", &mapping), "0|2");
         assert_eq!(remap_gt_string("./0", &mapping), "./1");
         assert_eq!(remap_gt_string("0", &mapping), "1");
+        assert_eq!(remap_gt_string("./.", &mapping), "./.");
+
+        // An index can gain a digit when the old REF is inserted among the ALTs.
+        mapping.insert(9, 10);
+        assert_eq!(remap_gt_string("0/9", &mapping), "1/10");
+        assert_eq!(remap_gt_string("10/9", &mapping), "10/10");
+    }
+
+    #[test]
+    fn remaps_genotypes_as_the_vcf_reader_yields_them() {
+        let data = "\
+##fileformat=VCFv4.2
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
+1\t100\t.\tA\tG\t.\t.\t.\tGT\t0/0
+1\t200\t.\tA\tG\t.\t.\t.\tGT\t0|1
+1\t300\t.\tA\tG\t.\t.\t.\tGT\t./1
+";
+        let mut reader = vcf::io::Reader::new(data.as_bytes());
+        let header = reader.read_header().unwrap();
+        let mapping = HashMap::from([(0, 1), (1, 0)]);
+
+        let remapped: Vec<Vec<Option<usize>>> = reader
+            .record_bufs(&header)
+            .map(|record| {
+                let samples = remap_sample_genotypes(record.unwrap().samples(), &mapping);
+                let sample = samples.values().next().unwrap();
+                match sample.values().first() {
+                    Some(Some(Value::Genotype(genotype))) => {
+                        genotype.as_ref().iter().map(|a| a.position()).collect()
+                    }
+                    other => panic!("unexpected genotype value: {other:?}"),
+                }
+            })
+            .collect();
+
+        assert_eq!(
+            remapped,
+            [
+                vec![Some(1), Some(1)],
+                vec![Some(1), Some(0)],
+                vec![None, Some(0)]
+            ]
+        );
     }
 }

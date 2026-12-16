@@ -4,16 +4,18 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+use infer_sex::{
+    Chromosome, DecisionThresholds, GenomeBuild, InferenceConfig, InferredSex, PlatformDefinition,
+    SexInferenceAccumulator, VariantInfo,
+};
 use noodles::vcf::variant::record_buf::samples::sample::Value;
-use noodles::{bcf, vcf};
 
 use crate::cli::Sex;
 use crate::dtc::{self, Allele, Record as DtcRecord};
-use crate::input::InputFormat;
+use crate::input::{InputFormat, VariantFile};
 use crate::reference::{ReferenceError, canonical_key};
-use crate::smart_reader;
-use crate::source_ref::{complement, load_source_reference};
+use crate::source_ref::{canonical_build, complement, load_source_reference};
 
 /// Sites compared with both builds; the match rates settle long before this many.
 const BUILD_DETECTION_SITES: usize = 1000;
@@ -101,89 +103,106 @@ pub fn infer_sex_from_records(records: &[DtcRecord], build: &str) -> Result<Sex>
 /// Like [`infer_sex_from_records`] but returns the full [`SexInference`]
 /// (call + composite index + density/ratio metrics) instead of just the call.
 pub fn infer_sex_detail_from_records(records: &[DtcRecord], build: &str) -> Result<SexInference> {
-    use infer_sex::{
-        Chromosome, DecisionThresholds, GenomeBuild, InferenceConfig, InferredSex,
-        PlatformDefinition, SexInferenceAccumulator, VariantInfo,
-    };
-
-    let genome_build = if build.contains("37") || build.to_lowercase().contains("hg19") {
-        GenomeBuild::Build37
-    } else {
-        GenomeBuild::Build38
-    };
-
-    // Count attempted loci by chromosome type
-    let mut n_autosomes = 0u64;
-    let mut n_y_nonpar = 0u64;
-
-    let constants = genome_build.algorithm_constants();
-
+    let mut evidence = SexEvidence::new(build);
     for rec in records {
-        let chrom = classify_chromosome(&rec.chromosome);
+        let is_het = (!rec.is_missing()).then(|| is_heterozygous(&rec.genotype));
+        evidence.add(&rec.chromosome, rec.position, is_het);
+    }
+    evidence.call()
+}
+
+/// The X-to-autosome heterozygosity ratio from which a sample visibly has two X chromosomes. A
+/// haploid X gives a ratio near 0, its few heterozygotes being miscalls.
+const DIPLOID_X_HET_RATIO: f64 = 0.4;
+
+/// The sites one sample was typed at, counted the way `infer_sex` needs them.
+struct SexEvidence {
+    build: GenomeBuild,
+    n_autosomes: u64,
+    n_y_nonpar: u64,
+    calls: Vec<VariantInfo>,
+}
+
+impl SexEvidence {
+    fn new(build: &str) -> Self {
+        Self {
+            build: match canonical_build(build) {
+                Some("GRCh37") => GenomeBuild::Build37,
+                _ => GenomeBuild::Build38,
+            },
+            n_autosomes: 0,
+            n_y_nonpar: 0,
+            calls: Vec::new(),
+        }
+    }
+
+    /// Add a site; `is_heterozygous` is `None` when it was attempted but not called.
+    fn add(&mut self, chrom: &str, pos: u64, is_heterozygous: Option<bool>) {
+        let chrom = classify_chromosome(chrom);
         match chrom {
-            Chromosome::Autosome => n_autosomes += 1,
+            Chromosome::Autosome => self.n_autosomes += 1,
             Chromosome::Y => {
-                if constants.is_in_y_non_par(rec.position) {
-                    n_y_nonpar += 1;
+                if self.build.algorithm_constants().is_in_y_non_par(pos) {
+                    self.n_y_nonpar += 1;
                 }
             }
             Chromosome::X => {}
         }
+        if let Some(is_heterozygous) = is_heterozygous {
+            self.calls.push(VariantInfo {
+                chrom,
+                pos,
+                is_heterozygous,
+            });
+        }
     }
 
-    // Need at least some autosomal variants
-    if n_autosomes == 0 {
-        anyhow::bail!("No autosomal variants found - cannot infer sex");
-    }
-
-    let config = InferenceConfig {
-        build: genome_build,
-        platform: PlatformDefinition {
-            n_attempted_autosomes: n_autosomes,
-            n_attempted_y_nonpar: n_y_nonpar.max(1), // Avoid division by zero
-        },
-        thresholds: Some(DecisionThresholds::default()),
-    };
-
-    let mut acc = SexInferenceAccumulator::new(config);
-
-    for rec in records {
-        if rec.is_missing() {
-            continue;
+    fn call(self) -> Result<SexInference> {
+        if self.n_autosomes == 0 {
+            anyhow::bail!("No autosomal variants found - cannot infer sex");
         }
 
-        let chrom = classify_chromosome(&rec.chromosome);
-        let is_het = is_heterozygous(&rec.genotype);
-
-        acc.process_variant(&VariantInfo {
-            chrom,
-            pos: rec.position,
-            is_heterozygous: is_het,
+        let mut acc = SexInferenceAccumulator::new(InferenceConfig {
+            build: self.build,
+            platform: PlatformDefinition {
+                n_attempted_autosomes: self.n_autosomes,
+                n_attempted_y_nonpar: self.n_y_nonpar,
+            },
+            thresholds: Some(DecisionThresholds::default()),
         });
+        for variant in &self.calls {
+            acc.process_variant(variant);
+        }
+        let result = acc
+            .finish()
+            .map_err(|e| anyhow::anyhow!("Sex inference failed: {:?}", e))?;
+
+        tracing::info!(
+            "Sex inference: {:?} (Y density: {:?}, X/auto ratio: {:?})",
+            result.final_call,
+            result.report.y_genome_density,
+            result.report.x_autosome_het_ratio
+        );
+
+        let x_is_diploid = result
+            .report
+            .x_autosome_het_ratio
+            .is_some_and(|ratio| ratio >= DIPLOID_X_HET_RATIO);
+        let sex = match result.final_call {
+            InferredSex::Male => Sex::Male,
+            // The library reads "no Y calls" as female even when the file has no Y sites at all,
+            // as many exports do not. Then only a visibly diploid X says female.
+            InferredSex::Female if self.n_y_nonpar == 0 && !x_is_diploid => Sex::Unknown,
+            InferredSex::Female => Sex::Female,
+            InferredSex::Indeterminate => Sex::Unknown,
+        };
+        Ok(SexInference {
+            sex,
+            composite_sex_index: result.report.composite_sex_index,
+            y_genome_density: result.report.y_genome_density,
+            x_autosome_het_ratio: result.report.x_autosome_het_ratio,
+        })
     }
-
-    let result = acc
-        .finish()
-        .map_err(|e| anyhow::anyhow!("Sex inference failed: {:?}", e))?;
-
-    tracing::info!(
-        "Sex inference: {:?} (Y density: {:?}, X/auto ratio: {:?})",
-        result.final_call,
-        result.report.y_genome_density,
-        result.report.x_autosome_het_ratio
-    );
-
-    let sex = match result.final_call {
-        InferredSex::Male => Sex::Male,
-        InferredSex::Female => Sex::Female,
-        InferredSex::Indeterminate => Sex::Unknown,
-    };
-    Ok(SexInference {
-        sex,
-        composite_sex_index: result.report.composite_sex_index,
-        y_genome_density: result.report.y_genome_density,
-        x_autosome_het_ratio: result.report.x_autosome_het_ratio,
-    })
 }
 
 /// Compare bases (contig, position, base) with both builds.
@@ -195,7 +214,6 @@ fn detect_build_from_sites(sites: &[(String, u64, char)]) -> Result<Option<Build
     if sites.is_empty() {
         return Ok(None);
     }
-
     let matches_with = |build: &str| -> Result<StrandMatches> {
         let reference = load_source_reference(build)?;
         let mut matches = StrandMatches::default();
@@ -241,108 +259,26 @@ fn detect_build_from_sites(sites: &[(String, u64, char)]) -> Result<Option<Build
     }))
 }
 
-/// Detect the build of a VCF file from the REF bases of its SNVs outside the mitochondrion.
-pub fn detect_build_from_vcf(vcf_path: &Path) -> Result<Option<BuildDetectionResult>> {
-    let reader = smart_reader::open_input(vcf_path)
-        .with_context(|| format!("failed to open input {}", vcf_path.display()))?;
-    let mut vcf_reader = vcf::io::Reader::new(reader);
-    let header = vcf_reader.read_header()?;
-
-    let mut sites = Vec::new();
-
-    for result in vcf_reader.record_bufs(&header) {
-        let record = match result {
-            Ok(record) => record,
-            Err(e) => {
-                tracing::warn!("failed to read VCF record: {}", e);
-                continue;
-            }
-        };
-
-        if sites.len() >= BUILD_DETECTION_SITES {
-            break;
-        }
-
-        let chrom = record.reference_sequence_name().to_uppercase();
-        if matches!(chrom.as_str(), "MT" | "CHRM") {
-            continue;
-        }
-
-        let pos = match record.variant_start().map(|p| usize::from(p) as u64) {
-            Some(pos) if pos > 0 => pos,
-            _ => continue,
-        };
-
-        let ref_base = record.reference_bases().to_ascii_uppercase();
-        if ref_base.len() != 1 {
-            continue;
-        }
-        let base = ref_base.chars().next().unwrap();
-        if !matches!(base, 'A' | 'C' | 'G' | 'T') {
-            continue;
-        }
-
-        sites.push((record.reference_sequence_name().to_string(), pos, base));
-    }
-
-    detect_build_from_sites(&sites)
-}
-
-pub fn detect_build_from_bcf(bcf_path: &Path) -> Result<Option<BuildDetectionResult>> {
-    let reader = smart_reader::open_input(bcf_path)
-        .with_context(|| format!("failed to open input {}", bcf_path.display()))?;
-    let mut bcf_reader = bcf::io::Reader::from(reader);
-    let header = bcf_reader.read_header()?;
-
-    let mut sites = Vec::new();
-
-    for result in bcf_reader.record_bufs(&header) {
-        let record = match result {
-            Ok(record) => record,
-            Err(e) => {
-                tracing::warn!("failed to read BCF record: {}", e);
-                continue;
-            }
-        };
-
-        if sites.len() >= BUILD_DETECTION_SITES {
-            break;
-        }
-
-        let chrom = record.reference_sequence_name().to_uppercase();
-        if matches!(chrom.as_str(), "MT" | "CHRM") {
-            continue;
-        }
-
-        let pos = match record.variant_start().map(|p| usize::from(p) as u64) {
-            Some(pos) if pos > 0 => pos,
-            _ => continue,
-        };
-
-        let ref_base = record.reference_bases().to_ascii_uppercase();
-        if ref_base.len() != 1 {
-            continue;
-        }
-        let base = ref_base.chars().next().unwrap();
-        if !matches!(base, 'A' | 'C' | 'G' | 'T') {
-            continue;
-        }
-
-        sites.push((record.reference_sequence_name().to_string(), pos, base));
-    }
-
-    detect_build_from_sites(&sites)
-}
-
+/// Detect the build of a VCF or BCF from the REF bases of its SNVs outside the mitochondrion.
+///
+/// Returns `None` when it has none.
 pub fn detect_build_from_variant_file(
     path: &Path,
     format: InputFormat,
 ) -> Result<Option<BuildDetectionResult>> {
-    match format {
-        InputFormat::Vcf => detect_build_from_vcf(path),
-        InputFormat::Bcf => detect_build_from_bcf(path),
-        _ => anyhow::bail!("Build detection requires VCF or BCF input"),
-    }
+    let mut sites = Vec::new();
+    VariantFile::open(path, format)?.for_each(|record| {
+        let chrom = record.reference_sequence_name();
+        if let Some(start) = record.variant_start()
+            && let [base] = record.reference_bases().to_ascii_uppercase().as_bytes()
+            && b"ACGT".contains(base)
+            && canonical_key(chrom) != "MT"
+        {
+            sites.push((chrom.to_string(), usize::from(start) as u64, char::from(*base)));
+        }
+        Ok(sites.len() < BUILD_DETECTION_SITES)
+    })?;
+    detect_build_from_sites(&sites)
 }
 
 pub fn infer_sex_from_variant_file(path: &Path, format: InputFormat, build: &str) -> Result<Sex> {
@@ -355,118 +291,18 @@ pub fn infer_sex_detail_from_variant_file(
     format: InputFormat,
     build: &str,
 ) -> Result<SexInference> {
-    use infer_sex::{
-        DecisionThresholds, GenomeBuild, InferenceConfig, PlatformDefinition,
-        SexInferenceAccumulator, VariantInfo,
-    };
-
-    let genome_build = if build.contains("37") || build.to_lowercase().contains("hg19") {
-        GenomeBuild::Build37
-    } else {
-        GenomeBuild::Build38
-    };
-
-    let mut n_autosomes = 0u64;
-    let mut n_y_nonpar = 0u64;
-    let constants = genome_build.algorithm_constants();
-
-    let mut pending_variants: Vec<VariantInfo> = Vec::new();
-
-    let mut process_record = |record: &noodles::vcf::variant::RecordBuf| {
-        let chrom_name = record.reference_sequence_name().to_string();
-        let chrom = classify_chromosome(&chrom_name);
-        let pos = match record.variant_start().map(|p| usize::from(p) as u64) {
-            Some(p) if p > 0 => p,
-            _ => return,
-        };
-
-        match chrom {
-            infer_sex::Chromosome::Autosome => n_autosomes += 1,
-            infer_sex::Chromosome::Y => {
-                if constants.is_in_y_non_par(pos) {
-                    n_y_nonpar += 1;
-                }
-            }
-            infer_sex::Chromosome::X => {}
+    let mut evidence = SexEvidence::new(build);
+    VariantFile::open(path, format)?.for_each(|record| {
+        if let Some(start) = record.variant_start() {
+            evidence.add(
+                record.reference_sequence_name(),
+                usize::from(start) as u64,
+                first_sample_is_heterozygous(&record),
+            );
         }
-
-        if let Some(is_het) = first_sample_is_heterozygous(record) {
-            pending_variants.push(VariantInfo {
-                chrom,
-                pos,
-                is_heterozygous: is_het,
-            });
-        }
-    };
-
-    match format {
-        InputFormat::Vcf => {
-            let reader = smart_reader::open_input(path)
-                .with_context(|| format!("failed to open input {}", path.display()))?;
-            let mut vcf_reader = vcf::io::Reader::new(reader);
-            let header = vcf_reader.read_header()?;
-            for result in vcf_reader.record_bufs(&header) {
-                match result {
-                    Ok(record) => process_record(&record),
-                    Err(e) => tracing::warn!("failed to read VCF record for sex inference: {}", e),
-                }
-            }
-        }
-        InputFormat::Bcf => {
-            let reader = smart_reader::open_input(path)
-                .with_context(|| format!("failed to open input {}", path.display()))?;
-            let mut bcf_reader = bcf::io::Reader::from(reader);
-            let header = bcf_reader.read_header()?;
-            for result in bcf_reader.record_bufs(&header) {
-                match result {
-                    Ok(record) => process_record(&record),
-                    Err(e) => tracing::warn!("failed to read BCF record for sex inference: {}", e),
-                }
-            }
-        }
-        _ => anyhow::bail!("Sex inference from variant files requires VCF or BCF input"),
-    }
-
-    if n_autosomes == 0 {
-        anyhow::bail!("No autosomal variants found - cannot infer sex");
-    }
-
-    let config = InferenceConfig {
-        build: genome_build,
-        platform: PlatformDefinition {
-            n_attempted_autosomes: n_autosomes,
-            n_attempted_y_nonpar: n_y_nonpar.max(1),
-        },
-        thresholds: Some(DecisionThresholds::default()),
-    };
-
-    let mut acc = SexInferenceAccumulator::new(config);
-    for variant in &pending_variants {
-        acc.process_variant(variant);
-    }
-
-    let result = acc
-        .finish()
-        .map_err(|e| anyhow::anyhow!("Sex inference failed: {:?}", e))?;
-
-    tracing::info!(
-        "Variant-file sex inference: {:?} (Y density: {:?}, X/auto ratio: {:?})",
-        result.final_call,
-        result.report.y_genome_density,
-        result.report.x_autosome_het_ratio
-    );
-
-    let sex = match result.final_call {
-        infer_sex::InferredSex::Male => Sex::Male,
-        infer_sex::InferredSex::Female => Sex::Female,
-        infer_sex::InferredSex::Indeterminate => Sex::Unknown,
-    };
-    Ok(SexInference {
-        sex,
-        composite_sex_index: result.report.composite_sex_index,
-        y_genome_density: result.report.y_genome_density,
-        x_autosome_het_ratio: result.report.x_autosome_het_ratio,
-    })
+        Ok(true)
+    })?;
+    evidence.call()
 }
 
 /// Detect the build of DTC records from their homozygous calls, most of which are the reference
@@ -496,20 +332,12 @@ fn homozygous_base(genotype: &str) -> Option<char> {
 }
 
 /// Classify chromosome string into Chromosome enum for infer_sex.
-fn classify_chromosome(chrom: &str) -> infer_sex::Chromosome {
-    let normalized = chrom
-        .trim()
-        .to_uppercase()
-        .trim_start_matches("CHR")
-        .to_string();
-
-    match normalized.as_str() {
-        "X" | "23" | "25" | "PAR" | "PSEUDOAUTOSOMAL" => infer_sex::Chromosome::X,
-        "Y" | "24" => infer_sex::Chromosome::Y,
-        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14"
-        | "15" | "16" | "17" | "18" | "19" | "20" | "21" | "22" => infer_sex::Chromosome::Autosome,
-        "M" | "MT" | "MITO" | "MITOCHONDRIAL" | "26" => infer_sex::Chromosome::Autosome,
-        _ => infer_sex::Chromosome::Autosome, // Treat unknown as autosome (conservative)
+fn classify_chromosome(chrom: &str) -> Chromosome {
+    match canonical_key(chrom).as_ref() {
+        "X" | "PAR" | "PSEUDOAUTOSOMAL" => Chromosome::X,
+        "Y" => Chromosome::Y,
+        // Unknown contigs count as autosomes (conservative).
+        _ => Chromosome::Autosome,
     }
 }
 
@@ -581,6 +409,7 @@ mod tests {
         assert_eq!(classify_chromosome("23"), infer_sex::Chromosome::X);
         assert_eq!(classify_chromosome("24"), infer_sex::Chromosome::Y);
         assert_eq!(classify_chromosome("25"), infer_sex::Chromosome::X);
+        assert_eq!(classify_chromosome("XY"), infer_sex::Chromosome::X);
         assert_eq!(classify_chromosome("26"), infer_sex::Chromosome::Autosome);
         assert_eq!(classify_chromosome("chrM"), infer_sex::Chromosome::Autosome);
     }
@@ -660,6 +489,15 @@ mod tests {
         assert_eq!(sex(true, "0/0"), Sex::Female);
         assert_eq!(sex(true, "--"), Sex::Female);
         assert_eq!(sex(false, "A/A"), Sex::Male);
+    }
+
+    #[test]
+    fn a_file_without_y_sites_is_female_only_when_x_is_diploid() {
+        let sex = |x_is_diploid| {
+            infer_sex_from_records(&sex_records(x_is_diploid, None), "GRCh37").unwrap()
+        };
+        assert_eq!(sex(true), Sex::Female);
+        assert_eq!(sex(false), Sex::Unknown);
     }
 
     #[test]

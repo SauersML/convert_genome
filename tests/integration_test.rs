@@ -817,6 +817,92 @@ fn a_complete_call_set_gets_every_absent_panel_site_as_hom_ref() -> Result<()> {
     Ok(())
 }
 
+/// In a complete call set a panel site counts as homozygous reference unless the input says
+/// otherwise, so every record that says so has to reach the panel, whatever the output leaves out.
+#[test]
+fn a_missing_call_in_a_complete_call_set_never_becomes_hom_ref() -> Result<()> {
+    let temp = TempDir::new()?;
+    let panel = write_panel(
+        &temp,
+        "1\t100\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n\
+1\t200\t.\tA\tC\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n\
+1\t300\t.\tA\tT\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n\
+1\t400\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n",
+    )?;
+    // A failed het, a missing call that names no ALT, and a failed reference block over 300.
+    let input = write_sample_vcf(
+        &temp,
+        "##pgsAbsentGenotypes=HomRef\n",
+        "1\t100\t.\tA\tG\t.\tLowQual\t.\tGT\t0/1\n\
+1\t200\t.\tA\t.\t.\tPASS\t.\tGT\t./.\n\
+1\t250\t.\tA\t<*>\t.\tLowQual\tEND=350\tGT\t0/0\n",
+    )?;
+    let reference = write_reference_with_base(&temp, 'A', 2000)?;
+    // In .bed, 0 is homozygous reference, 2 is heterozygous and 1 is missing.
+    for (failed_calls_missing, genotypes, bed) in [
+        (false, ["0/1", "./.", "0/0", "0/0"], [2, 1, 0, 0]),
+        (true, ["./.", "./.", "./.", "0/0"], [1, 1, 1, 0]),
+    ] {
+        let vcf = temp.child("out.vcf").path().to_path_buf();
+        let mut config = base_config(input.clone(), reference.clone(), vcf.clone());
+        config.input_format = InputFormat::Vcf;
+        config.input_build = Some("GRCh38".into());
+        config.panel = Some(panel.clone());
+        config.set_failed_calls_missing = failed_calls_missing;
+        config.include_reference_sites = false;
+        convert_dtc_file(config.clone())?;
+        let written: Vec<_> = vcf_rows(&vcf)?
+            .into_iter()
+            .map(|row| row[9].clone())
+            .collect();
+        assert_eq!(written, genotypes, "missing={failed_calls_missing}");
+
+        config.output = temp.child("plink").path().to_path_buf();
+        config.output_format = convert_genome::OutputFormat::Plink;
+        convert_dtc_file(config)?;
+        let written = fs::read(temp.child("plink.bed").path())?;
+        assert_eq!(written[3..], bed, "missing={failed_calls_missing}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_call_loses_its_dosages_with_its_genotype() -> Result<()> {
+    const CALL: &str = "0/1:1:0.5,0.5:0,1,0:7";
+    let temp = TempDir::new()?;
+    let described = [
+        ("DS", "A", "Float"),
+        ("HDS", ".", "Float"),
+        ("GP", "G", "Float"),
+        ("DP", "1", "Integer"),
+    ]
+    .map(|(id, number, kind)| {
+        format!("##FORMAT=<ID={id},Number={number},Type={kind},Description=\"{id}\">\n")
+    });
+    let input = write_sample_vcf(
+        &temp,
+        &described.concat(),
+        &["LowQual", "PASS"]
+            .map(|filter| format!("1\t10\t.\tA\tG\t.\t{filter}\t.\tGT:DS:HDS:GP:DP\t{CALL}\n"))
+            .concat(),
+    )?;
+    let reference = write_reference_with_base(&temp, 'A', 2000)?;
+    for (missing, failed) in [(false, CALL), (true, "./.:.:.:.:7")] {
+        let out = temp.child("out.vcf").path().to_path_buf();
+        let mut config = base_config(input.clone(), reference.clone(), out.clone());
+        config.input_format = InputFormat::Vcf;
+        config.input_build = Some("GRCh38".into());
+        config.set_failed_calls_missing = missing;
+        convert_dtc_file(config)?;
+        let written: Vec<_> = vcf_rows(&out)?
+            .into_iter()
+            .map(|row| row[9].clone())
+            .collect();
+        assert_eq!(written, [failed, CALL], "missing={missing}");
+    }
+    Ok(())
+}
+
 #[test]
 fn standardize_outputs_sorted_positions() -> Result<()> {
     let temp = TempDir::new()?;
@@ -856,5 +942,187 @@ chr1\t10\t.\tA\tG\t.\t.\t.\tGT\t0/1\n",
         last_pos = Some(pos);
     }
 
+    Ok(())
+}
+
+/// The data lines of a VCF, split into columns.
+fn vcf_rows(path: &std::path::Path) -> Result<Vec<Vec<String>>> {
+    Ok(fs::read_to_string(path)?
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split('\t').map(str::to_string).collect())
+        .collect())
+}
+
+#[test]
+fn standardizing_a_swapped_ref_swaps_the_genotype_and_keeps_the_filter() -> Result<()> {
+    // The reference reads A everywhere, so REF=G is the wrong way round: a sample that is
+    // homozygous for its REF is homozygous for the ALT.
+    let temp = TempDir::new()?;
+    let reference = write_reference_with_base(&temp, 'A', 2000)?;
+    let input = write_sample_vcf(
+        &temp,
+        "##FILTER=<ID=LowQual,Description=\"Low quality\">\n",
+        "1\t100\t.\tG\tA\t.\tLowQual\t.\tGT\t0/0\n\
+1\t200\t.\tG\tA\t.\tPASS\t.\tGT\t1/1\n\
+1\t300\t.\tG\tC,A\t.\tPASS\t.\tGT\t1/2\n\
+1\t400\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n",
+    )?;
+    let out = temp.child("out.vcf");
+    let mut config = base_config(input, reference, out.path().to_path_buf());
+    config.input_format = InputFormat::Vcf;
+    config.input_build = Some("GRCh38".into());
+    config.standardize = true;
+    convert_dtc_file(config)?;
+
+    let records = read_records(out.path())?;
+    let called = |pos: usize| {
+        let at = records_at(&records, pos);
+        assert_eq!(at.len(), 1, "{pos}");
+        assert_eq!(at[0].0, "A", "{pos}");
+        at[0].2.join("")
+    };
+    assert_eq!(called(100), "GG");
+    assert_eq!(called(200), "AA");
+    assert_eq!(called(300), "AC");
+    assert_eq!(called(400), "AG");
+    let filters: Vec<String> = vcf_rows(out.path())?
+        .into_iter()
+        .map(|row| row[6].clone())
+        .collect();
+    assert_eq!(filters, ["LowQual", "PASS", "PASS", "PASS"]);
+    Ok(())
+}
+
+#[test]
+fn standardizing_drops_an_indel_whose_ref_is_not_the_reference_sequence() -> Result<()> {
+    let temp = TempDir::new()?;
+    let reference = write_reference_with_base(&temp, 'A', 2000)?;
+    let input = write_sample_vcf(
+        &temp,
+        "",
+        "1\t100\t.\tAA\tA\t.\tPASS\t.\tGT\t0/1\n\
+1\t200\t.\tAC\tA\t.\tPASS\t.\tGT\t0/1\n\
+1\t300\t.\tG\tA,GT\t.\tPASS\t.\tGT\t1/2\n",
+    )?;
+    let out = temp.child("out.vcf");
+    let mut config = base_config(input, reference, out.path().to_path_buf());
+    config.input_format = InputFormat::Vcf;
+    config.input_build = Some("GRCh38".into());
+    config.standardize = true;
+    let summary = convert_dtc_file(config)?;
+    let rows = vcf_rows(out.path())?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][1], "100");
+    assert_eq!(rows[0][9], "0/1");
+    assert_eq!(summary.reference_failures, 2);
+    Ok(())
+}
+
+#[test]
+fn a_truncated_input_is_an_error_not_a_shorter_genome() -> Result<()> {
+    use std::io::Write;
+    use zip::CompressionMethod::{Deflated, Stored};
+
+    let temp = TempDir::new()?;
+    let reference = write_reference_with_base(&temp, 'A', 2000)?;
+    let cut = |bytes: &[u8], name: &str| -> Result<PathBuf> {
+        let path = temp.child(name).path().to_path_buf();
+        fs::write(&path, &bytes[..bytes.len() * 3 / 4])?;
+        Ok(path)
+    };
+    let gzipped = |text: &str, name: &str| -> Result<PathBuf> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        encoder.write_all(text.as_bytes())?;
+        cut(&encoder.finish()?, name)
+    };
+    let zipped = |text: &str, name: &str, method: zip::CompressionMethod| -> Result<PathBuf> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut bytes);
+        let options = zip::write::SimpleFileOptions::default().compression_method(method);
+        zip.start_file("genome", options)?;
+        zip.write_all(text.as_bytes())?;
+        zip.finish()?;
+        cut(bytes.get_ref(), name)
+    };
+    let mut dtc = String::new();
+    let mut body = String::new();
+    for pos in 1..=2000 {
+        dtc.push_str(&format!("rs{pos}\t1\t{pos}\tAA\n"));
+        body.push_str(&format!("1\t{pos}\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n"));
+    }
+    let vcf = fs::read_to_string(write_sample_vcf(&temp, "", &body)?)?;
+
+    for (input, format) in [
+        (gzipped(&dtc, "cut.txt.gz")?, InputFormat::Dtc),
+        (gzipped(&vcf, "cut.vcf.gz")?, InputFormat::Vcf),
+        (zipped(&dtc, "cut.zip", Deflated)?, InputFormat::Dtc),
+        (zipped(&vcf, "cut.vcf.zip", Deflated)?, InputFormat::Vcf),
+        (zipped(&dtc, "cut.stored.zip", Stored)?, InputFormat::Dtc),
+        (
+            zipped(&vcf, "cut.stored.vcf.zip", Stored)?,
+            InputFormat::Vcf,
+        ),
+    ] {
+        let out = temp.child("out.vcf").path().to_path_buf();
+        let mut config = base_config(input, reference.clone(), out);
+        config.input_format = format;
+        config.input_build = Some("GRCh38".into());
+        let case = config.input.display().to_string();
+        assert!(convert_dtc_file(config).is_err(), "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_input_that_cannot_be_lifted_is_an_error() -> Result<()> {
+    let temp = TempDir::new()?;
+    let reference = write_reference(&temp)?;
+    let input = write_dtc(&temp, "rs1\t1\t2\tCC\n")?;
+    let out = temp.child("out.vcf").path().to_path_buf();
+    let mut config = base_config(input, reference, out.clone());
+    config.input_build = Some("T2T-CHM13v2.0".into());
+    let error = format!("{:#}", convert_dtc_file(config).unwrap_err());
+    assert!(
+        error.contains("cannot lift the input from T2T-CHM13v2.0 to GRCh38"),
+        "unexpected: {error}"
+    );
+    assert!(!out.exists());
+    Ok(())
+}
+
+#[test]
+fn dtc_strand_is_judged_on_the_whole_file() -> Result<()> {
+    let temp = TempDir::new()?;
+    let reference = write_reference_with_base(&temp, 'A', 2000)?;
+    let convert = |rows: &dyn Fn(usize) -> &'static str, name: &str| -> Result<PathBuf> {
+        let dtc: String = (1..=100)
+            .map(|pos| format!("rs{pos}\t1\t{pos}\t{}\n", rows(pos)))
+            .collect();
+        let input = write_dtc(&temp, &dtc)?;
+        let out = temp.child(name).path().to_path_buf();
+        let mut config = base_config(input, reference.clone(), out.clone());
+        config.input_build = Some("GRCh38".into());
+        convert_dtc_file(config)?;
+        Ok(out)
+    };
+
+    // All on the reverse strand: T is the reference A, and G is C.
+    let reverse = convert(&|pos| if pos == 50 { "TG" } else { "TT" }, "reverse.vcf")?;
+    let rows = vcf_rows(&reverse)?;
+    assert_eq!(rows.len(), 100);
+    for row in rows {
+        let (alt, genotype) = if row[1] == "50" { ("C", "0/1") } else { (".", "0/0") };
+        assert_eq!((row[3].as_str(), row[4].as_str()), ("A", alt), "{}", row[1]);
+        assert_eq!(row[9], genotype, "{}", row[1]);
+    }
+
+    // Half on each strand: no single answer, so no output that guesses one.
+    let mixed = convert(&|pos| if pos % 2 == 0 { "TT" } else { "AA" }, "mixed.vcf");
+    let error = format!("{:#}", mixed.unwrap_err());
+    assert!(
+        error.contains("Inconsistent strand orientation"),
+        "unexpected: {error}"
+    );
     Ok(())
 }

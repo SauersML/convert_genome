@@ -254,14 +254,16 @@ impl RecordExternalSorter {
                 for record in &self.buffer {
                     writer.write_variant_record(&self.header, record)?;
                 }
+                // Dropping a buffered writer hides a failed write, and with it the lost records.
+                writer.get_mut().flush()?;
             }
             SortFormat::Bcf => {
-                let mut writer =
-                    bcf::io::writer::Builder::default().build_from_writer(spill.as_file_mut());
+                let mut writer = bcf::io::Writer::new(spill.as_file_mut());
                 writer.write_header(&self.header)?;
                 for record in &self.buffer {
                     writer.write_variant_record(&self.header, record)?;
                 }
+                writer.into_inner().finish()?;
             }
         }
 
@@ -350,15 +352,21 @@ impl DtcOrder {
                 // miss for chr-prefixed inputs, collapse to usize::MAX, and sort
                 // every such record by position only (chromosomes interleaved).
                 let key = crate::reference::canonical_key(&record.chromosome);
-                let idx = map.get(key.as_ref()).copied().unwrap_or(usize::MAX);
+                // Two input names can share a contig (23 and 25 are both X), so
+                // the name only separates contigs the reference does not have.
+                let (idx, name) = match map.get(key.as_ref()) {
+                    Some(idx) => (*idx, String::new()),
+                    None => (usize::MAX, key.into_owned()),
+                };
                 DtcSortKey::Reference {
                     idx,
-                    name: record.chromosome.clone(),
+                    name,
                     pos: record.position,
                 }
             }
             Self::Natural => {
-                let (order, name) = natural_contig_order(&record.chromosome);
+                let key = crate::reference::canonical_key(&record.chromosome);
+                let (order, name) = natural_contig_order(&key);
                 DtcSortKey::Natural {
                     order,
                     name,
@@ -446,11 +454,11 @@ pub enum DtcSortedIter {
 }
 
 impl Iterator for DtcSortedIter {
-    type Item = DtcRecord;
+    type Item = io::Result<DtcRecord>;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::InMemory(iter) => iter.next(),
+            Self::InMemory(iter) => iter.next().map(Ok),
             Self::External(iter) => iter.next(),
         }
     }
@@ -503,6 +511,7 @@ impl DtcExternalSorter {
             for record in &self.buffer {
                 writeln!(writer, "{}", record.to_spill_line())?;
             }
+            writer.flush()?;
         }
 
         self.spills.push(spill);
@@ -527,7 +536,7 @@ impl DtcMergeIter {
 
         let mut heap = BinaryHeap::new();
         for (index, reader) in readers.iter_mut().enumerate() {
-            if let Some(record) = read_next_dtc(reader) {
+            if let Some(record) = read_next_dtc(reader)? {
                 let key = order.key(&record);
                 heap.push(std::cmp::Reverse(DtcHeapItem {
                     key,
@@ -546,52 +555,44 @@ impl DtcMergeIter {
 }
 
 impl Iterator for DtcMergeIter {
-    type Item = DtcRecord;
+    type Item = io::Result<DtcRecord>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let std::cmp::Reverse(item) = self.heap.pop()?;
         let spill_index = item.spill_index;
-        let record = item.record;
 
         if let Some(reader) = self.readers.get_mut(spill_index) {
-            if let Some(next_record) = read_next_dtc(reader) {
-                let key = self.order.key(&next_record);
-                self.heap.push(std::cmp::Reverse(DtcHeapItem {
-                    key,
-                    spill_index,
-                    record: next_record,
-                }));
+            match read_next_dtc(reader) {
+                Ok(Some(record)) => {
+                    let key = self.order.key(&record);
+                    self.heap.push(std::cmp::Reverse(DtcHeapItem {
+                        key,
+                        spill_index,
+                        record,
+                    }));
+                }
+                Ok(None) => {}
+                Err(e) => return Some(Err(e)),
             }
         }
 
-        Some(record)
+        Some(Ok(item.record))
     }
 }
 
-fn read_next_dtc(reader: &mut BufReader<File>) -> Option<DtcRecord> {
+fn read_next_dtc(reader: &mut BufReader<File>) -> io::Result<Option<DtcRecord>> {
     use std::io::BufRead;
     let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => return None,
-            Ok(_) => {
-                let trimmed = line.trim_end_matches(['\n', '\r']);
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match DtcRecord::from_spill_line(trimmed) {
-                    Some(record) => return Some(record),
-                    None => {
-                        tracing::warn!("failed to parse spill record: {}", trimmed);
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!("failed to read spill line: {}", e);
-                return None;
-            }
-        }
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    let line = line.trim_end_matches('\n');
+    match DtcRecord::from_spill_line(line) {
+        Some(record) => Ok(Some(record)),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt spill record: {line}"),
+        )),
     }
 }
 

@@ -216,7 +216,7 @@ pub fn run() -> Result<()> {
             .map(|(filter, count)| format!("{filter}: {count}"))
             .collect();
         println!(
-            "{} records failed a filter in the input ({}). Their genotypes were {}.",
+            "{} of the records written had failed a filter ({}). Their genotypes were {}.",
             summary.failed_filter_records,
             names.join(", "),
             if cli.set_failed_calls_missing {
@@ -333,6 +333,22 @@ fn print_summary(summary: &ConversionSummary) {
             chrom = summary.unknown_chromosomes,
             ref_err = summary.reference_failures,
             invalid = summary.invalid_genotypes
+        );
+    }
+
+    let not_lifted = summary.liftover_unmapped
+        + summary.liftover_ambiguous
+        + summary.liftover_incompatible
+        + summary.liftover_straddled
+        + summary.liftover_contig_missing;
+    if not_lifted > 0 {
+        println!(
+            "Dropped {not_lifted} records in liftover: {unmapped} unmapped, {ambiguous} ambiguous, {incompatible} incompatible with the target reference, {straddled} unsupported or split across segments, {contig} on contigs the reference lacks.",
+            unmapped = summary.liftover_unmapped,
+            ambiguous = summary.liftover_ambiguous,
+            incompatible = summary.liftover_incompatible,
+            straddled = summary.liftover_straddled,
+            contig = summary.liftover_contig_missing,
         );
     }
 

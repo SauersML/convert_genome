@@ -15,8 +15,8 @@ use std::path::PathBuf;
 
 use crate::conversion::prescan_dtc_records;
 use crate::inference::{
-    detect_build_from_dtc, detect_build_from_variant_file, infer_sex_detail_from_variant_file,
-    infer_sex_from_records,
+    detect_build_from_dtc, detect_build_from_variant_file, infer_sex_detail_from_records,
+    infer_sex_detail_from_variant_file,
 };
 use crate::input::InputFormat;
 use crate::{ConversionConfig, OutputFormat, convert_dtc_file};
@@ -46,6 +46,7 @@ fn resolve_input_format(path: &std::path::Path, hint: Option<&str>) -> PyResult<
         Some("dtc") => InputFormat::Dtc,
         Some("vcf") => InputFormat::Vcf,
         Some("bcf") => InputFormat::Bcf,
+        Some("genomestudio" | "genome-studio") => InputFormat::GenomeStudio,
         Some(other) => {
             return Err(PyValueError::new_err(format!(
                 "unknown input format: {other}"
@@ -139,6 +140,11 @@ fn convert(
     d.set_item("invalid_genotypes", summary.invalid_genotypes)?;
     d.set_item("symbolic_allele_records", summary.symbolic_allele_records)?;
     d.set_item("parse_errors", summary.parse_errors)?;
+    d.set_item("liftover_unmapped", summary.liftover_unmapped)?;
+    d.set_item("liftover_ambiguous", summary.liftover_ambiguous)?;
+    d.set_item("liftover_incompatible", summary.liftover_incompatible)?;
+    d.set_item("liftover_straddled", summary.liftover_straddled)?;
+    d.set_item("liftover_contig_missing", summary.liftover_contig_missing)?;
     Ok(d.into())
 }
 
@@ -158,37 +164,26 @@ fn infer_sex_py(
     build: &str,
 ) -> PyResult<Py<PyDict>> {
     let in_fmt = resolve_input_format(&input, input_format)?;
-    let d = PyDict::new(py);
+    let detail = py
+        .detach(|| {
+            if in_fmt.is_dtc_like() {
+                infer_sex_detail_from_records(&prescan_dtc_records(&input, in_fmt)?, build)
+            } else {
+                infer_sex_detail_from_variant_file(&input, in_fmt, build)
+            }
+        })
+        .map_err(to_py_err)?;
 
-    match in_fmt {
-        InputFormat::Vcf | InputFormat::Bcf => {
-            let detail = py
-                .detach(|| infer_sex_detail_from_variant_file(&input, in_fmt, build))
-                .map_err(to_py_err)?;
-            d.set_item("sex", sex_to_str(detail.sex))?;
-            let metrics = PyDict::new(py);
-            metrics.set_item("y_genome_density", detail.y_genome_density)?;
-            metrics.set_item("x_autosome_het_ratio", detail.x_autosome_het_ratio)?;
-            metrics.set_item("composite_sex_index", detail.composite_sex_index)?;
-            // The algorithm exposes a composite index rather than a single
-            // [0,1] "confidence"; surface it as the confidence proxy.
-            d.set_item("confidence", detail.composite_sex_index)?;
-            d.set_item("metrics", metrics)?;
-        }
-        InputFormat::Dtc => {
-            let records = py
-                .detach(|| prescan_dtc_records(&input, in_fmt))
-                .map_err(to_py_err)?;
-            let sex = infer_sex_from_records(&records, build).map_err(to_py_err)?;
-            d.set_item("sex", sex_to_str(sex))?;
-            // DTC path in the library returns only the call (no metrics).
-            d.set_item("confidence", py.None())?;
-            d.set_item("metrics", PyDict::new(py))?;
-        }
-        _ => {
-            return Err(PyValueError::new_err("could not auto-detect input format"));
-        }
-    }
+    let metrics = PyDict::new(py);
+    metrics.set_item("y_genome_density", detail.y_genome_density)?;
+    metrics.set_item("x_autosome_het_ratio", detail.x_autosome_het_ratio)?;
+    metrics.set_item("composite_sex_index", detail.composite_sex_index)?;
+    let d = PyDict::new(py);
+    d.set_item("sex", sex_to_str(detail.sex))?;
+    // The algorithm exposes a composite index rather than a single
+    // [0,1] "confidence"; surface it as the confidence proxy.
+    d.set_item("confidence", detail.composite_sex_index)?;
+    d.set_item("metrics", metrics)?;
     Ok(d.into())
 }
 
@@ -204,20 +199,15 @@ fn detect_build(
     let in_fmt = resolve_input_format(&input, input_format)?;
     let d = PyDict::new(py);
 
-    let result = match in_fmt {
-        InputFormat::Vcf | InputFormat::Bcf => py
-            .detach(|| detect_build_from_variant_file(&input, in_fmt))
-            .map_err(to_py_err)?,
-        InputFormat::Dtc => {
-            let records = py
-                .detach(|| prescan_dtc_records(&input, in_fmt))
-                .map_err(to_py_err)?;
-            Some(detect_build_from_dtc(&records).map_err(to_py_err)?)
-        }
-        _ => {
-            return Err(PyValueError::new_err("could not auto-detect input format"));
-        }
-    };
+    let result = py
+        .detach(|| {
+            if in_fmt.is_dtc_like() {
+                detect_build_from_dtc(&prescan_dtc_records(&input, in_fmt)?).map(Some)
+            } else {
+                detect_build_from_variant_file(&input, in_fmt)
+            }
+        })
+        .map_err(to_py_err)?;
 
     match result {
         Some(r) => {

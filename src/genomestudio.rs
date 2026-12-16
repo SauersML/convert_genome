@@ -52,7 +52,7 @@ pub struct ReportMetadata {
 /// Errors that can arise while reading a GenomeStudio Final Report.
 #[derive(Debug, Error)]
 pub enum GsError {
-    #[error("I/O error")]
+    #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("not a GenomeStudio Final Report: no [Data] section found")]
     MissingDataSection,
@@ -79,6 +79,12 @@ pub enum GsError {
         expected: usize,
         found: usize,
     },
+}
+
+impl crate::dtc::ReadError for GsError {
+    fn is_read_failure(&self) -> bool {
+        matches!(self, Self::Io(e) if crate::dtc::is_truncating(e))
+    }
 }
 
 /// Resolved column indices for the fields we consume.

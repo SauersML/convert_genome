@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/SauersML/convert_genome/main/instal
 3.  **Automatic Inference**:
     *   **Genome Build**: Detects if input is GRCh37/hg19 or GRCh38/hg38 from its bases, on whichever strand they are reported. The run stops if neither build clearly fits better; `--input-build` names the build instead.
     *   **Biological Sex**: Infers sex based on X-chromosome heterozygosity and Y-chromosome variant density (needed to determine ploidy for VCF).
-    *   **Strand Orientation**: Detects if the input file is reported on the forward or reverse strand relative to the reference.
+    *   **Strand Orientation**: Detects if a DTC file is reported on the forward or reverse strand relative to the reference. A file that mixes both strands is refused: more than 90% of the SNPs checked must agree on one.
 4.  **Automatic Liftover**: If the detected input build differs from the requested output assembly (e.g., input is hg19, output is GRCh38), the tool automatically downloads UCSC chain files and lifts coordinates over.
 5.  **Standardization & Harmonization**:
     *   **Allele Polarization**: Swaps REF/ALT alleles to match the provided reference genome.
@@ -44,20 +44,24 @@ The tool automatically detects the input format. It supports:
 The conversion pipeline uses a specific logic flow to ensure coordinates are correct:
 
 1.  **Detection**: The tool samples variants from the input and checks concordance against known reference alleles for both `GRCh37` and `GRCh38`.
-2.  **Trigger**: The user specifies a *target* `--assembly` (default: `GRCh38`).
+2.  **Trigger**: The user specifies a *target* `--output-build` (default: `GRCh38`).
 3.  **Action**:
     *   If **Input Build == Target Assembly**, conversion proceeds directly.
     *   If **Input Build != Target Assembly**, the "Liftover Engine" is engaged.
 4.  **Liftover Execution**:
     *   Required chain files (e.g., `hg19ToHg38.over.chain.gz`) are automatically downloaded from UCSC to a local cache.
-    *   Coordinates are remapped.
-    *   **Fail-Closed Behavior**: Variants that map to multiple locations (ambiguous), do not map at all, or "straddle" chain boundaries (split indels) are discarded to preserve data integrity.
+    *   Coordinates are remapped. Records on inverted segments are reverse-complemented, and indels there are re-anchored and left-aligned.
+    *   Mitochondrial positions on the revised Cambridge sequence (`MT`, and every DTC export) are the same in both builds and pass through unchanged.
+    *   **Fail-Closed Behavior**: Variants that map to multiple locations (ambiguous), do not map at all, or "straddle" chain boundaries (split indels) are discarded to preserve data integrity. If no chain file can be loaded for the pair of builds, the run fails.
 
 ### Sex Inference & Ploidy
 Unless explicitly overridden via flags, the tool infers sex to ensure correct VCF representation:
 *   **Female**: X is Diploid, Y is absent (or filtered).
 *   **Male**: X and Y are Haploid, *except* in Pseudoautosomal Regions (PAR1/PAR2), where they remain Diploid.
 *   **Mitochondrial (MT)**: Always treated as Haploid.
+*   **Unknown**: X is Diploid, Y is Haploid.
+
+A file with no Y sites is called female only if its X/autosome heterozygosity ratio is at least 0.4, and unknown otherwise. This cut-off has not been tested on a real female sample, so pass `--sex` when you know the sex.
 
 ### Allele Standardization (Polarization)
 When `--standardize` is enabled, the tool ensures the `REF` allele in the output VCF matches the FASTA reference provided.
@@ -107,9 +111,14 @@ Every execution produces a sidecar JSON file containing a comprehensive audit tr
 
 The tool is controlled via a unified command-line interface.
 
+```bash
+convert_genome INPUT OUTPUT [OPTIONS]
+convert_genome INPUT --output-dir DIR [OPTIONS]
+```
+
 **Required:**
-*   `--input`: Path to the genotype file.
-*   `--output` (or `--output-dir`): Destination for the converted data (`--output-dir` writes `genotypes.vcf`, and also `panel.vcf` when `--panel` is used).
+*   `INPUT`: Path to the genotype file.
+*   `OUTPUT` (or `--output-dir`): Destination for the converted data (`--output-dir` writes `genotypes.vcf`, and also `panel.vcf` when `--panel` is used).
 
 **Optional:**
 *   `--reference`: Path/URL to the reference FASTA. If omitted, the tool downloads a known
@@ -118,7 +127,8 @@ The tool is controlled via a unified command-line interface.
 
 **Key Flags:**
 *   `--format`: `vcf`, `bcf`, or `plink`.
-*   `--assembly`: The **target** assembly (e.g., `GRCh38`). Drive liftover logic.
+*   `--output-build`: The **target** assembly (e.g., `GRCh38`). Drives liftover.
+*   `--input-build`: The assembly the input is in, when known. Skips build detection.
 *   `--sex`: Override automatic sex inference (`male` or `female`).
 *   `--standardize`: Enable reference-based allele polarization and normalization.
 *   `--panel`: Path to a VCF/BCF reference panel for harmonization.

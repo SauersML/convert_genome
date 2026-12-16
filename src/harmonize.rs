@@ -209,15 +209,6 @@ pub fn resolve_snv(
     }
 }
 
-/// Get a panel site's alleles merged with any added ALTs.
-pub fn get_merged_alts(site: &crate::panel::PanelSite, added: Option<&Vec<String>>) -> Vec<String> {
-    let mut alts = site.alt_alleles.clone();
-    if let Some(added_alts) = added {
-        alts.extend(added_alts.iter().cloned());
-    }
-    alts
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

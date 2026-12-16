@@ -47,7 +47,7 @@ pub struct Record {
 }
 
 impl Record {
-    /// True when no allele was called, in any vendor's spelling (`--`, `00`, `0/0`).
+    /// True when no allele was called, in any vendor's spelling (`--`, `00`, `0/0`, `NN`).
     pub fn is_missing(&self) -> bool {
         parse_genotype(&self.genotype)
             .iter()
@@ -73,50 +73,38 @@ pub enum Allele {
 }
 
 /// Parse a genotype string into Allele states.
+///
+/// Only `A`, `C`, `G` and `T` are bases. Everything that is neither a base nor an indel code is a
+/// no-call, so a vendor's `N`, `.` or `NoCall` never turns into an allele.
 pub fn parse_genotype(raw: &str) -> Vec<Allele> {
-    let trimmed = raw.trim();
+    let upper = raw.trim().to_ascii_uppercase();
 
-    if trimmed.contains('/') {
-        trimmed
-            .split('/')
-            .map(|s| match s.trim().to_ascii_uppercase().as_str() {
-                "D" => Allele::Deletion,
-                "I" => Allele::Insertion,
-                "-" | "0" | "?" | "" => Allele::Missing,
-                // Uppercase the base: downstream genotype formatting compares
-                // case-sensitively against the uppercase REF/ALT, so a lowercase
-                // call (e.g. "a/g") would otherwise be dropped as invalid.
-                val => Allele::Base(val.to_string()),
-            })
-            .collect()
-    } else {
-        // No separator.
-        // Heuristic: If string is > 1 char and contains ONLY ACGTN, treat as single Indel allele.
-        // If it contains I, D, -, or is 2 chars like "AG" (diploid SNV), check against standard known calls.
+    if upper.contains(['/', '|']) {
+        return upper.split(['/', '|']).map(parse_allele).collect();
+    }
 
-        let upper = trimmed.to_ascii_uppercase();
-        let is_all_bases = upper
+    match upper.len() {
+        // Two characters are a diploid call ("AG", "DI"), one is a haploid call.
+        0..=2 => upper
             .chars()
-            .all(|c| matches!(c, 'A' | 'C' | 'G' | 'T' | 'N'));
+            .map(|c| parse_allele(c.encode_utf8(&mut [0; 4])))
+            .collect(),
+        // Longer strings of bases are a single inserted or replaced sequence.
+        _ if is_bases(&upper) => vec![Allele::Base(upper)],
+        _ => vec![Allele::Missing, Allele::Missing],
+    }
+}
 
-        // Treat as single string (Insertion/Indel) only if length > 2
-        // Length 2 (e.g. "AA", "AG") is typically a diploid call.
-        // Length 3+ (e.g. "ACT") cannot be diploid (triploid?), so it must be an insertion sequence.
-        if upper.len() > 2 && is_all_bases {
-            vec![Allele::Base(upper)]
-        } else {
-            // Standard splitting (e.g. "AG" -> A, G; "II" -> I, I)
-            trimmed
-                .chars()
-                .map(|c| match c.to_ascii_uppercase() {
-                    'A' | 'C' | 'G' | 'T' | 'N' => Allele::Base(c.to_string()),
-                    'D' => Allele::Deletion,
-                    'I' => Allele::Insertion,
-                    '-' | '0' | '?' => Allele::Missing,
-                    _ => Allele::Missing, // Treat garbage as missing
-                })
-                .collect()
-        }
+fn is_bases(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+}
+
+fn parse_allele(token: &str) -> Allele {
+    match token.trim() {
+        "D" => Allele::Deletion,
+        "I" => Allele::Insertion,
+        bases if is_bases(bases) => Allele::Base(bases.to_string()),
+        _ => Allele::Missing,
     }
 }
 
@@ -211,6 +199,26 @@ where
     }
 }
 
+/// An error from a line-by-line genotype reader.
+///
+/// Most are one malformed line, which is skipped and counted. A failing read is different: the rest
+/// of the file (say, a truncated archive) is missing, and converting what came before it would pass
+/// for a complete genome.
+pub trait ReadError: std::error::Error + Send + Sync + 'static {
+    fn is_read_failure(&self) -> bool;
+}
+
+/// Text that is not UTF-8 is a malformed line; every other I/O error means the input ended early.
+pub(crate) fn is_truncating(error: &io::Error) -> bool {
+    error.kind() != io::ErrorKind::InvalidData
+}
+
+impl ReadError for ParseError {
+    fn is_read_failure(&self) -> bool {
+        matches!(&self.kind, ParseErrorKind::Io(e) if is_truncating(e))
+    }
+}
+
 /// Errors that can arise while parsing a DTC genotype record.
 #[derive(Debug, Error)]
 #[error("line {line}: {kind}")]
@@ -223,7 +231,7 @@ pub struct ParseError {
 
 #[derive(Debug, Error)]
 pub enum ParseErrorKind {
-    #[error("I/O error")]
+    #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("expected 4, 5, or 6 fields, found {0}")]
     FieldCount(usize),
@@ -444,6 +452,38 @@ mod tests {
         assert_eq!(record.position, 42);
         assert_eq!(record.genotype, "AG");
         assert_eq!(record.metrics, None);
+    }
+
+    #[test]
+    fn no_calls_are_missing_in_every_spelling() {
+        let missing = vec![Allele::Missing, Allele::Missing];
+        for raw in [
+            "--", "00", "??", "NN", "nn", "..", "0/0", "-/-", "./.", "N/N", "NA/NA", "NoCall",
+        ] {
+            assert_eq!(parse_genotype(raw), missing, "{raw}");
+            let record = Record {
+                id: None,
+                chromosome: "Y".into(),
+                position: 1,
+                genotype: raw.into(),
+                metrics: None,
+            };
+            assert!(record.is_missing(), "{raw}");
+        }
+        assert_eq!(
+            parse_genotype("AN"),
+            [Allele::Base("A".into()), Allele::Missing]
+        );
+    }
+
+    #[test]
+    fn genotypes_are_uppercased_with_any_separator() {
+        let het = vec![Allele::Base("A".into()), Allele::Base("G".into())];
+        for raw in ["AG", "ag", "A/G", "a/g", "A|G"] {
+            assert_eq!(parse_genotype(raw), het, "{raw}");
+        }
+        assert_eq!(parse_genotype("a"), [Allele::Base("A".into())]);
+        assert_eq!(parse_genotype("act"), [Allele::Base("ACT".into())]);
     }
 
     #[test]

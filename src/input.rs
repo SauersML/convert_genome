@@ -1,14 +1,17 @@
+use anyhow::Context;
 use noodles::vcf::variant::record_buf::samples::sample::Value;
 use noodles::vcf::variant::record_buf::{AlternateBases, RecordBuf, Samples, samples::Keys};
-use std::io;
+use noodles::{bcf, vcf};
+use std::io::{self, BufRead};
+use std::path::Path;
 use tracing;
 
 use crate::conversion::{ConversionConfig, Ploidy, determine_ploidy, format_genotype};
-use crate::dtc::{Allele as DtcAllele, Record as DtcRecord};
+use crate::dtc::{Allele as DtcAllele, ReadError, Record as DtcRecord};
 use crate::external_sort::{
     DtcExternalSorter, DtcOrder, RecordExternalSorter, RecordOrder, SortFormat, SortedRecordIter,
 };
-use crate::reference::{ReferenceGenome, canonical_key};
+use crate::reference::{ReferenceGenome, UCSC_HG19_CHRM_LENGTH, canonical_key};
 use clap::ValueEnum;
 
 /// Get optional max records limit from environment variable.
@@ -42,9 +45,7 @@ impl InputFormat {
         matches!(self, Self::Dtc | Self::GenomeStudio)
     }
 
-    pub fn detect(path: &std::path::Path) -> Self {
-        use std::io::BufRead;
-
+    pub fn detect(path: &Path) -> Self {
         // Use smart reader to peel off compression layers (GZIP, ZIP, etc.)
         if let Ok(mut reader) = crate::smart_reader::open_input(path) {
             // Peek at the beginning of the stream
@@ -113,8 +114,8 @@ pub struct DtcSource {
     /// BAF/LRR/IGC/GTS FORMAT fields (GenomeStudio inputs). The key order here
     /// must match [`DtcSource::header_keys`] and the FORMAT lines in the header.
     emit_metrics: bool,
-    initial_parse_errors: usize,
-    initial_stats_synced: bool,
+    /// Malformed lines met while reading, handed to the summary with the first record.
+    parse_errors: usize,
     inferred_strand: crate::source_ref::InferredStrand,
 }
 
@@ -127,8 +128,8 @@ impl DtcSource {
     /// Build a source from any iterator of parsed [`DtcRecord`]s.
     ///
     /// Generic over the record iterator so it can consume both the 23andMe-style
-    /// [`crate::dtc::Reader`] and the Illumina [`crate::genomestudio::Reader`]; both
-    /// yield `Result<DtcRecord, _>` with a `Display`able error.
+    /// [`crate::dtc::Reader`] and the Illumina [`crate::genomestudio::Reader`]. A
+    /// malformed line is skipped and counted; a failing read is an error.
     pub fn new<I, E>(
         records: I,
         reference: Option<ReferenceGenome>,
@@ -137,7 +138,7 @@ impl DtcSource {
     ) -> io::Result<Self>
     where
         I: IntoIterator<Item = Result<DtcRecord, E>>,
-        E: std::fmt::Display,
+        E: ReadError,
     {
         // GenomeStudio inputs carry per-sample array metrics; declare them as
         // FORMAT fields after GT. Other DTC inputs emit GT only.
@@ -168,7 +169,7 @@ impl DtcSource {
             if let Some(limit) = max_records
                 && records_read >= limit
             {
-                tracing::info!(limit, "reached max_records limit, stopping read");
+                tracing::warn!(limit, "reached max_records limit, output is incomplete");
                 break;
             }
             match res {
@@ -176,6 +177,7 @@ impl DtcSource {
                     sorter.push(rec)?;
                     records_read += 1;
                 }
+                Err(e) if e.is_read_failure() => return Err(io::Error::other(e)),
                 Err(e) => {
                     parse_errors += 1;
                     tracing::warn!("failed to read input line: {}", e);
@@ -191,8 +193,7 @@ impl DtcSource {
             config,
             header_keys: keys,
             emit_metrics,
-            initial_parse_errors: parse_errors,
-            initial_stats_synced: false,
+            parse_errors,
             inferred_strand: inferred_strand.unwrap_or(crate::source_ref::InferredStrand::Forward),
         })
     }
@@ -201,16 +202,14 @@ impl DtcSource {
         &self,
         record: DtcRecord,
         summary: &mut crate::ConversionSummary,
-    ) -> io::Result<Option<RecordBuf>> {
-        // Validation and normalization logic moved from conversion.rs
-
+    ) -> Option<RecordBuf> {
         let canonical_name = if let Some(ref r) = self.reference {
             if let Some(name) = r.resolve_contig_name(&record.chromosome) {
                 name.to_string()
             } else {
                 // Skipping unknown chromosome
                 summary.unknown_chromosomes += 1;
-                return Ok(None);
+                return None;
             }
         } else {
             // No reference to name the contig: ploidy and liftover still need a
@@ -218,8 +217,29 @@ impl DtcSource {
             canonical_key(&record.chromosome).into_owned()
         };
 
-        // Validate position
         let position = record.position;
+        let Some(start) = usize::try_from(position)
+            .ok()
+            .and_then(noodles::core::Position::new)
+        else {
+            // Position 0 marks a probe with no place on the genome.
+            summary.reference_failures += 1;
+            return None;
+        };
+
+        // Arrays report mitochondrial positions on the revised Cambridge sequence.
+        // Against UCSC hg19's older chrM they would be compared with, and written
+        // at, the wrong bases.
+        if canonical_key(&canonical_name) == "MT"
+            && self
+                .reference
+                .as_ref()
+                .and_then(|r| r.contig(&canonical_name))
+                .is_some_and(|contig| contig.length == UCSC_HG19_CHRM_LENGTH)
+        {
+            summary.reference_failures += 1;
+            return None;
+        }
 
         // Use reference.base instead of get_context
         let reference_base = if let Some(ref r) = self.reference {
@@ -233,7 +253,7 @@ impl DtcSource {
                         position,
                         e
                     );
-                    return Ok(None);
+                    return None;
                 }
             }
         } else {
@@ -247,7 +267,7 @@ impl DtcSource {
             Err(e) => {
                 summary.invalid_genotypes += 1;
                 tracing::warn!("invalid alleles for {}:{}: {}", canonical_name, position, e);
-                return Ok(None);
+                return None;
             }
         };
 
@@ -272,7 +292,7 @@ impl DtcSource {
         let normalized_alleles = match ploidy {
             Ploidy::Zero => {
                 summary.missing_genotype_records += 1;
-                return Ok(None);
+                return None;
             }
             Ploidy::Haploid => {
                 let unique: Vec<_> = allele_states
@@ -324,7 +344,7 @@ impl DtcSource {
 
         if alt_bases.is_empty() && !self.config.include_reference_sites {
             summary.skipped_reference_sites += 1;
-            return Ok(None);
+            return None;
         }
 
         // Formatted Alts (add < > if needed)
@@ -341,24 +361,15 @@ impl DtcSource {
 
         let alternate_bases = AlternateBases::from(formatted_alts);
 
-        // Genotype string
-        let genotype_string = format_genotype(&normalized_alleles, reference_base, &alt_bases)
-            .map_err(|e| {
-                // Do not increment summary here if we return Err, process_records will count it as parse_error?
-                // But wait, user noted double counting.
-                // If we return Err, process_records increments parse_errors.
-                // If we want to skip it as invalid_genotype, we should return Ok(None) and increment here.
-                summary.invalid_genotypes += 1;
-                io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-            });
-
-        let genotype_string = match genotype_string {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("genotype formatting failed: {}", e);
-                return Ok(None); // Skip, don't return Err to avoid double count
-            }
-        };
+        let genotype_string =
+            match format_genotype(&normalized_alleles, reference_base, &alt_bases) {
+                Ok(s) => s,
+                Err(e) => {
+                    summary.invalid_genotypes += 1;
+                    tracing::warn!("genotype formatting failed: {}", e);
+                    return None;
+                }
+            };
 
         // Build RecordBuf with IDs
         let ids = record.id.as_ref().map(|id| {
@@ -406,19 +417,17 @@ impl DtcSource {
             );
         }
 
-        Ok(Some(
+        Some(
             RecordBuf::builder()
                 .set_reference_sequence_name(canonical_name)
-                .set_variant_start(noodles::core::Position::new(position as usize).ok_or(
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid position"),
-                )?)
-                .set_ids(ids.unwrap_or_default()) // Use unwrap_or_default if ids can be None
+                .set_variant_start(start)
+                .set_ids(ids.unwrap_or_default())
                 .set_reference_bases(reference_base.to_string())
                 .set_alternate_bases(alternate_bases)
                 .set_info(info_map)
                 .set_samples(samples)
                 .build(),
-        ))
+        )
     }
 }
 
@@ -427,35 +436,24 @@ impl VariantSource for DtcSource {
         &mut self,
         summary: &mut crate::ConversionSummary,
     ) -> Option<io::Result<RecordBuf>> {
-        // Sync initial stats once
-        if !self.initial_stats_synced {
-            summary.parse_errors += self.initial_parse_errors;
-            // Note: total_records should typically track *valid* or *attemped* records.
-            // If we want total to include malformed lines, add them here:
-            // summary.total_records += self.initial_parse_errors as u64;
-            // The previous behavior was to count lines read.
-            self.initial_stats_synced = true;
-        }
+        summary.parse_errors += std::mem::take(&mut self.parse_errors);
 
-        // We iterate over the pre-sorted raw records
-        while let Some(record) = self.records.next() {
-            summary.total_records += 1;
-            match self.convert_record(record, summary) {
-                Ok(Some(buf)) => return Some(Ok(buf)),
-                Ok(None) => continue, // Filtered
+        loop {
+            let record = match self.records.next()? {
+                Ok(record) => record,
                 Err(e) => return Some(Err(e)),
+            };
+            summary.total_records += 1;
+            if let Some(buf) = self.convert_record(record, summary) {
+                return Some(Ok(buf));
             }
         }
-        None
     }
 }
 
 // ============================================================================
-// VCF Source Adapter
+// VCF and BCF
 // ============================================================================
-
-use noodles::vcf;
-use std::io::BufRead;
 
 /// Names that records use and their header does not describe, in the order of their appearance.
 #[derive(Default)]
@@ -484,183 +482,130 @@ impl Undescribed {
     }
 }
 
-/// Adapter for reading VCF files.
-pub struct VcfSource {
-    records: SortedRecordIter,
-    pub undescribed: Undescribed,
-    initial_parse_errors: usize,
-    initial_stats_synced: bool,
+/// A VCF or BCF opened for one pass over its records.
+pub struct VariantFile {
+    header: vcf::Header,
+    reader: VariantFileReader,
 }
 
-impl VcfSource {
-    /// Contigs follow the reference when there is one, natural chromosome order otherwise.
-    pub fn new<R: BufRead>(
-        mut reader: vcf::io::Reader<R>,
-        reference: Option<&ReferenceGenome>,
-    ) -> io::Result<Self> {
-        let header = reader.read_header()?;
-        let max_records = get_max_records_limit();
-        let mut parse_errors = 0;
-        let mut records_read = 0;
-        let mut undescribed = Undescribed::default();
-        let order = reference.map_or(RecordOrder::Natural, RecordOrder::from_reference);
-        let mut sorter = RecordExternalSorter::new(header.clone(), SortFormat::Vcf, order);
+enum VariantFileReader {
+    Vcf(vcf::io::Reader<Box<dyn BufRead + Send>>),
+    Bcf(bcf::io::Reader<Box<dyn BufRead + Send>>),
+}
 
-        for result in reader.record_bufs(&header) {
+impl VariantFile {
+    pub fn open(path: &Path, format: InputFormat) -> anyhow::Result<Self> {
+        let input = crate::smart_reader::open_input(path)
+            .with_context(|| format!("failed to open input {}", path.display()))?;
+        let mut reader = match format {
+            InputFormat::Vcf => VariantFileReader::Vcf(vcf::io::Reader::new(input)),
+            InputFormat::Bcf => VariantFileReader::Bcf(bcf::io::Reader::from(input)),
+            other => anyhow::bail!("expected VCF or BCF input, got {other:?}"),
+        };
+        let header = match &mut reader {
+            VariantFileReader::Vcf(reader) => reader.read_header(),
+            VariantFileReader::Bcf(reader) => reader.read_header(),
+        }
+        .with_context(|| format!("failed to read the header of {}", path.display()))?;
+
+        Ok(Self { header, reader })
+    }
+
+    pub fn header(&self) -> &vcf::Header {
+        &self.header
+    }
+
+    /// Visit the records in file order until `visit` returns `false`.
+    ///
+    /// A malformed record is skipped; the number of those is returned. A failing read, such as a
+    /// truncated file, is an error, because the records after it are lost.
+    pub fn for_each(
+        self,
+        visit: impl FnMut(RecordBuf) -> io::Result<bool>,
+    ) -> io::Result<usize> {
+        let Self { header, mut reader } = self;
+        match &mut reader {
+            VariantFileReader::Vcf(reader) => visit_records(reader.record_bufs(&header), visit),
+            VariantFileReader::Bcf(reader) => visit_records(reader.record_bufs(&header), visit),
+        }
+    }
+}
+
+fn visit_records(
+    records: impl Iterator<Item = io::Result<RecordBuf>>,
+    mut visit: impl FnMut(RecordBuf) -> io::Result<bool>,
+) -> io::Result<usize> {
+    let mut malformed = 0;
+    for result in records {
+        match result {
+            Ok(record) => {
+                if !visit(record)? {
+                    break;
+                }
+            }
+            Err(e) if crate::dtc::is_truncating(&e) => return Err(e),
+            Err(e) => {
+                malformed += 1;
+                tracing::warn!("skipping malformed record: {}", e);
+            }
+        }
+    }
+    Ok(malformed)
+}
+
+/// Adapter for reading VCF and BCF files, sorted by contig and position.
+pub struct VariantFileSource {
+    records: SortedRecordIter,
+    pub undescribed: Undescribed,
+    /// Malformed records met while reading, handed to the summary with the first record.
+    parse_errors: usize,
+}
+
+impl VariantFileSource {
+    /// Contigs follow the reference when there is one, natural chromosome order otherwise.
+    pub fn new(file: VariantFile, reference: Option<&ReferenceGenome>) -> io::Result<Self> {
+        let format = match file.reader {
+            VariantFileReader::Vcf(..) => SortFormat::Vcf,
+            VariantFileReader::Bcf(..) => SortFormat::Bcf,
+        };
+        let order = reference.map_or(RecordOrder::Natural, RecordOrder::from_reference);
+        let header = file.header.clone();
+        let mut sorter = RecordExternalSorter::new(header.clone(), format, order);
+        let mut undescribed = Undescribed::default();
+
+        let max_records = get_max_records_limit();
+        let mut records_read = 0;
+        let parse_errors = file.for_each(|record| {
             if let Some(limit) = max_records
                 && records_read >= limit
             {
-                tracing::info!(limit, "reached max_records limit, stopping read");
-                break;
+                tracing::warn!(limit, "reached max_records limit, output is incomplete");
+                return Ok(false);
             }
-            match result {
-                Ok(record) => {
-                    undescribed.add_from(&record, &header);
-                    sorter.push(record)?;
-                    records_read += 1;
-                }
-                Err(e) => {
-                    parse_errors += 1;
-                    tracing::warn!("failed to read VCF record: {}", e);
-                }
-            }
-        }
-
+            undescribed.add_from(&record, &header);
+            sorter.push(record)?;
+            records_read += 1;
+            Ok(true)
+        })?;
         let records = sorter.finish()?;
 
         Ok(Self {
             records,
             undescribed,
-            initial_parse_errors: parse_errors,
-            initial_stats_synced: false,
+            parse_errors,
         })
     }
 }
 
-impl VariantSource for VcfSource {
+impl VariantSource for VariantFileSource {
     fn next_variant(
         &mut self,
         summary: &mut crate::ConversionSummary,
     ) -> Option<io::Result<RecordBuf>> {
-        if !self.initial_stats_synced {
-            summary.parse_errors += self.initial_parse_errors;
-            self.initial_stats_synced = true;
-        }
-
-        self.records.next().map(|record| {
-            summary.total_records += 1;
-            record
-        })
-    }
-}
-
-// ============================================================================
-// BCF Source Adapter
-// ============================================================================
-
-use noodles::bcf;
-
-/// Adapter for reading BCF files.
-pub struct BcfSource {
-    records: SortedRecordIter,
-    initial_parse_errors: usize,
-    initial_stats_synced: bool,
-}
-
-impl BcfSource {
-    /// Create a new BcfSource using natural chromosome ordering (no reference required)
-    pub fn new_without_reference<R: std::io::Read>(
-        mut reader: bcf::io::Reader<R>,
-    ) -> io::Result<Self> {
-        let header = reader.read_header()?;
-        let max_records = get_max_records_limit();
-        let mut parse_errors = 0;
-        let mut records_read = 0;
-        let mut sorter =
-            RecordExternalSorter::new(header.clone(), SortFormat::Bcf, RecordOrder::Natural);
-
-        for result in reader.record_bufs(&header) {
-            if let Some(limit) = max_records
-                && records_read >= limit
-            {
-                tracing::info!(limit, "reached max_records limit, stopping read");
-                break;
-            }
-            match result {
-                Ok(record) => {
-                    sorter.push(record)?;
-                    records_read += 1;
-                }
-                Err(e) => {
-                    parse_errors += 1;
-                    tracing::warn!("failed to read BCF record: {}", e);
-                }
-            }
-        }
-
-        let records = sorter.finish()?;
-
-        Ok(Self {
-            records,
-            initial_parse_errors: parse_errors,
-            initial_stats_synced: false,
-        })
-    }
-
-    pub fn new<R: std::io::Read>(
-        mut reader: bcf::io::Reader<R>,
-        reference: &ReferenceGenome,
-    ) -> io::Result<Self> {
-        let header = reader.read_header()?;
-        let max_records = get_max_records_limit();
-        let mut parse_errors = 0;
-        let mut records_read = 0;
-        let order = RecordOrder::from_reference(reference);
-        let mut sorter = RecordExternalSorter::new(header.clone(), SortFormat::Bcf, order);
-
-        for result in reader.record_bufs(&header) {
-            if let Some(limit) = max_records
-                && records_read >= limit
-            {
-                tracing::info!(limit, "reached max_records limit, stopping read");
-                break;
-            }
-            match result {
-                Ok(record) => {
-                    sorter.push(record)?;
-                    records_read += 1;
-                }
-                Err(e) => {
-                    parse_errors += 1;
-                    tracing::warn!("failed to read BCF record: {}", e);
-                }
-            }
-        }
-
-        let records = sorter.finish()?;
-
-        Ok(Self {
-            records,
-            initial_parse_errors: parse_errors,
-            initial_stats_synced: false,
-        })
-    }
-}
-
-impl VariantSource for BcfSource {
-    fn next_variant(
-        &mut self,
-        summary: &mut crate::ConversionSummary,
-    ) -> Option<io::Result<RecordBuf>> {
-        if !self.initial_stats_synced {
-            summary.parse_errors += self.initial_parse_errors;
-            self.initial_stats_synced = true;
-        }
-
-        self.records.next().map(|record| {
-            summary.total_records += 1;
-            record
-        })
+        summary.parse_errors += std::mem::take(&mut self.parse_errors);
+        let record = self.records.next()?;
+        summary.total_records += 1;
+        Some(record)
     }
 }
 

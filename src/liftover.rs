@@ -4,18 +4,16 @@ use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use noodles::vcf::variant::record_buf::RecordBuf;
 use rust_lapper::{Interval, Lapper};
 use url::Url;
 
 use crate::input::VariantSource;
-use crate::reference::{ReferenceGenome, canonical_key};
+use crate::reference::{RCRS_LENGTH, ReferenceError, ReferenceGenome, canonical_key};
 use crate::remote::fetch_remote_resource;
+use crate::source_ref::{canonical_build, write_atomically};
 use crate::vcf_utils::remap_sample_genotypes;
-
-/// Length of the revised Cambridge sequence, the mitochondrion of GRCh37, GRCh38 and arrays.
-const RCRS_LENGTH: u64 = 16_569;
 
 /// Represents the strand of a genomic region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +46,15 @@ pub enum LiftoverError {
     ContigNotFound,
     /// Indel/SV spans multiple chain intervals
     Straddled,
+    /// The target reference has no base at the lifted position
+    ReferenceLookup,
+}
+
+impl From<ReferenceError> for LiftoverError {
+    fn from(error: ReferenceError) -> Self {
+        tracing::debug!(%error, "reference lookup failed after liftover");
+        Self::ReferenceLookup
+    }
 }
 
 /// A mapped segment in the destination genome.
@@ -288,6 +295,7 @@ impl ChainMap {
         self.lift_with_intervals(intervals, pos)
     }
 
+    /// Chain blocks of a source contig, under any of its names.
     fn intervals(&self, chrom: &str) -> Option<&Arc<Lapper<u64, ChainMapping>>> {
         self.map
             .get(chrom)
@@ -369,37 +377,33 @@ impl ChainRegistry {
         Ok(Self { cache_dir })
     }
 
+    /// Load the UCSC chain between two builds, named in any way `canonical_build` knows.
     pub fn get_chain(&self, source: &str, target: &str) -> Result<ChainMap> {
-        let (filename, url) = match (source, target) {
-            ("GRCh37", "GRCh38") | ("hg19", "hg38") => (
-                "hg19ToHg38.over.chain",
-                "https://hgdownload.soe.ucsc.edu/goldenPath/hg19/liftOver/hg19ToHg38.over.chain.gz",
-            ),
-            ("GRCh38", "GRCh37") | ("hg38", "hg19") => (
-                "hg38ToHg19.over.chain",
-                "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/liftOver/hg38ToHg19.over.chain.gz",
-            ),
-            ("NCBI36", "GRCh38") | ("hg18", "hg38") => (
-                "hg18ToHg38.over.chain",
-                "https://hgdownload.soe.ucsc.edu/goldenPath/hg18/liftOver/hg18ToHg38.over.chain.gz",
-            ),
+        let (from, filename) = match (canonical_build(source), canonical_build(target)) {
+            (Some("GRCh37"), Some("GRCh38")) => ("hg19", "hg19ToHg38.over.chain"),
+            (Some("GRCh38"), Some("GRCh37")) => ("hg38", "hg38ToHg19.over.chain"),
+            (Some("NCBI36"), Some("GRCh38")) => ("hg18", "hg18ToHg38.over.chain"),
             _ => bail!("Unsupported liftover pair: {} -> {}", source, target),
         };
 
         let cache_path = self.cache_dir.join(filename);
         if !cache_path.exists() {
+            let url = Url::parse(&format!(
+                "https://hgdownload.soe.ucsc.edu/goldenPath/{from}/liftOver/{filename}.gz"
+            ))?;
             tracing::info!("Chain file not found locally. Downloading from {}", url);
-            // Use remote resource logic, but specific to keeping it in cache
-            let url = Url::parse(url)?;
+            // The fetched copy is already decompressed.
             let resource = fetch_remote_resource(&url)?;
-            // Move from temp to cache
-            // The resource unzips/ungzips. UCSC chains are .gz.
-            // fetch_remote_resource returns a path to the decompressed file.
-            std::fs::copy(resource.local_path(), &cache_path)?;
+            let mut downloaded = File::open(resource.local_path())?;
+            write_atomically(&cache_path, |file| {
+                io::copy(&mut downloaded, file)?;
+                Ok(())
+            })?;
         }
 
         tracing::info!("Loading chain file: {}", cache_path.display());
         ChainMap::load(&cache_path)
+            .with_context(|| format!("failed to load chain file {}", cache_path.display()))
     }
 }
 
@@ -423,9 +427,11 @@ pub struct LiftoverAdapter<S> {
     source: S,
     chain: Arc<ChainMap>,
     target_reference: ReferenceGenome,
-    source_reference: Option<ReferenceGenome>,
-    last_chrom_key: Option<String>,
-    last_intervals: Option<Arc<Lapper<u64, ChainMapping>>>,
+    /// Whether mitochondrial positions are on the revised Cambridge sequence whatever the input
+    /// calls the contig, as arrays report them.
+    mitochondrion_is_rcrs: bool,
+    /// Chain blocks of the last contig seen. Inputs come sorted by contig.
+    last_intervals: Option<(String, Arc<Lapper<u64, ChainMapping>>)>,
 }
 
 impl<S> LiftoverAdapter<S> {
@@ -433,16 +439,254 @@ impl<S> LiftoverAdapter<S> {
         source: S,
         chain: Arc<ChainMap>,
         target_reference: ReferenceGenome,
-        source_reference: Option<ReferenceGenome>,
+        mitochondrion_is_rcrs: bool,
     ) -> Self {
         Self {
             source,
             chain,
             target_reference,
-            source_reference,
-            last_chrom_key: None,
+            mitochondrion_is_rcrs,
             last_intervals: None,
         }
+    }
+
+    fn intervals_for(
+        &mut self,
+        chrom: &str,
+    ) -> Result<Arc<Lapper<u64, ChainMapping>>, LiftoverError> {
+        if let Some((name, intervals)) = &self.last_intervals
+            && name == chrom
+        {
+            return Ok(Arc::clone(intervals));
+        }
+        let intervals = self
+            .chain
+            .intervals(chrom)
+            .cloned()
+            .ok_or(LiftoverError::Unmapped)?;
+        self.last_intervals = Some((chrom.to_string(), Arc::clone(&intervals)));
+        Ok(intervals)
+    }
+
+    /// Whether a mitochondrial position needs no lifting.
+    ///
+    /// GRCh37 and GRCh38 share the revised Cambridge sequence, but UCSC's hg19 chain starts from
+    /// the older sequence hg19 calls `chrM`, and would shift it. A contig named `MT` is the
+    /// revised sequence by convention.
+    fn is_shared_mitochondrion(&self, chrom: &str) -> bool {
+        canonical_key(chrom) == "MT"
+            && (self.mitochondrion_is_rcrs || !chrom.ends_with(['M', 'm']))
+            && self
+                .target_reference
+                .contig(chrom)
+                .is_some_and(|contig| contig.length == RCRS_LENGTH)
+    }
+
+    /// Lift `len` bases from the 0-based `start`: the target contig, leftmost position and strand.
+    fn lift_span(
+        &mut self,
+        chrom: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<(String, u64, Strand), LiftoverError> {
+        if self.is_shared_mitochondrion(chrom) {
+            return Ok((chrom.to_string(), start, Strand::Forward));
+        }
+
+        let intervals = self.intervals_for(chrom)?;
+        let (contig, first, strand) = self.chain.lift_with_intervals(&intervals, start)?;
+        if len == 1 {
+            return Ok((contig, first, strand));
+        }
+
+        let (last_contig, last, last_strand) = self
+            .chain
+            .lift_with_intervals(&intervals, start + len - 1)
+            .map_err(|error| {
+                tracing::debug!(?error, "end of the reference allele does not lift");
+                LiftoverError::Straddled
+            })?;
+        let span = match strand {
+            Strand::Forward => last.checked_sub(first),
+            Strand::Reverse => first.checked_sub(last),
+        };
+        if contig != last_contig || strand != last_strand || span != Some(len - 1) {
+            return Err(LiftoverError::Straddled);
+        }
+        Ok((contig, first.min(last), strand))
+    }
+
+    fn lift_record(&mut self, mut record: RecordBuf) -> Result<RecordBuf, LiftoverError> {
+        // Alleles in index order: REF, then the ALTs.
+        let mut alleles: Vec<String> = std::iter::once(record.reference_bases())
+            .chain(record.alternate_bases().as_ref().iter().map(String::as_str))
+            .map(str::to_ascii_uppercase)
+            .collect();
+        let is_sequence = |a: &String| a.bytes().all(|b| b.is_ascii_uppercase() || b == b'*');
+        if !alleles.iter().all(|a| !a.is_empty() && is_sequence(a)) {
+            // Symbolic alleles and breakends name a second position, which is not lifted.
+            return Err(LiftoverError::Straddled);
+        }
+
+        // VCF positions are 1-based, chain positions 0-based.
+        let start = record.variant_start().ok_or(LiftoverError::Unmapped)?;
+        let (contig, lifted, strand) = self.lift_span(
+            record.reference_sequence_name(),
+            usize::from(start) as u64 - 1,
+            alleles[0].len() as u64,
+        )?;
+        let mut position = lifted + 1;
+        let contig = self
+            .target_reference
+            .resolve_contig_name(&contig)
+            .ok_or(LiftoverError::ContigNotFound)?
+            .to_string();
+
+        if strand == Strand::Reverse {
+            for allele in &mut alleles {
+                *allele = reverse_complement_string(allele);
+            }
+        }
+
+        if alleles[0] == "N" {
+            self.resolve_placeholder(&mut record, &mut alleles, &contig, position)?;
+        } else {
+            self.match_reference(&mut record, &mut alleles, &contig, &mut position, strand)?;
+        }
+
+        let start = usize::try_from(position)
+            .ok()
+            .and_then(noodles::core::Position::new)
+            .ok_or(LiftoverError::Unmapped)?;
+        *record.reference_sequence_name_mut() = contig;
+        *record.variant_start_mut() = Some(start);
+        *record.reference_bases_mut() = alleles.remove(0);
+        *record.alternate_bases_mut() = alleles.into();
+        Ok(record)
+    }
+
+    /// Array input: REF is a placeholder and every called allele is an ALT. The target base becomes
+    /// REF, and a called allele equal to it becomes index 0.
+    fn resolve_placeholder(
+        &self,
+        record: &mut RecordBuf,
+        alleles: &mut Vec<String>,
+        contig: &str,
+        position: u64,
+    ) -> Result<(), LiftoverError> {
+        let mut resolved = vec![self.target_reference.base(contig, position)?.to_string()];
+        let mut mapping = HashMap::from([(0, 0)]);
+        for (old_index, allele) in alleles.iter().enumerate().skip(1) {
+            let new_index = match resolved.iter().position(|known| known == allele) {
+                Some(index) => index,
+                None => {
+                    resolved.push(allele.clone());
+                    resolved.len() - 1
+                }
+            };
+            mapping.insert(old_index, new_index);
+        }
+        *alleles = resolved;
+        *record.samples_mut() = remap_sample_genotypes(record.samples(), &mapping);
+        Ok(())
+    }
+
+    /// VCF input: REF has to be what the target reference reads at the lifted position.
+    ///
+    /// A SNV whose ALT is the target base swaps the two. An indel cannot be swapped by its bases
+    /// alone: a deletion's ALT is its anchor base, which matches the reference at every site.
+    fn match_reference(
+        &self,
+        record: &mut RecordBuf,
+        alleles: &mut Vec<String>,
+        contig: &str,
+        position: &mut u64,
+        strand: Strand,
+    ) -> Result<(), LiftoverError> {
+        let is_snv = alleles.iter().all(|a| a.len() == 1);
+
+        if self.reads_as(contig, *position, &alleles[0])? {
+            if strand == Strand::Reverse && !is_snv {
+                self.left_align(alleles, contig, position)?;
+            }
+            return Ok(());
+        }
+
+        let target_base = self.target_reference.base(contig, *position)?.to_string();
+        let swapped = alleles.iter().position(|allele| *allele == target_base);
+        let (true, Some(new_ref)) = (is_snv, swapped) else {
+            return Err(LiftoverError::IncompatibleAlleles);
+        };
+
+        // The target base moves to the front; the old REF and the other ALTs follow in order.
+        let allele = alleles.remove(new_ref);
+        alleles.insert(0, allele);
+        let mapping = (0..alleles.len())
+            .map(|old_index| {
+                let new_index = match old_index.cmp(&new_ref) {
+                    std::cmp::Ordering::Less => old_index + 1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => old_index,
+                };
+                (old_index, new_index)
+            })
+            .collect();
+        *record.samples_mut() = remap_sample_genotypes(record.samples(), &mapping);
+        Ok(())
+    }
+
+    /// Whether the target reference reads `bases` from the 1-based `position`.
+    fn reads_as(&self, contig: &str, position: u64, bases: &str) -> Result<bool, LiftoverError> {
+        for (target_position, base) in (position..).zip(bases.chars()) {
+            if self.target_reference.base(contig, target_position)? != base {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Give a reverse-complemented indel its anchor base back, in the leftmost equivalent place.
+    ///
+    /// VCF indels start with a base all alleles share; after reverse-complementing, that base is
+    /// at the end.
+    fn left_align(
+        &self,
+        alleles: &mut [String],
+        contig: &str,
+        position: &mut u64,
+    ) -> Result<(), LiftoverError> {
+        if alleles.len() < 2 {
+            return Ok(());
+        }
+        // Neither has a leftmost place: an ALT equal to REF, and the overlapping-deletion allele.
+        if alleles[1..].iter().any(|a| *a == alleles[0] || a == "*") {
+            return Err(LiftoverError::IncompatibleAlleles);
+        }
+        loop {
+            let last = alleles[0].chars().last();
+            if alleles.iter().any(|a| a.chars().last() != last) {
+                break;
+            }
+            for allele in alleles.iter_mut() {
+                allele.pop();
+            }
+            if alleles.iter().any(String::is_empty) {
+                *position -= 1;
+                let anchor = self.target_reference.base(contig, *position)?;
+                for allele in alleles.iter_mut() {
+                    allele.insert(0, anchor);
+                }
+            }
+        }
+        while alleles.iter().all(|a| a.len() > 1)
+            && alleles.iter().all(|a| a[..1] == alleles[0][..1])
+        {
+            for allele in alleles.iter_mut() {
+                allele.remove(0);
+            }
+            *position += 1;
+        }
+        Ok(())
     }
 }
 
@@ -452,381 +696,27 @@ impl<S: VariantSource> VariantSource for LiftoverAdapter<S> {
         summary: &mut crate::ConversionSummary,
     ) -> Option<io::Result<RecordBuf>> {
         loop {
-            // Get next record from source
-            let mut record = match self.source.next_variant(summary)? {
-                Ok(r) => r,
+            let record = match self.source.next_variant(summary)? {
+                Ok(record) => record,
                 Err(e) => return Some(Err(e)),
             };
-
-            // Original coords
             let chrom = record.reference_sequence_name().to_string();
-            let chrom_str = chrom.as_str();
-            let pos: usize = record.variant_start().map(|p| p.into()).unwrap_or(0);
+            let start = record.variant_start().map(usize::from);
 
-            // VCF coordinates are 1-based. ChainMap::lift operates on 0-based coordinates.
-            // If position is missing/invalid, fail-closed by skipping the record.
-            if pos == 0 {
-                summary.parse_errors += 1;
-                continue;
-            }
-
-            // GRCh37 and GRCh38 share the mitochondrial sequence that arrays report on, but UCSC's
-            // hg19 has an older one as `chrM`, and its chain would shift these positions.
-            let is_shared_mitochondrion = chrom_str == "MT"
-                && self
-                    .target_reference
-                    .contig(chrom_str)
-                    .is_some_and(|contig| contig.length == RCRS_LENGTH);
-
-            // If the record is a DTC placeholder (REF=N) and we have a source reference,
-            // pre-fill REF from the source build and optionally complement alleles if they
-            // only match the source reference base after complementation.
-            if record.reference_bases().eq_ignore_ascii_case("N")
-                && let Some(ref src_ref) = self.source_reference
-                && let Ok(src_base) = src_ref.base(chrom_str, pos as u64)
-            {
-                let src_base = src_base.to_ascii_uppercase();
-                if matches!(src_base, 'A' | 'C' | 'G' | 'T') {
-                    let src_base_str = src_base.to_string();
-                    let comp_src_base_str = reverse_complement_string(&src_base_str);
-
-                    // Only attempt per-record complement rescue for simple SNP-like alleles.
-                    let alts: Vec<String> = record
-                        .alternate_bases()
-                        .as_ref()
-                        .iter()
-                        .map(|s| s.to_ascii_uppercase())
-                        .collect();
-
-                    let is_simple_alleles = !alts.is_empty()
-                        && alts.iter().all(|a| a.len() == 1)
-                        && !alts.iter().any(|a| a.starts_with('<'));
-
-                    if is_simple_alleles {
-                        let has_src = alts.iter().any(|a| a == &src_base_str);
-                        let has_comp_src = alts.iter().any(|a| a == &comp_src_base_str);
-
-                        if !has_src && has_comp_src {
-                            // Complement all alleles in-place so source ref base appears.
-                            let new_alts: Vec<String> =
-                                alts.iter().map(|a| reverse_complement_string(a)).collect();
-                            *record.alternate_bases_mut() = new_alts.into();
-                        }
-                    }
-
-                    // Always set REF to the true source base for downstream lifting.
-                    *record.reference_bases_mut() = src_base_str;
-                }
-            }
-
-            // Check for indels/SVs - reject them (not supported yet)
-            // Check for indels/SVs - reject them (not supported yet)
-            // Clone to avoid borrow conflicts later
-            let ref_bases = record.reference_bases().to_string();
-            let alt_bases: Vec<String> = record
-                .alternate_bases()
-                .as_ref()
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
-            let is_symbolic = alt_bases.iter().any(|a| a.starts_with('<'));
-            let is_snp =
-                ref_bases.len() == 1 && alt_bases.iter().all(|a| a.len() == 1) && !is_symbolic;
-
-            // Basic indel endpoint liftover (non-symbolic only). SV/symbolic remain unsupported.
-            let is_simple_indel = !is_snp
-                && !is_symbolic
-                && !ref_bases.is_empty()
-                && alt_bases.iter().all(|a| !a.is_empty());
-
-            // Convert to 0-based for liftover (safe because pos > 0).
-            let pos_0 = (pos as u64) - 1;
-
-            // Cache chain interval structure per chromosome to avoid repeated HashMap hashing.
-            // Inputs are typically sorted by chromosome, so this is a hot-path win.
-            let intervals = if let (Some(k), Some(intervals)) =
-                (self.last_chrom_key.as_deref(), self.last_intervals.as_ref())
-                && k == chrom_str
-            {
-                Arc::clone(intervals)
-            } else {
-                let Some(intervals) = self.chain.intervals(chrom_str).cloned() else {
-                    summary.liftover_unmapped += 1;
-                    continue;
-                };
-                self.last_chrom_key = Some(chrom.clone());
-                self.last_intervals = Some(Arc::clone(&intervals));
-                intervals
+            let error = match self.lift_record(record) {
+                Ok(lifted) => return Some(Ok(lifted)),
+                Err(error) => error,
             };
-
-            let (new_chrom, new_pos_0, strand) = if is_shared_mitochondrion && !is_symbolic {
-                (chrom.clone(), pos_0, Strand::Forward)
-            } else if is_snp {
-                // Attempt lift with explicit error handling
-                let lift_result = self.chain.lift_with_intervals(&intervals, pos_0);
-                match lift_result {
-                    Ok(result) => result,
-                    Err(LiftoverError::Unmapped) => {
-                        summary.liftover_unmapped += 1;
-                        continue;
-                    }
-                    Err(LiftoverError::Ambiguous) => {
-                        summary.liftover_ambiguous += 1;
-                        tracing::debug!(
-                            chrom = %chrom,
-                            pos = pos,
-                            "Rejecting variant with ambiguous multi-mapping"
-                        );
-                        continue;
-                    }
-                    Err(_) => {
-                        summary.liftover_unmapped += 1;
-                        continue;
-                    }
-                }
-            } else if is_simple_indel {
-                // Endpoint liftover: lift start and end of the REF span.
-                let ref_len = ref_bases.len() as u64;
-                let source_dist = ref_len.saturating_sub(1);
-                let end_pos_0 = pos_0 + source_dist;
-
-                let (c1, p1, s1) = match self.chain.lift_with_intervals(&intervals, pos_0) {
-                    Ok(r) => r,
-                    Err(LiftoverError::Unmapped) => {
-                        summary.liftover_unmapped += 1;
-                        continue;
-                    }
-                    Err(LiftoverError::Ambiguous) => {
-                        summary.liftover_ambiguous += 1;
-                        continue;
-                    }
-                    Err(_) => {
-                        summary.liftover_unmapped += 1;
-                        continue;
-                    }
-                };
-
-                let (c2, p2, s2) = match self.chain.lift_with_intervals(&intervals, end_pos_0) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        summary.liftover_straddled += 1;
-                        continue;
-                    }
-                };
-
-                if c1 != c2 || s1 != s2 {
-                    summary.liftover_straddled += 1;
-                    continue;
-                }
-
-                let target_dist = if s1 == Strand::Forward {
-                    p2.saturating_sub(p1)
-                } else {
-                    p1.saturating_sub(p2)
-                };
-
-                if target_dist != source_dist {
-                    summary.liftover_straddled += 1;
-                    continue;
-                }
-
-                // Ensure VCF POS in target is leftmost (forward coordinate).
-                let new_start = if s1 == Strand::Forward { p1 } else { p2 };
-                (c1, new_start, s1)
-            } else {
-                summary.liftover_straddled += 1;
-                tracing::debug!(
-                    chrom = %chrom,
-                    pos = pos,
-                    "Rejecting unsupported non-SNP variant (symbolic/SV or complex indel)"
-                );
-                continue;
+            tracing::debug!(%chrom, ?start, ?error, "dropping a record that does not lift");
+            let count = match error {
+                LiftoverError::Unmapped => &mut summary.liftover_unmapped,
+                LiftoverError::Ambiguous => &mut summary.liftover_ambiguous,
+                LiftoverError::IncompatibleAlleles => &mut summary.liftover_incompatible,
+                LiftoverError::ContigNotFound => &mut summary.liftover_contig_missing,
+                LiftoverError::Straddled => &mut summary.liftover_straddled,
+                LiftoverError::ReferenceLookup => &mut summary.reference_failures,
             };
-
-            // Canonicalize contig name using target reference
-            let canonical_chrom = match self.target_reference.resolve_contig_name(&new_chrom) {
-                Some(name) => name.to_string(),
-                None => {
-                    // Try with chr prefix stripped/added
-                    let alt_name = if new_chrom.starts_with("chr") {
-                        new_chrom.trim_start_matches("chr").to_string()
-                    } else {
-                        format!("chr{}", new_chrom)
-                    };
-                    match self.target_reference.resolve_contig_name(&alt_name) {
-                        Some(name) => name.to_string(),
-                        None => {
-                            summary.liftover_contig_missing += 1;
-                            tracing::debug!(
-                                new_chrom = %new_chrom,
-                                "Target contig not found in reference"
-                            );
-                            continue;
-                        }
-                    }
-                }
-            };
-
-            // Update Coords (1-based)
-            let new_pos = (new_pos_0 + 1) as usize;
-
-            // Convert to Position
-            let new_pos_obj = match noodles::core::Position::new(new_pos) {
-                Some(p) => p,
-                None => continue,
-            };
-
-            // Handle Strand - reverse complement if needed
-            if strand == Strand::Reverse {
-                let new_ref = reverse_complement_string(&ref_bases);
-                *record.reference_bases_mut() = new_ref;
-
-                let new_alts: Vec<String> = alt_bases
-                    .iter()
-                    .map(|a| {
-                        if a.starts_with('<') {
-                            a.clone()
-                        } else {
-                            reverse_complement_string(a)
-                        }
-                    })
-                    .collect();
-                *record.alternate_bases_mut() = new_alts.into();
-            }
-
-            // Get target reference base for compatibility check
-            let target_base = match self.target_reference.base(&canonical_chrom, new_pos as u64) {
-                Ok(b) => b.to_ascii_uppercase(),
-                Err(_) => {
-                    summary.reference_failures += 1;
-                    continue;
-                }
-            };
-
-            // Get current alleles after potential strand flip
-            let rec_ref = record.reference_bases().to_ascii_uppercase();
-            let rec_alts: Vec<String> = record
-                .alternate_bases()
-                .as_ref()
-                .iter()
-                .map(|a| a.to_ascii_uppercase())
-                .collect();
-
-            // Build set of all called alleles
-            let mut all_alleles: Vec<String> = vec![rec_ref.clone()];
-            all_alleles.extend(rec_alts.iter().cloned());
-
-            // ALLELE COMPATIBILITY CHECK (fail-closed)
-            // For DTC N-ref mode: we need the target base to be one of the alleles
-            // For VCF: we need either REF matches target, or we can do a ref swap
-            let target_base_str = target_base.to_string();
-
-            if rec_ref == "N" {
-                // DTC N-ref mode: input REF is a placeholder.
-                // Always set REF = target base and treat any called allele that equals the
-                // target base as a REF allele (GT index 0). Other called alleles become ALTs.
-                *record.reference_bases_mut() = target_base_str.clone();
-
-                let mut new_alts: Vec<String> = Vec::new();
-                let mut allele_to_new_idx: HashMap<String, usize> = HashMap::new();
-                let mut allele_mapping: HashMap<usize, usize> = HashMap::new();
-
-                // Old REF (N placeholder) -> New REF
-                allele_mapping.insert(0, 0);
-
-                for (i, alt) in rec_alts.iter().enumerate() {
-                    let old_idx = i + 1;
-
-                    if alt.eq_ignore_ascii_case(&target_base_str) {
-                        // This called allele matches the target reference base.
-                        allele_mapping.insert(old_idx, 0);
-                        continue;
-                    }
-
-                    // De-duplicate ALTs while maintaining deterministic indices.
-                    let key = alt.to_ascii_uppercase();
-                    let new_idx = if let Some(idx) = allele_to_new_idx.get(&key) {
-                        *idx
-                    } else {
-                        new_alts.push(alt.clone());
-                        let idx = new_alts.len();
-                        allele_to_new_idx.insert(key, idx);
-                        idx
-                    };
-
-                    allele_mapping.insert(old_idx, new_idx);
-                }
-
-                *record.alternate_bases_mut() = new_alts.into();
-                *record.samples_mut() = remap_sample_genotypes(record.samples(), &allele_mapping);
-            } else {
-                // VCF mode: REF should match target, or we check for swap
-                if !rec_ref.eq_ignore_ascii_case(&target_base_str) {
-                    // Check if target is in ALTs for possible ref swap
-                    if let Some(target_idx) = rec_alts
-                        .iter()
-                        .position(|a| a.eq_ignore_ascii_case(&target_base_str))
-                    {
-                        // Ref swap logic
-                        // 1. New REF = Target Base
-                        // 2. Old REF becomes an ALT
-                        // 3. New ALTs = [Old REF, Other ALTs...]
-
-                        let mut new_alts = Vec::new();
-                        let mut allele_mapping = HashMap::new();
-
-                        // Map Old REF (0) -> New position in ALTs (1-based index)
-                        // By convention, we'll put the old REF as the first ALT
-                        new_alts.push(rec_ref.clone());
-                        allele_mapping.insert(0, 1);
-
-                        // Map the Old ALT that matches Target -> New REF (0)
-                        // target_idx is 0-based index into rec_alts. So VCF index is target_idx + 1.
-                        allele_mapping.insert(target_idx + 1, 0);
-
-                        // Handle other ALTs
-                        for (i, alt) in rec_alts.iter().enumerate() {
-                            if i == target_idx {
-                                continue;
-                            } // Already handled (became REF)
-                            new_alts.push(alt.clone());
-                            // Mapped to new position: existing length of new_alts (1-based)
-                            allele_mapping.insert(i + 1, new_alts.len());
-                        }
-
-                        // Apply changes
-                        *record.reference_bases_mut() = target_base_str.clone();
-                        *record.alternate_bases_mut() = new_alts.into();
-                        *record.samples_mut() =
-                            remap_sample_genotypes(record.samples(), &allele_mapping);
-
-                        tracing::debug!(
-                            chrom = %chrom,
-                            pos = pos,
-                            "Performed Reference Swap: OldREF({}) became ALT, OldALT({}) became REF",
-                            rec_ref, target_base_str
-                        );
-                    } else {
-                        // Neither REF nor ALTs match target - definitely incompatible
-                        summary.liftover_incompatible += 1;
-                        tracing::debug!(
-                            chrom = %chrom,
-                            pos = pos,
-                            rec_ref = %rec_ref,
-                            target_base = %target_base,
-                            "Rejecting: alleles incompatible with target reference"
-                        );
-                        continue;
-                    }
-                }
-                // REF matches target - good to go
-            }
-
-            // Update record with canonical chrom and new position
-            *record.reference_sequence_name_mut() = canonical_chrom;
-            *record.variant_start_mut() = Some(new_pos_obj);
-
-            return Some(Ok(record));
+            *count += 1;
         }
     }
 }
@@ -990,94 +880,203 @@ mod tests {
         assert_eq!(result, Err(LiftoverError::Ambiguous));
     }
 
-    #[test]
-    fn test_ref_swap_logic() {
-        use crate::input::VariantSource;
+    /// A source that yields one record.
+    struct OneRecord(Option<RecordBuf>);
+
+    impl VariantSource for OneRecord {
+        fn next_variant(
+            &mut self,
+            summary: &mut crate::ConversionSummary,
+        ) -> Option<io::Result<RecordBuf>> {
+            let record = self.0.take()?;
+            summary.total_records += 1;
+            Some(Ok(record))
+        }
+    }
+
+    const TARGET: &str = "ACGTTTGACCATGCATGGAC";
+    const SAME_STRAND: &str = "chain 1000 chr1 20 + 0 20 chr1 20 + 0 20 1\n20\n";
+    /// The source contig is the reverse complement of the target contig.
+    const INVERTED: &str = "chain 1000 chr1 20 + 0 20 chr1 20 - 0 20 1\n20\n";
+
+    /// Lift one record, with the genotype typed as the VCF reader types it, and describe the
+    /// result as `contig:position REF>ALTs GT`.
+    fn lift_one(
+        chain: &str,
+        target: (&str, &str),
+        mitochondrion_is_rcrs: bool,
+        (contig, position): (&str, usize),
+        (reference, alts): (&str, &[&str]),
+        genotype: &str,
+    ) -> Result<String, crate::ConversionSummary> {
         use noodles::core::Position;
-        use noodles::vcf;
-        use noodles::vcf::variant::record_buf::Samples;
-        use std::io::Write;
+        use noodles::vcf::variant::record_buf::{Samples, samples::sample::Value};
 
-        // 1. Create Target Reference (chr2) with 'G' at position 100
         let dir = TempDir::new().unwrap();
-        let fasta_path = dir.child("target.fa");
-        {
-            let mut f = std::fs::File::create(&fasta_path).unwrap();
-            writeln!(f, ">chr2").unwrap();
-            let mut seq = vec!['N'; 200];
-            seq[100] = 'G';
-            let s: String = seq.into_iter().collect();
-            writeln!(f, "{}", s).unwrap();
-        }
-        let target_ref = ReferenceGenome::open(fasta_path.path(), None).unwrap();
+        let fasta = dir.child("target.fa");
+        fasta
+            .write_str(&format!(">{}\n{}\n", target.0, target.1))
+            .unwrap();
 
-        // 2. Chain Map (chr1:100 -> chr2:100)
-        // ChainMap maps FROM tName/tStart TO qName/qStart.
-        // So we need tName=chr1.
-        let chain_content = "chain 1000 chr1 200 + 100 101 chr2 200 + 100 101 1\n1 0 0\n";
-        let chain_path = create_dummy_chain(&dir, "swap.chain", chain_content);
-        let chain_map = ChainMap::load(chain_path).unwrap();
-
-        // 3. Mock Source
-        struct MockSource {
-            record: Option<vcf::variant::RecordBuf>,
-        }
-        impl VariantSource for MockSource {
-            fn next_variant(
-                &mut self,
-                summary: &mut crate::ConversionSummary,
-            ) -> Option<std::io::Result<vcf::variant::RecordBuf>> {
-                // Silence unused warning by accessing it
-                summary.parse_errors += 0;
-                self.record.take().map(Ok)
-            }
-        }
-
-        let input_record = vcf::variant::RecordBuf::builder()
-            .set_reference_sequence_name("chr1")
-            .set_variant_start(Position::new(101).unwrap())
-            .set_reference_bases("A")
-            .set_alternate_bases(vec![String::from("G")].into())
+        let alts: Vec<String> = alts.iter().map(|a| a.to_string()).collect();
+        let record = RecordBuf::builder()
+            .set_reference_sequence_name(contig)
+            .set_variant_start(Position::new(position).unwrap())
+            .set_reference_bases(reference)
+            .set_alternate_bases(alts.into())
             .set_samples(Samples::new(
-                vec![String::from("GT")].into_iter().collect(),
-                vec![vec![Some(
-                    vcf::variant::record_buf::samples::sample::Value::String("0/1".into()),
-                )]],
+                [String::from("GT")].into_iter().collect(),
+                vec![vec![Some(Value::Genotype(genotype.parse().unwrap()))]],
             ))
             .build();
 
-        let source = MockSource {
-            record: Some(input_record),
-        };
-
-        let mut adapter = LiftoverAdapter {
-            source: Box::new(source),
-            chain: Arc::new(chain_map),
-            target_reference: target_ref,
-            source_reference: None,
-            last_chrom_key: None,
-            last_intervals: None,
-        };
-
+        let mut adapter = LiftoverAdapter::new(
+            OneRecord(Some(record)),
+            Arc::new(ChainMap::from_reader(chain.as_bytes()).unwrap()),
+            ReferenceGenome::open(fasta.path(), None).unwrap(),
+            mitochondrion_is_rcrs,
+        );
         let mut summary = crate::ConversionSummary::default();
-        let result = adapter.next_variant(&mut summary).unwrap().unwrap();
+        let Some(lifted) = adapter.next_variant(&mut summary) else {
+            return Err(summary);
+        };
+        let lifted = lifted.unwrap();
+        let sample = lifted.samples().values().next().unwrap();
+        let Some(Some(Value::Genotype(genotype))) = sample.values().first() else {
+            panic!("no genotype in the lifted record");
+        };
+        let genotype: Vec<String> = genotype
+            .as_ref()
+            .iter()
+            .map(|a| a.position().map_or(".".to_string(), |i| i.to_string()))
+            .collect();
+        Ok(format!(
+            "{}:{} {}>{} {}",
+            lifted.reference_sequence_name(),
+            lifted.variant_start().map_or(0, usize::from),
+            lifted.reference_bases(),
+            lifted.alternate_bases().as_ref().join(","),
+            genotype.join("/")
+        ))
+    }
 
-        // 4. Verify Swap
-        assert_eq!(result.reference_bases().to_string(), "G");
-        assert_eq!(result.alternate_bases().as_ref()[0], "A");
+    fn lift_to_chr1(
+        chain: &str,
+        position: usize,
+        alleles: (&str, &[&str]),
+        genotype: &str,
+    ) -> Result<String, crate::ConversionSummary> {
+        lift_one(
+            chain,
+            ("chr1", TARGET),
+            false,
+            ("chr1", position),
+            alleles,
+            genotype,
+        )
+    }
 
-        let samples = result.samples();
-        let sample = samples.values().next().unwrap();
-        let genotype = sample.values().iter().next().unwrap().as_ref().unwrap();
+    #[test]
+    fn a_reference_swap_carries_the_genotype_with_it() {
+        // The target reads G at 3, so a source homozygous for its own REF A is homozygous ALT.
+        let lift = |alts: &[&str], gt| lift_to_chr1(SAME_STRAND, 3, ("A", alts), gt).unwrap();
+        assert_eq!(lift(&["G"], "0/0"), "chr1:3 G>A 1/1");
+        assert_eq!(lift(&["G"], "0/1"), "chr1:3 G>A 1/0");
+        assert_eq!(lift(&["G"], "./1"), "chr1:3 G>A ./0");
+        assert_eq!(lift(&["C", "G"], "1/2"), "chr1:3 G>A,C 2/0");
+    }
 
-        if let vcf::variant::record_buf::samples::sample::Value::String(gt) = genotype {
-            assert!(
-                gt == "1/0" || gt == "1|0",
-                "Genotype should be swapped to 1/0, got {}",
-                gt
+    #[test]
+    fn a_snv_on_an_inverted_segment_is_complemented() {
+        // Source 5 is A, the complement of the T at target 16.
+        let lift = |alleles, gt| lift_to_chr1(INVERTED, 5, alleles, gt).unwrap();
+        assert_eq!(lift(("A", &["G"]), "0/1"), "chr1:16 T>C 0/1");
+        assert_eq!(lift(("G", &["A"]), "0/0"), "chr1:16 T>C 1/1");
+    }
+
+    #[test]
+    fn a_deletion_keeps_its_direction() {
+        // Its ALT is the anchor base, which always equals the target base at the position.
+        for genotype in ["0/0", "0/1", "1/1"] {
+            assert_eq!(
+                lift_to_chr1(SAME_STRAND, 8, ("AC", &["A"]), genotype).unwrap(),
+                format!("chr1:8 AC>A {genotype}")
             );
-        } else {
-            panic!("Unexpected genotype format");
         }
+    }
+
+    #[test]
+    fn an_indel_whose_ref_is_not_the_target_sequence_is_dropped() {
+        let summary = lift_to_chr1(SAME_STRAND, 8, ("AG", &["A"]), "0/1").unwrap_err();
+        assert_eq!(summary.liftover_incompatible, 1);
+        let summary = lift_to_chr1(SAME_STRAND, 8, ("G", &["A", "GT"]), "1/2").unwrap_err();
+        assert_eq!(summary.liftover_incompatible, 1);
+    }
+
+    #[test]
+    fn indels_on_an_inverted_segment_are_anchored_and_left_aligned() {
+        // Deleting one A of the source's CAAA run deletes one T of the target's GTTT run.
+        assert_eq!(
+            lift_to_chr1(INVERTED, 14, ("CA", &["C"]), "0/1").unwrap(),
+            "chr1:3 GT>G 0/1"
+        );
+        assert_eq!(
+            lift_to_chr1(INVERTED, 9, ("A", &["AG"]), "1/1").unwrap(),
+            "chr1:11 A>AC 1/1"
+        );
+    }
+
+    #[test]
+    fn symbolic_alleles_and_breakends_are_dropped() {
+        for alt in ["<DEL>", "A]1:7]"] {
+            let summary = lift_to_chr1(SAME_STRAND, 8, ("A", &[alt]), "0/1").unwrap_err();
+            assert_eq!(summary.liftover_straddled, 1, "{alt}");
+        }
+    }
+
+    #[test]
+    fn a_placeholder_ref_becomes_the_target_base() {
+        assert_eq!(
+            lift_to_chr1(SAME_STRAND, 8, ("N", &["A", "G"]), "1/2").unwrap(),
+            "chr1:8 A>G 0/1"
+        );
+        assert_eq!(
+            lift_to_chr1(SAME_STRAND, 8, ("N", &["G"]), "1/1").unwrap(),
+            "chr1:8 A>G 1/1"
+        );
+    }
+
+    #[test]
+    fn only_the_old_mitochondrial_sequence_is_lifted() {
+        let target = "A".repeat(RCRS_LENGTH as usize);
+        let chain = "chain 1000 chrM 16571 + 2 16571 chrM 16569 + 0 16569 1\n16569\n";
+        let lift = |contig, is_rcrs| {
+            lift_one(
+                chain,
+                ("chrM", &target),
+                is_rcrs,
+                (contig, 100),
+                ("A", &["G"]),
+                "1",
+            )
+            .unwrap()
+        };
+        assert_eq!(lift("chrM", false), "chrM:98 A>G 1");
+        assert_eq!(lift("chrM", true), "chrM:100 A>G 1");
+        assert_eq!(lift("MT", false), "chrM:100 A>G 1");
+    }
+
+    #[test]
+    fn chains_are_found_under_any_build_name_and_unknown_pairs_are_errors() {
+        let dir = TempDir::new().unwrap();
+        create_dummy_chain(&dir, "hg19ToHg38.over.chain", SAME_STRAND);
+        let registry = ChainRegistry {
+            cache_dir: dir.path().to_path_buf(),
+        };
+        for (source, target) in [("hg19", "GRCh38"), ("GRCh37", "hg38"), ("b37", "GRCh38.p14")] {
+            let chain = registry.get_chain(source, target).unwrap();
+            assert!(chain.lift("1", 5).is_ok(), "{source} -> {target}");
+        }
+        assert!(registry.get_chain("GRCh37", "T2T-CHM13v2.0").is_err());
     }
 }
