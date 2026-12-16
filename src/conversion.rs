@@ -1,7 +1,14 @@
 use crate::changed_sites::{ChangedSites, REFCHANGED_KEY};
 use crate::cli::Sex;
-use crate::reference::{ParBoundaries, RCRS_LENGTH, UCSC_HG19_CHRM_LENGTH, canonical_key};
-use std::{collections::HashSet, fs, io, path::PathBuf, sync::Arc};
+use crate::reference::{
+    ParBoundaries, RCRS_LENGTH, UCSC_HG19_CHRM_LENGTH, canonical_key, contig_order,
+};
+use std::{
+    collections::HashSet,
+    fs, io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Context, Result, anyhow};
 use clap::ValueEnum;
@@ -33,19 +40,18 @@ use noodles::vcf::{
 };
 use rayon::prelude::*;
 
-use thiserror::Error;
 use time::{OffsetDateTime, macros::format_description};
 
 use crate::{
     ConversionSummary,
-    dtc::{self, Allele as DtcAllele, ReadError},
-    external_sort::{RecordExternalSorter, RecordOrder, SortFormat},
+    dtc::{self, Allele as DtcAllele},
+    external_sort::{RecordExternalSorter, SortFormat},
     inference::{BuildDetectionResult, SexInference, UnclearBuild},
-    input::{VariantFile, VariantFileSource, VariantSource},
+    input::{ArrayFile, DtcSource, VariantFile, VariantFileSource, VariantSource},
     liftover::{ChainMap, ChainRegistry, LiftoverAdapter},
     panel::PaddedPanel,
     plink::PlinkWriter,
-    reference::{ReferenceError, ReferenceGenome},
+    reference::ReferenceGenome,
     report::{
         BuildDetection, InputInfo, OutputInfo, PanelInfo, ReferenceInfo, RunReport, SampleInfo,
         format_name, sex_name,
@@ -149,18 +155,6 @@ impl ConversionConfig {
     }
 }
 
-/// Errors raised while converting an individual record.
-#[derive(Debug, Error)]
-pub enum RecordConversionError {
-    #[error("reference lookup failed for {chromosome}:{position}: {source}")]
-    Reference {
-        chromosome: String,
-        position: u64,
-        #[source]
-        source: ReferenceError,
-    },
-}
-
 trait VariantWriter {
     fn write_variant(&mut self, header: &vcf::Header, record: &RecordBuf) -> io::Result<()>;
 }
@@ -190,82 +184,6 @@ impl VariantWriter for PlinkWriter {
     }
 }
 
-/// Pre-scan a DTC-like file to collect records for inference.
-/// This reads the file once and returns records for both build and sex inference.
-///
-/// `format` selects the line parser: GenomeStudio Final Reports use the
-/// [`crate::genomestudio`] reader; everything else uses the plain DTC reader.
-pub fn prescan_dtc_records(
-    input: &std::path::Path,
-    format: crate::input::InputFormat,
-) -> Result<Vec<dtc::Record>> {
-    let reader = crate::smart_reader::open_input(input)
-        .with_context(|| format!("failed to open input for inference: {}", input.display()))?;
-
-    if matches!(format, crate::input::InputFormat::GenomeStudio) {
-        let gs_reader = crate::genomestudio::Reader::new(reader)
-            .map_err(|e| anyhow!("failed to read GenomeStudio Final Report: {e}"))?;
-        if let Some(n) = gs_reader.num_samples()
-            && n > 1
-        {
-            tracing::warn!(
-                num_samples = n,
-                "GenomeStudio report contains {n} samples; converting only the first. \
-                 Split the report per-sample to convert the others.",
-            );
-        }
-        collect_records(gs_reader)
-    } else {
-        collect_records(dtc::Reader::new(reader))
-    }
-}
-
-fn collect_records<E: ReadError>(
-    results: impl Iterator<Item = Result<dtc::Record, E>>,
-) -> Result<Vec<dtc::Record>> {
-    results
-        // The conversion pass warns about malformed lines and counts them.
-        .filter(|result| !matches!(result, Err(e) if !e.is_read_failure()))
-        .collect::<Result<_, _>>()
-        .context("the input could not be read to its end")
-}
-
-/// Build a [`crate::input::DtcSource`] for a DTC-like input (plain DTC text or a
-/// GenomeStudio Final Report), selecting the line parser by `config.input_format`.
-///
-/// `lifted_from` is the source build when the records will be lifted. The target
-/// reference and pseudoautosomal boundaries do not apply to source coordinates, so
-/// the source then emits a placeholder `N` REF and uses its own build's boundaries.
-fn build_dtc_like_source(
-    config: &ConversionConfig,
-    reference: Option<&ReferenceGenome>,
-    lifted_from: Option<&str>,
-    inferred_strand: Option<InferredStrand>,
-) -> Result<Box<dyn VariantSource>> {
-    let reader = crate::smart_reader::open_input(&config.input)
-        .with_context(|| format!("failed to open input {}", config.input.display()))?;
-
-    let mut source_config = config.clone();
-    let mut dtc_reference = reference.cloned();
-    if let Some(source_build) = lifted_from {
-        dtc_reference = None;
-        if config.par_boundaries.is_some() {
-            source_config.par_boundaries = ParBoundaries::new(source_build);
-        }
-    }
-
-    let source = if matches!(config.input_format, crate::input::InputFormat::GenomeStudio) {
-        let gs_reader = crate::genomestudio::Reader::new(reader)
-            .map_err(|e| anyhow!("failed to read GenomeStudio Final Report: {e}"))?;
-        crate::input::DtcSource::new(gs_reader, dtc_reference, source_config, inferred_strand)
-    } else {
-        let dtc_reader = dtc::Reader::new(reader);
-        crate::input::DtcSource::new(dtc_reader, dtc_reference, source_config, inferred_strand)
-    }
-    .with_context(|| format!("failed to read input {}", config.input.display()))?;
-    Ok(Box::new(source))
-}
-
 fn builds_match(source: &str, target: &str) -> bool {
     match (canonical_build(source), canonical_build(target)) {
         (Some(source), Some(target)) => source == target,
@@ -288,13 +206,9 @@ struct InputFacts {
 /// Settle the input's build, strand and sex, and open the target reference.
 ///
 /// Fills in `config.sex`, the reference paths, and `config.standardize`, which liftover needs.
-fn inspect_input(config: &mut ConversionConfig) -> Result<InputFacts> {
-    let is_dtc = config.input_format.is_dtc_like();
-    let records = if is_dtc {
-        prescan_dtc_records(&config.input, config.input_format)?
-    } else {
-        Vec::new()
-    };
+fn inspect_input(config: &mut ConversionConfig, array: Option<&ArrayFile>) -> Result<InputFacts> {
+    let is_dtc = array.is_some();
+    let records = array.map_or(&[][..], |array| &array.records);
 
     let build_detection = if is_dtc && records.is_empty() && config.input_build.is_none() {
         // The gates after the conversion say more about a file without a readable line.
@@ -302,7 +216,7 @@ fn inspect_input(config: &mut ConversionConfig) -> Result<InputFacts> {
     } else {
         settle_build(config, || {
             if is_dtc {
-                crate::inference::detect_build_from_dtc(&records).map(Some)
+                crate::inference::detect_build_from_dtc(records).map(Some)
             } else {
                 crate::inference::detect_build_from_variant_file(&config.input, config.input_format)
             }
@@ -337,7 +251,7 @@ fn inspect_input(config: &mut ConversionConfig) -> Result<InputFacts> {
                 .context("failed to load source reference for strand inference")?,
         };
         Some(settle_strand(
-            &records,
+            records,
             &source_reference,
             liftover_chain.is_some(),
         )?)
@@ -348,7 +262,7 @@ fn inspect_input(config: &mut ConversionConfig) -> Result<InputFacts> {
     if sex_inferred {
         tracing::info!("Sex not specified, inferring from input data (assuming {source_build})...");
         let inferred = if is_dtc {
-            crate::inference::infer_sex_detail_from_records(&records, &source_build)
+            crate::inference::infer_sex_detail_from_records(records, &source_build)
         } else {
             crate::inference::infer_sex_detail_from_variant_file(
                 &config.input,
@@ -515,6 +429,11 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         tracing::info!(detected = ?config.input_format, "resolved Auto input format");
     }
 
+    let array = config
+        .input_format
+        .is_dtc_like()
+        .then(|| ArrayFile::read(&config.input, config.input_format))
+        .transpose()?;
     let InputFacts {
         build_detection,
         liftover_chain,
@@ -522,7 +441,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         strand,
         sex_inferred,
         sex_evidence,
-    } = inspect_input(&mut config)?;
+    } = inspect_input(&mut config, array.as_ref())?;
 
     // Load panel if provided
     let mut panel = None;
@@ -540,7 +459,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         panel = Some(PaddedPanel::new(index));
     }
 
-    let mut input_header = if config.input_format.is_dtc_like() {
+    let mut input_header = if array.is_some() {
         None
     } else {
         let file = VariantFile::open(&config.input, config.input_format)?;
@@ -573,15 +492,20 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         );
     }
 
-    let mut source: Box<dyn VariantSource> = if config.input_format.is_dtc_like() {
-        let lifted_from = build_detection
-            .as_ref()
-            .filter(|_| liftover_chain.is_some())
-            .map(|d| d.detected_build.as_str());
-        build_dtc_like_source(&config, reference.as_ref(), lifted_from, strand)?
+    let mut source: Box<dyn VariantSource> = if let Some(array) = array {
+        let mut reference = reference.clone();
+        let mut config = config.clone();
+        if let (Some(_), Some(build)) = (&liftover_chain, &build_detection) {
+            // The target's bases and boundaries mean nothing at positions of the input's build.
+            reference = None;
+            if config.par_boundaries.is_some() {
+                config.par_boundaries = ParBoundaries::new(&build.detected_build);
+            }
+        }
+        Box::new(DtcSource::new(array, reference, config, strand))
     } else {
         let file = VariantFile::open(&config.input, config.input_format)?;
-        let source = VariantFileSource::new(file, reference.as_ref())
+        let source = VariantFileSource::new(file)
             .with_context(|| format!("failed to read input {}", config.input.display()))?;
         if let Some(input_header) = &mut input_header {
             describe(input_header, &source.undescribed);
@@ -660,6 +584,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         config: &config,
         needs_sort,
         input_qc,
+        unknown_contigs: Mutex::default(),
     };
 
     // Each writer is finished explicitly: dropping one hides a write that failed in its buffer,
@@ -834,6 +759,8 @@ struct ProcessingContext<'a> {
     mitochondrion_length: Option<u64>,
     /// What the input's own header says about it (strand prior, completeness).
     input_qc: crate::panel_apply::InputQcMeta,
+    /// The first contigs that the reference lacks: each is named once in the log.
+    unknown_contigs: Mutex<HashSet<String>>,
 }
 
 impl ProcessingContext<'_> {
@@ -862,7 +789,6 @@ fn transform_record(
     ctx: &ProcessingContext,
     mut panel: Option<&mut PaddedPanel>,
     summary: &mut crate::ConversionSummary,
-    warned_unknown_chroms: &mut HashSet<String>,
 ) -> Option<RecordBuf> {
     // First, because a gVCF block passes its genotype on to the panel sites inside it.
     if ctx.config.set_failed_calls_missing && failed_filters(&record).next().is_some() {
@@ -885,22 +811,7 @@ fn transform_record(
     }
 
     let mut final_record = if ctx.config.standardize {
-        match standardize_record(
-            &record,
-            ctx.reference
-                .expect("a reference is opened whenever records are standardized"),
-            ctx.config,
-            summary,
-            warned_unknown_chroms,
-        ) {
-            Ok(Some(standardized)) => standardized,
-            Ok(None) => return None,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to standardize record, skipping");
-                summary.reference_failures += 1;
-                return None;
-            }
-        }
+        standardize_record(&record, ctx, summary)?
     } else {
         record
     };
@@ -967,14 +878,11 @@ where
     W: VariantWriter,
 {
     let mut sorter = ctx.needs_sort.then(|| {
-        let order = ctx
-            .reference
-            .map_or(RecordOrder::Natural, RecordOrder::from_reference);
         let format = match ctx.config.output_format {
             OutputFormat::Bcf => SortFormat::Bcf,
             OutputFormat::Vcf | OutputFormat::Plink => SortFormat::Vcf,
         };
-        RecordExternalSorter::new(ctx.header.clone(), format, order)
+        RecordExternalSorter::new(ctx.header.clone(), format)
     });
     // Records only depend on each other through what the panel collects, and the sorter restores
     // the order that a parallel run loses.
@@ -1004,8 +912,7 @@ where
                 .into_par_iter()
                 .map(|record| {
                     let mut counts = crate::ConversionSummary::default();
-                    let record =
-                        transform_record(record, &ctx, None, &mut counts, &mut HashSet::new());
+                    let record = transform_record(record, &ctx, None, &mut counts);
                     (record, counts)
                 })
                 .collect();
@@ -1017,16 +924,9 @@ where
             }
         }
     } else {
-        let mut warned_unknown_chroms = HashSet::new();
         while let Some(record) = source.next_variant(summary) {
             let record = record.context(LOST_RECORDS)?;
-            if let Some(record) = transform_record(
-                record,
-                &ctx,
-                panel.as_deref_mut(),
-                summary,
-                &mut warned_unknown_chroms,
-            ) {
+            if let Some(record) = transform_record(record, &ctx, panel.as_deref_mut(), summary) {
                 emit(record)?;
             }
         }
@@ -1318,46 +1218,40 @@ pub fn determine_ploidy(
     }
 }
 
-/// Standardize a VCF record by:
-/// 1. Normalizing chromosome name to canonical form
-/// 2. Polarizing alleles against reference genome (swap REF/ALT if needed)
-/// 3. Generating synthetic ID if missing
+/// Name the contig as the reference does, take REF from the reference (swapping it with ALT if
+/// needed), and give a record without an ID one.
 ///
-/// Returns the standardized record, or None if the record should be skipped.
-pub fn standardize_record(
+/// `None` if the record has to be skipped.
+fn standardize_record(
     record: &RecordBuf,
-    reference: &ReferenceGenome,
-    config: &ConversionConfig,
+    ctx: &ProcessingContext,
     summary: &mut crate::ConversionSummary,
-    warned_unknown_chroms: &mut HashSet<String>,
-) -> Result<Option<RecordBuf>, RecordConversionError> {
+) -> Option<RecordBuf> {
     use noodles::vcf::variant::record_buf::{AlternateBases, Ids};
 
+    let reference = ctx
+        .reference
+        .expect("a reference is opened whenever records are standardized");
     let chrom = record.reference_sequence_name();
     let Some(chrom) = reference.resolve_contig_name(chrom) else {
         summary.unknown_chromosomes += 1;
-        if warned_unknown_chroms.insert(chrom.to_string()) {
-            const WARN_LIMIT: usize = 5;
-            let unique = warned_unknown_chroms.len();
-            if unique <= WARN_LIMIT {
-                tracing::warn!("chromosome not in reference: {}", chrom);
-                if unique == WARN_LIMIT {
-                    tracing::warn!("additional unknown chromosomes will be suppressed");
-                }
+        const NAMED: usize = 5;
+        let mut named = ctx.unknown_contigs.lock().expect("no thread panics here");
+        if named.len() < NAMED && named.insert(chrom.to_string()) {
+            tracing::warn!("chromosome not in reference: {chrom}");
+            if named.len() == NAMED {
+                tracing::warn!("additional unknown chromosomes will be suppressed");
             }
         }
-        return Ok(None);
+        return None;
     };
     let pos = record.variant_start().map_or(0, usize::from) as u64;
     let reference_base = match reference.base(chrom, pos) {
         Ok(base) => base.to_string(),
-        Err(source) => {
-            tracing::warn!("reference lookup failed at {chrom}:{pos}: {source}");
-            return Err(RecordConversionError::Reference {
-                chromosome: chrom.to_string(),
-                position: pos,
-                source,
-            });
+        Err(error) => {
+            tracing::warn!("reference lookup failed at {chrom}:{pos}, skipping: {error}");
+            summary.reference_failures += 1;
+            return None;
         }
     };
 
@@ -1371,7 +1265,7 @@ pub fn standardize_record(
                 "Indel REF mismatch at {chrom}:{pos}: input REF={ref_bases} but reference={reference_base}. Skipping."
             );
             summary.reference_failures += 1;
-            return Ok(None);
+            return None;
         }
 
         if let Some(swapped) = alts.iter().position(|a| *a == reference_base) {
@@ -1404,18 +1298,17 @@ pub fn standardize_record(
                 "Indel REF mismatch at {chrom}:{pos}: input REF={ref_bases} is not the reference sequence. Skipping."
             );
             summary.reference_failures += 1;
-            return Ok(None);
+            return None;
         }
     }
 
     // Haploid calls were enforced by the source for arrays; a VCF or BCF keeps its own ploidy.
+    let config = ctx.config;
     let sex = config.sex.unwrap_or(Sex::Unknown);
     if determine_ploidy(chrom, pos, sex, config.par_boundaries.as_ref()) == Ploidy::Zero {
-        return Ok(None);
+        return None;
     }
-    let Some(start) = record.variant_start() else {
-        return Ok(None);
-    };
+    let start = record.variant_start()?;
 
     let ids = if record.ids().as_ref().is_empty() {
         let alt_text = if alts.is_empty() {
@@ -1443,7 +1336,7 @@ pub fn standardize_record(
     if let Some(qual) = record.quality_score() {
         builder = builder.set_quality_score(qual);
     }
-    Ok(Some(builder.build()))
+    Some(builder.build())
 }
 
 /// Give the filters and contigs that only records name a header line, which BCF cannot do without.
@@ -1563,6 +1456,10 @@ fn build_header(
         // the unnumbered entries above; number every entry in written order instead.
         crate::vcf_utils::clear_dictionary_indices(&mut header);
     }
+    // The records come in this order too, and some readers insist that the two agree.
+    header
+        .contigs_mut()
+        .sort_by_cached_key(|name, _| contig_order(name));
 
     insert_other_record(
         &mut header,

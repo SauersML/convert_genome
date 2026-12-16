@@ -4,10 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use convert_genome::conversion::{DEFAULT_MIN_BUILD_CONFIDENCE, prescan_dtc_records};
+use convert_genome::conversion::DEFAULT_MIN_BUILD_CONFIDENCE;
 use convert_genome::dtc::Record;
 use convert_genome::inference::{UnclearBuild, detect_build_from_dtc};
-use convert_genome::input::InputFormat;
+use convert_genome::input::{ArrayFile, InputFormat};
 use convert_genome::reference::ReferenceGenome;
 use convert_genome::source_ref::load_source_reference;
 use convert_genome::{ConversionConfig, ConversionSummary, convert_dtc_file};
@@ -78,7 +78,7 @@ fn with_minus_strand_rows(records: &[Record], percent: usize) -> Vec<Record> {
 #[test]
 fn parts_and_mixed_strands_of_real_files_still_show_their_build() -> Result<()> {
     for (number, file) in data_files()?.iter().enumerate() {
-        let records = prescan_dtc_records(file, InputFormat::Dtc)?;
+        let records = ArrayFile::read(file, InputFormat::Dtc)?.records;
         let part = |contigs: &[&str], step: usize| -> Vec<Record> {
             let on_contigs = records
                 .iter()
