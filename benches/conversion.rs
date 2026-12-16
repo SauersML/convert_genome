@@ -264,7 +264,7 @@ fn benchmark_multichrom_vcf_throughput(c: &mut Criterion) {
 }
 
 /// Same fixture but with `standardize = true`, which adds a FASTA lookup +
-/// allele polarization per record. This is representative of the pgsEngine
+/// allele polarization per record. This is representative of the usual
 /// hot path (VCF + --standardize [+ --panel]); the plain throughput bench
 /// above has too little per-record work for parallelism to win against
 /// thread-spawn and bucketing overhead.
