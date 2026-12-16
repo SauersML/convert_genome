@@ -483,7 +483,7 @@ impl<S> LiftoverAdapter<S> {
             let named = alleles[1..].iter().filter(|a| !is_unnamed(a));
             for alt in named.filter(|a| a.len() != alleles[0].len()) {
                 let (first, last) = self.indel_reach(&alleles[0], alt, &target_contig, position);
-                let mut lifts_to = |target: u64| {
+                let lifts_to = |target: u64| {
                     let source = match strand {
                         Strand::Forward => (source_start + target).checked_sub(lifted),
                         Strand::Reverse => {
