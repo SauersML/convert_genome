@@ -100,7 +100,7 @@ def vcf_record(chrom, pos, name, samples=1, blocks=False):
     fmt, calls = "GT:GQ:DP:AD", [f"{gt(n)}:{R.randint(1, 99)}:{R.choice(['.', 30])}:" + ",".join(["5"] * (n + 1)) for _ in range(samples)]
     if R.random() < 0.2: fmt, calls = "GT", [gt(n) for _ in range(samples)]
     ident = R.choice([".", ".", f"rs{pos}", f"rs{pos};alt{pos}"])
-    return "\t".join([name, str(pos), ident, ref, ",".join(alts) or ".", R.choice([".", "50", "12.5"]), R.choice([".", "PASS", "low"]), ";".join(info) or ".", fmt, *calls])
+    return "\t".join([name, str(pos), ident, ref, ",".join(alts) or ".", R.choice([".", "50", "12.5"]), R.choice([".", "PASS", "PASS", "low", "low;q9"]), ";".join(info) or ".", fmt, *calls])
 def short(name): return name[3:].replace("M", "MT")
 def vcf_text(n, header="", naming=str, shuffle=False, blocks=False, samples=1, dense=False):
     places = set()
@@ -167,7 +167,7 @@ OPEN_GATES = ["--min-emitted-variants", "0", "--max-parse-error-ratio", "1"]
 cases = []
 for (name, file), fmt, sex, extra in itertools.product(arrays.items(), ("vcf", "bcf", "plink"), ("male", "female", None), ([], ["--variants-only"])):
     cases.append((f"{name} {fmt} {sex} {' '.join(extra)}", [file, "--format", fmt, *extra, *(["--sex", sex] if sex else [])]))
-for (name, file), fmt, sex, extra in itertools.product(vcfs.items(), ("vcf", "bcf", "plink"), ("male", "female", None), ([], ["--standardize"], ["--standardize", "--variants-only"])):
+for (name, file), fmt, sex, extra in itertools.product(vcfs.items(), ("vcf", "bcf", "plink"), ("male", "female", None), ([], ["--variants-only"], ["--set-failed-calls-missing"], ["--standardize"], ["--standardize", "--variants-only"])):
     cases.append((f"{name} {fmt} {sex} {' '.join(extra)}", [file, "--format", fmt, *extra, *(["--sex", sex] if sex else [])]))
 for (name, file), (pname, pfile), fmt, extra in itertools.product({**arrays, **vcfs}.items(), panels.items(), ("vcf", "bcf"), ([], ["--standardize"])):
     cases.append((f"{name} on {pname} {fmt} {' '.join(extra)}", [file, "--panel", pfile, "--format", fmt, "--sex", "female", *extra]))
@@ -222,6 +222,9 @@ for label, args in cases:
         if old.get(key) != again.get(key):
             tally["not repeatable with the old build"] += 1
             if tally["not repeatable with the old build"] < 6: print("NOT REPEATABLE", label, key)
+        elif old.get(key) != new.get(key) and label.startswith("bare_missing.vcf") and " bcf" in label:
+            tally["different as intended: a bare . no longer stops BCF"] += 1
+            if key.endswith("exit") and new[key]: bad += 1; print("STILL FAILS", label)
         elif old.get(key) != new.get(key):
             bad += 1
             tally["different " + key.split(".")[-1].split()[-1]] += 1
