@@ -615,7 +615,11 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
     if mitochondrion_length.is_none() && input_header.as_ref().is_some_and(has_chrm) {
         tracing::warn!(
             "The input's header gives no length for chrM. In GRCh37 files that name stands for two sequences, of 16,569 and 16,571 bases, with different positions. Mitochondrial calls are taken as if on {}.",
-            if is_lifted { "the longer one" } else { "the reference's" }
+            if is_lifted {
+                "the longer one"
+            } else {
+                "the reference's"
+            }
         );
     }
 
@@ -1182,7 +1186,11 @@ pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) -> bool {
             _ => false,
         };
         let has_no_reads = field(depth).is_some_and(is_zero);
-        let is_imputed = [dosage, probabilities].map(field).into_iter().flatten().any(has_a_value);
+        let is_imputed = [dosage, probabilities]
+            .map(field)
+            .into_iter()
+            .flatten()
+            .any(has_a_value);
         let is_all_zero = field(probabilities).is_some_and(is_zero);
         is_reference && (is_all_zero || (has_no_reads && !is_imputed))
     };
@@ -1205,13 +1213,15 @@ fn numbers(field: &Value) -> Vec<Option<f32>> {
         Value::Float(number) => vec![Some(*number)],
         Value::Character(text) => vec![from_text(&text.to_string())],
         Value::String(text) => text.split(',').map(from_text).collect(),
-        Value::Array(Array::Integer(values)) => {
-            values.iter().map(|value| value.map(|number| number as f32)).collect()
-        }
+        Value::Array(Array::Integer(values)) => values
+            .iter()
+            .map(|value| value.map(|number| number as f32))
+            .collect(),
         Value::Array(Array::Float(values)) => values.clone(),
-        Value::Array(Array::String(values)) => {
-            values.iter().map(|value| value.as_deref().and_then(from_text)).collect()
-        }
+        Value::Array(Array::String(values)) => values
+            .iter()
+            .map(|value| value.as_deref().and_then(from_text))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -1602,7 +1612,10 @@ mod tests {
     use super::*;
     use crate::dtc::parse_genotype;
     use crate::inference::StrandMatches;
-    use assert_fs::prelude::*;
+
+    fn default_config() -> ConversionConfig {
+        ConversionConfig::new("input.txt".into(), "out.vcf".into())
+    }
 
     #[test]
     fn a_number_is_read_in_every_type_that_a_header_can_give_it() {
@@ -1621,141 +1634,63 @@ mod tests {
             fields.extend(float.map(Value::Float));
             fields
         };
-        for (number, expected) in [(Some(0), (true, true)), (Some(7), (false, true)), (None, (false, false))] {
+        for (number, expected) in [
+            (Some(0), (true, true)),
+            (Some(7), (false, true)),
+            (None, (false, false)),
+        ] {
             for field in every_type(number) {
-                assert_eq!((is_zero(&field), has_a_value(&field)), expected, "{field:?}");
+                assert_eq!(
+                    (is_zero(&field), has_a_value(&field)),
+                    expected,
+                    "{field:?}"
+                );
             }
         }
     }
 
     #[test]
-    fn genotype_parsing() {
-        assert_eq!(
-            parse_genotype("AA"),
-            vec![
-                DtcAllele::Base("A".to_string()),
-                DtcAllele::Base("A".to_string())
-            ]
-        );
-        assert_eq!(
-            parse_genotype("A-"),
-            vec![DtcAllele::Base("A".to_string()), DtcAllele::Missing]
-        );
-        assert_eq!(
-            parse_genotype("A/AG"),
-            vec![
-                DtcAllele::Base("A".to_string()),
-                DtcAllele::Base("AG".to_string())
-            ]
-        );
-        assert_eq!(
-            parse_genotype("--"),
-            vec![DtcAllele::Missing, DtcAllele::Missing]
-        );
-        assert_eq!(
-            parse_genotype("DI"),
-            vec![DtcAllele::Deletion, DtcAllele::Insertion]
-        );
-        assert_eq!(
-            parse_genotype("00"),
-            vec![DtcAllele::Missing, DtcAllele::Missing]
-        );
-        assert_eq!(
-            parse_genotype("??"),
-            vec![DtcAllele::Missing, DtcAllele::Missing]
-        );
-    }
-
-    #[test]
-    fn format_genotype_strings() {
-        assert_eq!(
-            format_genotype(
-                &[
-                    DtcAllele::Base("A".to_string()),
-                    DtcAllele::Base("C".to_string())
-                ],
-                'A',
-                &[String::from("C")]
-            )
-            .unwrap(),
-            "0/1"
-        );
-        assert_eq!(
-            format_genotype(
-                &[
-                    DtcAllele::Base("T".to_string()),
-                    DtcAllele::Base("T".to_string())
-                ],
-                'A',
-                &[String::from("T")]
-            )
-            .unwrap(),
-            "1/1"
-        );
-
-        assert_eq!(
-            format_genotype(&[DtcAllele::Missing, DtcAllele::Missing], 'A', &[]).unwrap(),
-            "./."
-        );
-        assert_eq!(
-            format_genotype(
-                &[DtcAllele::Base("G".to_string()), DtcAllele::Deletion],
-                'G',
-                &[String::from("DEL")]
-            )
-            .unwrap(),
-            "0/1"
-        );
-    }
-
-    #[test]
-    fn test_vcf_header_symbolic_alleles() {
-        use std::io::Write;
-
-        // Setup temp reference
-        let dir = tempfile::tempdir().unwrap();
-        let ref_path = dir.path().join("ref.fa");
-        {
-            let mut file = std::fs::File::create(&ref_path).unwrap();
-            writeln!(file, ">1\nACGT").unwrap();
+    fn genotypes_number_the_alleles_of_their_record() {
+        for (raw, alts, expected) in [
+            ("AC", vec!["C"], "0/1"),
+            ("TT", vec!["T"], "1/1"),
+            ("T", vec!["T"], "1"),
+            ("A/AG", vec!["AG"], "0/1"),
+            ("AD", vec!["DEL"], "0/1"),
+            ("DI", vec!["DEL", "INS"], "1/2"),
+            ("A-", vec![], "0/."),
+            ("--", vec![], "./."),
+        ] {
+            let alts: Vec<String> = alts.into_iter().map(String::from).collect();
+            let genotype = format_genotype(&parse_genotype(raw), 'A', &alts);
+            assert_eq!(genotype.unwrap(), expected, "{raw}");
         }
-
-        let reference = crate::reference::ReferenceGenome::open(&ref_path, None).unwrap();
-        let config = ConversionConfig {
-            input_format: crate::input::InputFormat::Dtc,
-            reference_fasta: Some(ref_path.clone()),
-            ..ConversionConfig::new(PathBuf::from("dummy.txt"), PathBuf::from("out.vcf"))
-        };
-
-        let header = build_header(&config, Some(&reference), None).unwrap();
-
-        // Write header to string
-        let mut buf = Vec::new();
-        let mut writer = noodles::vcf::io::Writer::new(&mut buf);
-        writer.write_header(&header).unwrap();
-        let output = String::from_utf8(buf).unwrap();
-
-        assert!(output.contains("##ALT=<ID=DEL,Description=\"Deletion\">"));
-        assert!(output.contains("##ALT=<ID=INS,Description=\"Insertion\">"));
     }
 
     #[test]
-    fn build_header_sets_contigs_and_metadata() {
-        let temp = assert_fs::TempDir::new().unwrap();
-        let fasta_path = temp.child("ref.fa");
-        fasta_path.write_str(">1\nACGT\n").unwrap();
-
-        let reference = ReferenceGenome::open(fasta_path.path(), None).unwrap();
+    fn the_header_describes_the_reference_and_the_symbolic_alleles() {
+        let temp = tempfile::tempdir().unwrap();
+        let fasta = temp.path().join("ref.fa");
+        fs::write(&fasta, ">1\nACGT\n").unwrap();
+        let reference = ReferenceGenome::open(&fasta, None).unwrap();
         let config = ConversionConfig {
             input_format: crate::input::InputFormat::Dtc,
-            reference_fasta: Some(fasta_path.path().to_path_buf()),
-            ..ConversionConfig::new(PathBuf::from("input.txt"), PathBuf::from("out.vcf"))
+            reference_fasta: Some(fasta),
+            ..default_config()
         };
-
+        let mut writer = vcf::io::Writer::new(Vec::new());
         let header = build_header(&config, Some(&reference), None).unwrap();
-        assert!(!header.contigs().is_empty());
-        assert!(header.other_records().contains_key("source"));
-        assert!(header.other_records().contains_key("reference"));
+        writer.write_header(&header).unwrap();
+        let text = String::from_utf8(writer.into_inner()).unwrap();
+        for line in [
+            "##source=",
+            "##reference=",
+            "##contig=<ID=1,length=4",
+            "##ALT=<ID=DEL,Description=\"Deletion\">",
+            "##ALT=<ID=INS,Description=\"Insertion\">",
+        ] {
+            assert!(text.contains(line), "{line} in {text}");
+        }
     }
 
     #[test]
@@ -1795,83 +1730,44 @@ mod tests {
 
     #[test]
     fn determine_ploidy_handles_unknown_sex() {
-        assert_eq!(
-            determine_ploidy("1", 100, Sex::Unknown, None),
-            Ploidy::Diploid
-        );
-        assert_eq!(
-            determine_ploidy("X", 100, Sex::Unknown, None),
-            Ploidy::Diploid
-        );
-        assert_eq!(
-            determine_ploidy("Y", 100, Sex::Unknown, None),
-            Ploidy::Haploid
-        );
+        let ploidy = |contig| determine_ploidy(contig, 100, Sex::Unknown, None);
+        assert_eq!(ploidy("1"), Ploidy::Diploid);
+        assert_eq!(ploidy("X"), Ploidy::Diploid);
+        assert_eq!(ploidy("Y"), Ploidy::Haploid);
     }
 
-    /// The safety gates at the production defaults. The gates do no I/O, so the paths are dummies.
-    fn config_with_default_gates() -> ConversionConfig {
-        ConversionConfig::new(PathBuf::from("dummy.txt"), PathBuf::from("out.vcf"))
-    }
-
-    fn summary_with(
-        variant_records: usize,
-        total: usize,
-        parse_errors: usize,
-    ) -> ConversionSummary {
-        ConversionSummary {
-            variant_records,
-            total_records: total,
-            parse_errors,
-            ..Default::default()
+    #[test]
+    fn too_few_variants_or_too_many_bad_lines_are_refused() {
+        let default = DEFAULT_MIN_EMITTED_VARIANTS;
+        for (min_emitted_variants, variant_records, total_records, parse_errors, expected) in [
+            (default, 600_000, 600_000, 0, None),
+            (default, 600_000, 600_000, 5, None),
+            (10, 50, 50, 0, None),
+            (default, 0, 0, 0, Some("below the minimum")),
+            (default, 12, 12, 0, Some("emitted 12 variant records")),
+            // Enough variants, but most lines are something else.
+            (default, 2_000, 100, 900, Some("failed to parse")),
+        ] {
+            let config = ConversionConfig {
+                min_emitted_variants,
+                ..default_config()
+            };
+            let summary = ConversionSummary {
+                variant_records,
+                total_records,
+                parse_errors,
+                ..Default::default()
+            };
+            let result = enforce_clinical_safety_gates(&config, &summary);
+            let error = result.map_or_else(|error| error.to_string(), |()| String::new());
+            assert_eq!(error.is_empty(), expected.is_none(), "{error}");
+            assert!(error.contains(expected.unwrap_or_default()), "{error}");
         }
     }
 
     #[test]
-    fn gate_passes_for_a_healthy_conversion() {
-        let config = config_with_default_gates();
-        // Plenty of variants, no parse errors, confident build.
-        let summary = summary_with(600_000, 600_000, 0);
-        assert!(enforce_clinical_safety_gates(&config, &summary).is_ok());
-    }
-
-    #[test]
-    fn gate_rejects_empty_output() {
-        let config = config_with_default_gates();
-        // Zero emitted variants (empty / header-only input).
-        let summary = summary_with(0, 0, 0);
-        let err = enforce_clinical_safety_gates(&config, &summary).unwrap_err();
-        assert!(
-            err.to_string().contains("below the minimum"),
-            "unexpected: {err}"
-        );
-    }
-
-    #[test]
-    fn gate_rejects_sparse_output() {
-        let config = config_with_default_gates();
-        // A handful of variants, well under the floor.
-        let summary = summary_with(12, 12, 0);
-        let err = enforce_clinical_safety_gates(&config, &summary).unwrap_err();
-        assert!(err.to_string().contains("emitted 12 variant records"));
-    }
-
-    #[test]
-    fn gate_rejects_high_parse_error_ratio() {
-        let config = config_with_default_gates();
-        // 900 of 1000 lines unparseable (binary garbage / wrong-format CSV).
-        // Even with enough variants, the parse-error gate must fire first.
-        let summary = summary_with(2_000, 100, 900);
-        let err = enforce_clinical_safety_gates(&config, &summary).unwrap_err();
-        assert!(
-            err.to_string().contains("failed to parse"),
-            "unexpected: {err}"
-        );
-    }
-
-    #[test]
-    fn gate_rejects_low_build_confidence() {
-        let config = config_with_default_gates();
+    fn an_unclear_build_is_refused_unless_no_confidence_is_asked_for() {
+        let mut config = default_config();
         let detection = |hg19, hg38| BuildDetectionResult {
             detected_build: "GRCh37".to_string(),
             hg19_match_rate: 0.0,
@@ -1897,6 +1793,8 @@ mod tests {
             ),
             "{error}"
         );
+        config.min_build_confidence = 0.0;
+        assert!(require_clear_build(&config, None).is_ok());
     }
 
     #[test]
@@ -1912,27 +1810,9 @@ mod tests {
 
     #[test]
     fn a_declared_build_skips_detection() {
-        let mut config = config_with_default_gates();
+        let mut config = default_config();
         config.input_build = Some("GRCh37".into());
         let build = settle_build(&config, || panic!("the build was detected"));
         assert_eq!(build.unwrap().unwrap().detected_build, "GRCh37");
-    }
-
-    #[test]
-    fn parse_error_gate_allows_a_few_bad_lines() {
-        let config = config_with_default_gates();
-        // 5 bad lines out of ~600k is well under the 50% ceiling.
-        let summary = summary_with(600_000, 600_000, 5);
-        assert!(enforce_clinical_safety_gates(&config, &summary).is_ok());
-    }
-
-    #[test]
-    fn gates_are_tunable_to_accept_a_small_panel() {
-        let mut config = config_with_default_gates();
-        config.min_emitted_variants = 10;
-        config.min_build_confidence = 0.0;
-        let summary = summary_with(50, 50, 0);
-        assert!(require_clear_build(&config, None).is_ok());
-        assert!(enforce_clinical_safety_gates(&config, &summary).is_ok());
     }
 }

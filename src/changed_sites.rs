@@ -188,8 +188,7 @@ mod tests {
 
     use std::sync::Arc;
 
-    use assert_fs::TempDir;
-    use assert_fs::prelude::*;
+    use tempfile::TempDir;
 
     use crate::ConversionSummary;
     use crate::input::VariantSource;
@@ -227,11 +226,12 @@ mod tests {
     ) -> String {
         let dir = TempDir::new().unwrap();
         let genome = |file: &str, bases: &str| {
-            let fasta = dir.child(file);
-            fasta.write_str(&format!(">{name}\n{bases}\n")).unwrap();
-            ReferenceGenome::open(fasta.path(), None).unwrap()
+            let fasta = dir.path().join(file);
+            std::fs::write(&fasta, format!(">{name}\n{bases}\n")).unwrap();
+            ReferenceGenome::open(fasta, None).unwrap()
         };
-        let chain = Arc::new(ChainMap::from_reader(chain.replace("NAME", name).as_bytes()).unwrap());
+        let chain =
+            Arc::new(ChainMap::from_reader(chain.replace("NAME", name).as_bytes()).unwrap());
         let records: Vec<RecordBuf> = records
             .iter()
             .map(|text| {
@@ -339,7 +339,11 @@ mod tests {
     #[test]
     fn an_inverted_stretch_is_complemented() {
         // The new genome is the reverse complement of the old one, except for two bases.
-        let turned: String = OLD.chars().rev().map(crate::harmonize::complement).collect();
+        let turned: String = OLD
+            .chars()
+            .rev()
+            .map(crate::harmonize::complement)
+            .collect();
         let mut new = turned.clone();
         assert_eq!((&turned[4..5], &turned[18..19]), ("A", "G"));
         new.replace_range(4..5, "C");

@@ -317,90 +317,36 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    #[test]
-    fn parses_output_without_reference_positional() {
-        let cli = Cli::parse_from(["convert_genome", "input.txt", "output.vcf"]);
-        assert_eq!(cli.input, PathBuf::from("input.txt"));
-        assert_eq!(cli.reference, None);
-        assert_eq!(cli.output, Some(PathBuf::from("output.vcf")));
+    fn parse(arguments: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(format!("convert_genome {arguments}").split(' '))
     }
 
     #[test]
-    fn parses_explicit_reference_flag() {
-        let cli = Cli::parse_from([
-            "convert_genome",
-            "input.txt",
-            "--reference",
-            "ref.fa",
-            "output.vcf",
-        ]);
+    fn parses_input_and_output_and_their_defaults() {
+        let cli = parse("input.txt output.vcf").unwrap();
+        assert_eq!(cli.input, PathBuf::from("input.txt"));
+        assert_eq!(cli.output, Some(PathBuf::from("output.vcf")));
+        assert_eq!((cli.reference, cli.input_build), (None, None));
+    }
+
+    #[test]
+    fn parses_every_option_between_the_paths() {
+        let builds = "--input-build GRCh38 --output-build GRCh37";
+        let cli = parse(&format!("input.txt --reference ref.fa {builds} output.vcf")).unwrap();
         assert_eq!(cli.reference, Some(PathBuf::from("ref.fa")));
         assert_eq!(cli.output, Some(PathBuf::from("output.vcf")));
-    }
+        assert_eq!(cli.input_build.as_deref(), Some("GRCh38"));
+        assert_eq!(cli.assembly, "GRCh37");
 
-    #[test]
-    fn parses_output_dir_without_reference() {
-        let cli = Cli::parse_from([
-            "convert_genome",
-            "--output-dir",
-            "out",
-            "input.vcf.gz",
-            "--panel",
-            "panel.bcf",
-            "--standardize",
-            "--output-build",
-            "GRCh38",
-        ]);
-
-        assert_eq!(cli.input, PathBuf::from("input.vcf.gz"));
-        assert_eq!(cli.reference, None);
+        let cli = parse("--output-dir out input.vcf --panel panel.bcf --standardize").unwrap();
+        assert_eq!(cli.input, PathBuf::from("input.vcf"));
         assert_eq!(cli.output_dir, Some(PathBuf::from("out")));
         assert_eq!(cli.panel, Some(PathBuf::from("panel.bcf")));
         assert!(cli.standardize);
-        assert_eq!(cli.assembly, "GRCh38");
     }
 
     #[test]
-    fn input_build_is_optional_and_defaults_to_none() {
-        let cli = Cli::parse_from(["convert_genome", "input.vcf.gz", "output.vcf"]);
-        assert_eq!(cli.input_build, None);
-    }
-
-    #[test]
-    fn parses_input_build_flag() {
-        let cli = Cli::parse_from([
-            "convert_genome",
-            "input.vcf.gz",
-            "output.vcf",
-            "--input-build",
-            "GRCh38",
-        ]);
-        assert_eq!(cli.input_build.as_deref(), Some("GRCh38"));
-    }
-
-    #[test]
-    fn parses_output_build_flag() {
-        let cli = Cli::parse_from([
-            "convert_genome",
-            "input.vcf.gz",
-            "output.vcf",
-            "--output-build",
-            "GRCh37",
-        ]);
-        assert_eq!(cli.assembly, "GRCh37");
-    }
-
-    #[test]
-    fn assembly_flag_is_rejected() {
-        // Clean break: --assembly is no longer accepted as of 0.2.0.
-        // Callers must use --output-build instead.
-        let result = Cli::try_parse_from([
-            "convert_genome",
-            "input.vcf.gz",
-            "output.vcf",
-            "--assembly",
-            "GRCh37",
-        ]);
-        assert!(result.is_err(), "--assembly should no longer be accepted");
+    fn the_old_name_of_output_build_is_refused() {
+        assert!(parse("input.vcf output.vcf --assembly GRCh37").is_err());
     }
 }
