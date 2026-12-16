@@ -792,11 +792,16 @@ struct ProcessingContext<'a> {
 /// Returns Some(RecordBuf) if the record should be emitted, or None if filtered.
 /// Updates `summary` counters for skips and standardization failures.
 fn transform_record(
-    record: RecordBuf,
+    mut record: RecordBuf,
     ctx: &ProcessingContext,
     summary: &mut crate::ConversionSummary,
     warned_unknown_chroms: &mut HashSet<String>,
 ) -> Option<RecordBuf> {
+    // First, because a gVCF block passes its genotype on to the panel sites inside it.
+    if ctx.config.set_failed_calls_missing && failed_filters(&record).next().is_some() {
+        set_genotypes_missing(&mut record);
+    }
+
     if ctx.input_qc.absent_hom_ref
         && let Some(panel_cell) = ctx.panel
     {
@@ -834,11 +839,15 @@ fn transform_record(
 
     // An array source drops these itself, except when its records are lifted: only
     // the target reference tells which of them are homozygous reference.
-    if !ctx.config.include_reference_sites
-        && (ctx.config.input_format.is_dtc_like()
-            || matches!(ctx.config.output_format, OutputFormat::Plink))
-        && final_record.alternate_bases().as_ref().is_empty()
-    {
+    let is_unwanted = |record: &RecordBuf| {
+        !ctx.config.include_reference_sites
+            && (ctx.config.input_format.is_dtc_like()
+                || matches!(ctx.config.output_format, OutputFormat::Plink))
+            && record.alternate_bases().as_ref().is_empty()
+    };
+    // The panel has to see every record of a complete call set: a site it isn't told
+    // about counts as homozygous reference, also when its genotype is missing.
+    if !ctx.input_qc.absent_hom_ref && is_unwanted(&final_record) {
         summary.skipped_reference_sites += 1;
         return None;
     }
@@ -853,17 +862,18 @@ fn transform_record(
             ctx.config.output_dir.is_some(),
         );
     }
+    if is_unwanted(&final_record) {
+        summary.skipped_reference_sites += 1;
+        return None;
+    }
 
     let mut has_failed = false;
-    for filter in final_record.filters().as_ref() {
-        if filter != "PASS" {
-            has_failed = true;
-            *summary.failed_filters.entry(filter.clone()).or_default() += 1;
-        }
+    for filter in failed_filters(&final_record) {
+        has_failed = true;
+        *summary.failed_filters.entry(filter.clone()).or_default() += 1;
     }
     summary.failed_filter_records += usize::from(has_failed);
-    let drop_calls = has_failed && ctx.config.set_failed_calls_missing;
-    normalize_record(&mut final_record, drop_calls);
+    normalize_record(&mut final_record);
     summary.record_emission(!final_record.alternate_bases().as_ref().is_empty());
     Some(final_record)
 }
@@ -960,7 +970,7 @@ where
             .context("failed to finalize external sorter")?;
         for record in sorted {
             let mut record = record.context("failed to read sorted spill record")?;
-            normalize_record(&mut record, false);
+            normalize_record(&mut record);
             writer
                 .write_variant(ctx.header, &record)
                 .context("failed to write variant record")?;
@@ -992,9 +1002,8 @@ fn merge_summary(into: &mut crate::ConversionSummary, delta: &crate::ConversionS
     into.liftover_contig_missing += delta.liftover_contig_missing;
 }
 
-/// Give a record the types and missing values that VCF 4.5 and BCF writers accept, and with
-/// `drop_calls` replace every called allele with `.`.
-fn normalize_record(record: &mut RecordBuf, drop_calls: bool) {
+/// Give a record the types and missing values that VCF 4.5 and BCF writers accept.
+fn normalize_record(record: &mut RecordBuf) {
     use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
     // A site's MQ is a Float since VCF 4.3; a sample's, below, is an Integer.
     if let Some(Some(quality)) = record.info_mut().get_mut("MQ")
@@ -1027,24 +1036,47 @@ fn normalize_record(record: &mut RecordBuf, drop_calls: bool) {
     }
     if let Some(gt) = keys.as_ref().get_index_of(format_key::GENOTYPE) {
         for sample in &mut samples {
-            let genotype = match sample[gt].take() {
-                Some(Value::String(genotype)) if !drop_calls => genotype,
-                Some(Value::String(genotype)) => without_calls(&genotype),
-                // A BCF writer refuses an absent genotype.
-                _ => ".".to_string(),
-            };
-            sample[gt] = Some(Value::String(genotype));
+            // A BCF writer refuses an absent genotype.
+            sample[gt].get_or_insert_with(|| Value::String(".".to_string()));
         }
     }
     *record.samples_mut() = Samples::new(keys, samples);
 }
 
+/// The filters that the record failed.
+fn failed_filters(record: &RecordBuf) -> impl Iterator<Item = &String> {
+    let filters = record.filters().as_ref().iter();
+    filters.filter(|filter| *filter != "PASS")
+}
+
+/// Make the genotypes missing, and the dosages and probabilities that say the same.
+fn set_genotypes_missing(record: &mut RecordBuf) {
+    let keys = record.samples().keys().clone();
+    let without_call = |(name, value): (&String, &Option<Value>)| match (name.as_str(), value) {
+        ("DS" | "HDS" | "GP", _) => None,
+        (format_key::GENOTYPE, Some(Value::Genotype(genotype))) => {
+            Some(missing_like(&genotype_to_string(genotype)))
+        }
+        (format_key::GENOTYPE, Some(Value::String(genotype))) => Some(missing_like(genotype)),
+        _ => value.clone(),
+    };
+    let samples = record
+        .samples()
+        .values()
+        .map(|sample| {
+            let fields = keys.as_ref().iter().zip(sample.values());
+            fields.map(without_call).collect()
+        })
+        .collect();
+    *record.samples_mut() = Samples::new(keys, samples);
+}
+
 /// `0|12` as `.|.`
-fn without_calls(genotype: &str) -> String {
+fn missing_like(genotype: &str) -> Value {
     let separators = genotype.chars().filter(|c| matches!(c, '/' | '|'));
-    separators.fold(".".to_string(), |text, separator| {
+    Value::String(separators.fold(".".to_string(), |text, separator| {
         format!("{text}{separator}.")
-    })
+    }))
 }
 
 fn genotype_to_string(

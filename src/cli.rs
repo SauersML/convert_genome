@@ -183,7 +183,7 @@ pub fn run() -> Result<()> {
             .map(|(filter, count)| format!("{filter}: {count}"))
             .collect();
         println!(
-            "{} records failed a filter in the input ({}). Their genotypes were {}.",
+            "{} of the records written had failed a filter ({}). Their genotypes were {}.",
             summary.failed_filter_records,
             names.join(", "),
             if cli.set_failed_calls_missing {

@@ -163,7 +163,7 @@ fn a_filter_missing_from_the_header_gets_a_line_there() -> Result<()> {
     assert!(run.status.success(), "{messages}");
     for expected in [
         "does not describe the filter q10;",
-        "2 records failed a filter in the input (LowQual: 2, q10: 1). Their genotypes were used;",
+        "2 of the records written had failed a filter (LowQual: 2, q10: 1). Their genotypes were used;",
     ] {
         assert!(messages.contains(expected), "{messages}");
     }
