@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/SauersML/convert_genome/main/instal
 3.  **Automatic Inference**:
     *   **Genome Build**: Detects if input is GRCh37/hg19 or GRCh38/hg38 based on coordinate/allele concordance.
     *   **Biological Sex**: Infers sex based on X-chromosome heterozygosity and Y-chromosome variant density (needed to determine ploidy for VCF).
-    *   **Strand Orientation**: Detects if the input file is reported on the forward or reverse strand relative to the reference. A file that mixes both strands is refused.
+    *   **Strand Orientation**: Detects if a DTC file is reported on the forward or reverse strand relative to the reference. A file that mixes both strands is refused: more than 90% of the SNPs checked must agree on one.
 4.  **Automatic Liftover**: If the detected input build differs from the requested output assembly (e.g., input is hg19, output is GRCh38), the tool automatically downloads UCSC chain files and lifts coordinates over.
 5.  **Standardization & Harmonization**:
     *   **Allele Polarization**: Swaps REF/ALT alleles to match the provided reference genome.
@@ -59,7 +59,9 @@ Unless explicitly overridden via flags, the tool infers sex to ensure correct VC
 *   **Female**: X is Diploid, Y is absent (or filtered).
 *   **Male**: X and Y are Haploid, *except* in Pseudoautosomal Regions (PAR1/PAR2), where they remain Diploid.
 *   **Mitochondrial (MT)**: Always treated as Haploid.
-*   **Unknown**: A file with no Y sites is called female only if its X is visibly diploid; otherwise pass `--sex`.
+*   **Unknown**: X is Diploid, Y is Haploid.
+
+A file with no Y sites is called female only if its X/autosome heterozygosity ratio is at least 0.4, and unknown otherwise. This cut-off has not been tested on a real female sample, so pass `--sex` when you know the sex.
 
 ### Allele Standardization (Polarization)
 When `--standardize` is enabled, the tool ensures the `REF` allele in the output VCF matches the FASTA reference provided.
