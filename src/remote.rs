@@ -294,38 +294,40 @@ mod tests {
     }
 
     #[test]
-    fn decompresses_gzip_files() {
+    fn decompresses_every_part_of_a_gzip_file() {
         let dir = TempDir::new().unwrap();
         let source_path = dir.path().join("test.fa.gz");
-        let data = b"ACGT\n";
-        {
-            let file = File::create(&source_path).unwrap();
-            let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-            encoder.write_all(data).unwrap();
+        let parts = [">chr1\nACGT\n", ">chr2\n", "GGCC\nTT\n"];
+        let mut file = File::create(&source_path).unwrap();
+        for part in parts {
+            let mut encoder =
+                flate2::write::GzEncoder::new(&mut file, flate2::Compression::default());
+            encoder.write_all(part.as_bytes()).unwrap();
             encoder.finish().unwrap();
         }
 
         let decompressed = prepare_downloaded_file(dir.path(), &source_path).unwrap();
-        let contents = fs::read_to_string(decompressed).unwrap();
-        assert_eq!(contents, "ACGT\n");
+        assert_eq!(fs::read_to_string(decompressed).unwrap(), parts.concat());
     }
 
     #[test]
-    fn extracts_zip_archives() {
+    fn extracts_the_fasta_from_a_zip_archive() {
         let dir = TempDir::new().unwrap();
         let zip_path = dir.path().join("archive.zip");
-        {
-            let file = File::create(&zip_path).unwrap();
-            let mut zip = ZipWriter::new(file);
+        let mut zip = ZipWriter::new(File::create(&zip_path).unwrap());
+        for (name, contents) in [
+            ("genome/readme.txt", "about\n"),
+            ("genome/test.fa", ">chr1\nACGT\n"),
+        ] {
             let options = zip::write::FileOptions::<()>::default();
-            zip.start_file("test.fa", options).unwrap();
-            zip.write_all(b">chr1\nACGT\n").unwrap();
-            zip.finish().unwrap();
+            zip.start_file(name, options).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
         }
+        zip.finish().unwrap();
 
         let extracted = prepare_downloaded_file(dir.path(), &zip_path).unwrap();
-        let contents = fs::read_to_string(extracted).unwrap();
-        assert!(contents.contains("ACGT"));
+        assert_eq!(extracted, dir.path().join("test.fa"));
+        assert_eq!(fs::read_to_string(extracted).unwrap(), ">chr1\nACGT\n");
     }
 
     #[test]
