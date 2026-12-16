@@ -3,6 +3,7 @@ name: Rules check
 on:
   push:
     branches: ["swarm/deslop-rules-check"]
+    paths: ["rules_check.py", "build.rs"]
 
 permissions:
   contents: read
