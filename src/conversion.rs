@@ -874,10 +874,20 @@ impl ProcessingContext<'_> {
     }
 }
 
-/// Apply standardize + panel harmonization + normalize to a single record.
-/// Returns Some(RecordBuf) if the record should be emitted, or None if filtered.
+/// Whether the output leaves out this record, which names no ALT.
+///
+/// An array source drops these itself, except when its records are lifted: only
+/// the target reference tells which of them are homozygous reference.
+fn is_unwanted(record: &RecordBuf, ctx: &ProcessingContext) -> bool {
+    !ctx.config.include_reference_sites
+        && (ctx.config.input_format.is_dtc_like()
+            || matches!(ctx.config.output_format, OutputFormat::Plink))
+        && record.alternate_bases().as_ref().is_empty()
+}
+
+/// Everything that happens to a record before the panel sees it. None if it is dropped.
 /// Updates `summary` counters for skips and standardization failures.
-fn transform_record(
+fn prepare_record(
     mut record: RecordBuf,
     ctx: &ProcessingContext,
     summary: &mut crate::ConversionSummary,
@@ -908,7 +918,7 @@ fn transform_record(
         )?;
     }
 
-    let mut final_record = if ctx.config.standardize {
+    let record = if ctx.config.standardize {
         match standardize_record(
             &record,
             // Guaranteed Some: process_records bails up front when
@@ -931,32 +941,37 @@ fn transform_record(
         record
     };
 
-    // An array source drops these itself, except when its records are lifted: only
-    // the target reference tells which of them are homozygous reference.
-    let is_unwanted = |record: &RecordBuf| {
-        !ctx.config.include_reference_sites
-            && (ctx.config.input_format.is_dtc_like()
-                || matches!(ctx.config.output_format, OutputFormat::Plink))
-            && record.alternate_bases().as_ref().is_empty()
-    };
     // The panel has to see every record of a complete call set: a site it isn't told
     // about counts as homozygous reference, also when its genotype is missing.
-    if !ctx.input_qc.absent_hom_ref && is_unwanted(&final_record) {
+    if !ctx.input_qc.absent_hom_ref && is_unwanted(&record, ctx) {
         summary.skipped_reference_sites += 1;
         return None;
     }
+    Some(record)
+}
 
-    if let Some(panel_cell) = ctx.panel {
-        let mut panel = panel_cell.lock();
-        final_record = crate::panel_apply::apply_panel(
-            final_record,
-            &mut panel,
-            ctx.header,
-            &ctx.input_qc,
-            ctx.config.output_dir.is_some(),
-        );
-    }
-    if is_unwanted(&final_record) {
+/// Put the prepared records of one position on the panel's alleles.
+fn place_on_panel(records: Vec<RecordBuf>, ctx: &ProcessingContext) -> Vec<RecordBuf> {
+    let Some(panel) = ctx.panel else {
+        return records;
+    };
+    let mut panel = panel.lock();
+    let is_padded = ctx.config.output_dir.is_some();
+    crate::panel_apply::join_split_lines(records, ctx.header)
+        .into_iter()
+        .flat_map(|record| {
+            crate::panel_apply::apply_panel(record, &mut panel, ctx.header, &ctx.input_qc, is_padded)
+        })
+        .collect()
+}
+
+/// Normalize and count a record. None if the output leaves it out.
+fn finish_record(
+    mut final_record: RecordBuf,
+    ctx: &ProcessingContext,
+    summary: &mut crate::ConversionSummary,
+) -> Option<RecordBuf> {
+    if is_unwanted(&final_record, ctx) {
         summary.skipped_reference_sites += 1;
         return None;
     }
@@ -1004,7 +1019,7 @@ where
     // without one. This is a configuration invariant (liftover, for instance,
     // forces standardize=true and is expected to have loaded a target
     // reference). Fail fast with an actionable message here rather than letting
-    // `transform_record` panic once per record deep inside the hot loop.
+    // `prepare_record` panic once per record deep inside the hot loop.
     if ctx.config.standardize && ctx.reference.is_none() {
         bail!(
             "standardization is enabled but no reference genome is loaded; cannot \
@@ -1067,7 +1082,8 @@ where
                         let mut local_summary = crate::ConversionSummary::default();
                         let mut local_warned = std::collections::HashSet::new();
                         let out =
-                            transform_record(record, &ctx, &mut local_summary, &mut local_warned);
+                            prepare_record(record, &ctx, &mut local_summary, &mut local_warned)
+                                .and_then(|record| finish_record(record, &ctx, &mut local_summary));
                         (out, local_summary, local_warned)
                     })
                     .collect();
@@ -1089,24 +1105,37 @@ where
             }
         }
     } else {
-        while let Some(record) = source.next_variant(summary) {
-            let Some(final_record) = transform_record(
-                record.context(LOST_RECORDS)?,
-                &ctx,
-                summary,
-                &mut warned_unknown_chroms,
-            ) else {
-                continue;
-            };
-
-            if let Some(sorter) = sorter.as_mut() {
-                sorter
-                    .push(final_record)
-                    .context("failed to spill sorted records")?;
-            } else {
-                writer
-                    .write_variant(ctx.header, &final_record)
-                    .context("failed to write variant record")?;
+        // The panel sees all records of a position at once.
+        let mut position: Vec<RecordBuf> = Vec::new();
+        loop {
+            let next = source.next_variant(summary);
+            let is_end = next.is_none();
+            let next = next.transpose().context(LOST_RECORDS)?.and_then(|record| {
+                prepare_record(record, &ctx, summary, &mut warned_unknown_chroms)
+            });
+            let is_same = position.first().zip(next.as_ref()).is_some_and(|(first, next)| {
+                first.variant_start() == next.variant_start()
+                    && first.reference_sequence_name() == next.reference_sequence_name()
+            });
+            if is_end || (next.is_some() && !is_same) {
+                for record in place_on_panel(std::mem::take(&mut position), &ctx) {
+                    let Some(final_record) = finish_record(record, &ctx, summary) else {
+                        continue;
+                    };
+                    if let Some(sorter) = sorter.as_mut() {
+                        sorter
+                            .push(final_record)
+                            .context("failed to spill sorted records")?;
+                    } else {
+                        writer
+                            .write_variant(ctx.header, &final_record)
+                            .context("failed to write variant record")?;
+                    }
+                }
+            }
+            position.extend(next);
+            if is_end {
+                break;
             }
         }
     }

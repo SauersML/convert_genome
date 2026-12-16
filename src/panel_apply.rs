@@ -9,7 +9,9 @@
 //!   (strand fixed by alignment) and is measured from the input's own
 //!   non-palindromic heterozygotes otherwise. It decides whether an
 //!   unambiguous flip is complemented and how A/T and C/G homozygotes are
-//!   resolved (see [`crate::harmonize::resolve_snv`]). Absent: 0.
+//!   resolved (see [`crate::harmonize::resolve_snv`]). Absent: 0. A 0 that is
+//!   written there also means that an allele the panel lacks is a real one, and
+//!   no strand error: see [`apply_panel`].
 //! * `##pgsAbsentGenotypes=HomRef` — the input is a complete call set (a
 //!   high-coverage whole-genome VCF): a site it does not mention is homozygous
 //!   reference, except inside a no-call block (a gVCF-style record with END and
@@ -42,6 +44,8 @@ pub const STRAND_FLIP_PRIOR_KEY: &str = "pgsStrandFlipPrior";
 pub struct InputQcMeta {
     pub absent_hom_ref: bool,
     pub strand_prior: f64,
+    /// Whether the header says that the prior is 0.
+    pub strand_is_known: bool,
     /// Whether records with an END stand for whole stretches, which only reading them tells.
     pub has_blocks: bool,
 }
@@ -56,14 +60,14 @@ impl InputQcMeta {
         };
         let absent_hom_ref =
             value(ABSENT_GENOTYPES_KEY).is_some_and(|v| v.trim().eq_ignore_ascii_case("HomRef"));
-        let strand_prior = value(STRAND_FLIP_PRIOR_KEY)
+        let stated_prior = value(STRAND_FLIP_PRIOR_KEY)
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|p| p.is_finite() && *p >= 0.0)
-            .map(|p| p.min(1.0))
-            .unwrap_or(0.0);
+            .map(|p| p.min(1.0));
         Self {
             absent_hom_ref,
-            strand_prior,
+            strand_prior: stated_prior.unwrap_or(0.0),
+            strand_is_known: stated_prior == Some(0.0),
             has_blocks: false,
         }
     }
@@ -345,12 +349,168 @@ fn with_missing_gt(record: RecordBuf, gt: &Gt) -> RecordBuf {
     record
 }
 
+/// A change of one base that is written with its neighbours (`CAT` to `TAT`), on that base alone.
+fn without_padding(mut record: RecordBuf) -> RecordBuf {
+    let reference = record.reference_bases();
+    let [alt] = record.alternate_bases().as_ref() else {
+        return record;
+    };
+    if alt.len() != reference.len() || alt.len() < 2 {
+        return record;
+    }
+    let bases = reference.chars().zip(alt.chars()).enumerate();
+    let mut changes = bases.filter(|(_, (a, b))| !a.eq_ignore_ascii_case(b));
+    let (Some((offset, (from, to))), None) = (changes.next(), changes.next()) else {
+        return record;
+    };
+    let start = record.variant_start().and_then(|start| start.checked_add(offset));
+    *record.variant_start_mut() = start;
+    *record.reference_bases_mut() = from.to_string();
+    *record.alternate_bases_mut() = AlternateBases::from(vec![to.to_string()]);
+    record
+}
+
+/// Join the lines into which one SNV site was split by ALT, as `bcftools norm -m -any` does it.
+///
+/// `records` have one position. The panel has to see such lines together: alone, each would be
+/// placed on the panel's ALT, and the site be written twice with different genotypes.
+pub fn join_split_lines(records: Vec<RecordBuf>, header: &vcf::Header) -> Vec<RecordBuf> {
+    let mut rest: Vec<RecordBuf> = records.into_iter().map(without_padding).collect();
+    let is_snv = |record: &RecordBuf| {
+        let alts = record.alternate_bases().as_ref();
+        let has_bases = !alts.is_empty() && alts.iter().all(|alt| alt.len() == 1);
+        has_bases && record.reference_bases().len() == 1 && first_sample_gt(record).is_some()
+    };
+    let mut joined = Vec::with_capacity(rest.len());
+    while !rest.is_empty() {
+        let first = rest.remove(0);
+        let is_other_line = |other: &RecordBuf| {
+            let same_ref = first.reference_bases().eq_ignore_ascii_case(other.reference_bases());
+            let same_start = first.variant_start() == other.variant_start();
+            same_ref && same_start && is_snv(&first) && is_snv(other)
+        };
+        let (mut lines, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(is_other_line);
+        rest = others;
+        if lines.is_empty() {
+            joined.push(first);
+        } else {
+            lines.insert(0, first);
+            joined.push(join_lines(&lines, header));
+        }
+    }
+    joined
+}
+
+fn join_lines(lines: &[RecordBuf], header: &vcf::Header) -> RecordBuf {
+    let mut alts: Vec<String> = Vec::new();
+    let mut calls: Vec<LineCall> = Vec::new();
+    let mut separators = Vec::new();
+    for line in lines {
+        let mut own = Vec::new();
+        for alt in line.alternate_bases().as_ref() {
+            let alt = alt.to_ascii_uppercase();
+            let known = alts.iter().position(|name| *name == alt);
+            own.push(1 + known.unwrap_or(alts.len()));
+            if known.is_none() {
+                alts.push(alt);
+            }
+        }
+        if let Some(gt) = first_sample_gt(line) {
+            let named = |allele: usize| match allele {
+                0 => Some(0),
+                _ => own.get(allele - 1).copied(),
+            };
+            let alleles = gt.alleles.iter().map(|allele| allele.and_then(named)).collect();
+            separators.push(gt.separators);
+            calls.push(LineCall { own, alleles });
+        }
+    }
+    let is_phased = separators.iter().flatten().all(|separator| *separator == '|');
+    let copies = calls.first().map_or(0, |call| call.alleles.len());
+    let gt = Gt {
+        alleles: joined_alleles(&calls, is_phased).unwrap_or_else(|| vec![None; copies]),
+        separators: vec![if is_phased { '|' } else { '/' }; copies.saturating_sub(1)],
+    };
+
+    let first = &lines[0];
+    let mut record = rebuild(first, header, first.reference_bases(), &alts, gt.render());
+    let ids = lines.iter().flat_map(|line| line.ids().as_ref()).cloned();
+    record.ids_mut().extend(ids);
+    let filters = lines.iter().flat_map(|line| line.filters().as_ref()).cloned();
+    record.filters_mut().extend(filters);
+    if record.filters().as_ref().len() > 1 {
+        record.filters_mut().as_mut().shift_remove("PASS");
+    }
+    record
+}
+
+/// The call in one line of a split site, with the site's own allele numbers.
+struct LineCall {
+    /// The ALTs that the line names. It shows any other one as 0 or as missing.
+    own: Vec<usize>,
+    alleles: Vec<Option<usize>>,
+}
+
+/// The genotype that all lines of a site agree on, or `None` where they contradict each other.
+///
+/// Phased lines are read copy by copy. In unphased ones the order means nothing, and only the number
+/// of copies counts.
+fn joined_alleles(calls: &[LineCall], is_phased: bool) -> Option<Vec<Option<usize>>> {
+    let copies = calls.first()?.alleles.len();
+    if calls.iter().any(|call| call.alleles.len() != copies) {
+        return None;
+    }
+    if is_phased {
+        let on_copy = |copy: usize| {
+            let said = || calls.iter().map(move |call| (&call.own, call.alleles[copy]));
+            let Some(alt) = said().find_map(|(_, allele)| allele.filter(|index| *index > 0)) else {
+                let is_known = said().all(|(_, allele)| allele.is_some());
+                return Some(is_known.then_some(0));
+            };
+            let agrees = |(own, allele): (&Vec<usize>, Option<usize>)| {
+                allele == Some(alt) || (!own.contains(&alt) && allele.unwrap_or(0) == 0)
+            };
+            said().all(agrees).then_some(Some(alt))
+        };
+        return (0..copies).map(on_copy).collect();
+    }
+
+    let mut joined: Vec<Option<usize>> = Vec::new();
+    let count = |call: &LineCall, wanted: Option<usize>| {
+        call.alleles.iter().filter(|allele| **allele == wanted).count()
+    };
+    let last = calls.iter().flat_map(|call| &call.own).max()?;
+    for alt in 1..=*last {
+        let mut said = calls.iter().filter(|call| call.own.contains(&alt));
+        let of_alt = count(said.next()?, Some(alt));
+        if said.any(|call| count(call, Some(alt)) != of_alt) {
+            return None;
+        }
+        joined.extend(vec![Some(alt); of_alt]);
+    }
+    let left = copies.checked_sub(joined.len())?;
+    // A line shows the ALTs of the others as missing or as 0. What is missing beyond them is unknown.
+    let unknown = calls.iter().map(|call| {
+        let of_own = call.alleles.iter().flatten().filter(|index| **index > 0).count();
+        let of_others = joined.len() - of_own;
+        count(call, None).saturating_sub(of_others)
+    });
+    let unknown = unknown.max()?.min(left);
+    let mut alleles = vec![Some(0); left - unknown];
+    alleles.extend(joined);
+    alleles.extend(vec![None; unknown]);
+    Some(alleles)
+}
+
 /// Place one standardized record on the panel's alleles.
 ///
-/// Returns the record to emit. SNVs at panel positions are resolved per site
+/// Returns the records to emit. SNVs at panel positions are resolved per site
 /// (strand, palindromes, split records); a call that cannot be placed is
 /// emitted with a missing genotype, never on a guessed allele. Indels and
-/// sites the panel lacks pass through unchanged. `track_padding` records novel
+/// sites the panel lacks pass through unchanged. Where the input's strand is
+/// known, every panel record at the position gets the copies of its own ALTs,
+/// and any other allele counts as its REF, as in the panel's own split records.
+/// `track_padding` records novel
 /// alleles and sites for the padded-panel output; it is off in the pipeline,
 /// where registering every private variant cost O(n^2).
 pub fn apply_panel(
@@ -359,10 +519,10 @@ pub fn apply_panel(
     header: &vcf::Header,
     meta: &InputQcMeta,
     track_padding: bool,
-) -> RecordBuf {
+) -> Vec<RecordBuf> {
     let chrom = record.reference_sequence_name().to_string();
     let Some(pos) = record.variant_start().map(|p| usize::from(p) as u64) else {
-        return record;
+        return vec![record];
     };
     let record_ref = record.reference_bases().to_ascii_uppercase();
     let record_alts: Vec<String> = record
@@ -414,7 +574,7 @@ pub fn apply_panel(
             is_snv,
             called,
         );
-        return record;
+        return vec![record];
     }
 
     if !is_snv {
@@ -447,7 +607,7 @@ pub fn apply_panel(
             false,
             called,
         );
-        return record;
+        return vec![record];
     }
 
     let candidates: Vec<&PanelSite> = panel_records
@@ -455,7 +615,7 @@ pub fn apply_panel(
         .filter(|r| r.is_snv() && r.ref_allele.eq_ignore_ascii_case(&record_ref))
         .collect();
     let Some(gt) = gt else {
-        return record;
+        return vec![record];
     };
 
     if candidates.is_empty() {
@@ -466,7 +626,7 @@ pub fn apply_panel(
             if let Some(c) = claims(panel, meta, &chrom) {
                 c.snv_calls.insert(pos, None);
             }
-            return with_missing_gt(record, &gt);
+            return vec![with_missing_gt(record, &gt)];
         }
         panel.qc.absent_from_panel += 1;
         claim_unplaced(
@@ -479,12 +639,12 @@ pub fn apply_panel(
             true,
             called,
         );
-        return record;
+        return vec![record];
     }
 
     if partly_called.is_empty() {
         panel.qc.no_call += 1;
-        return missing_on_panel_alleles(
+        return vec![missing_on_panel_alleles(
             record,
             panel,
             header,
@@ -493,7 +653,7 @@ pub fn apply_panel(
             pos,
             &gt,
             &candidates,
-        );
+        )];
     }
 
     let mut union: Vec<String> = Vec::new();
@@ -526,8 +686,8 @@ pub fn apply_panel(
     panel.qc.count(class);
 
     let resolved: Vec<Option<String>> = match resolution {
-        Resolution::Missing => {
-            return missing_on_panel_alleles(
+        Resolution::Missing if !meta.strand_is_known => {
+            return vec![missing_on_panel_alleles(
                 record,
                 panel,
                 header,
@@ -536,9 +696,11 @@ pub fn apply_panel(
                 pos,
                 &gt,
                 &candidates,
-            );
+            )];
         }
-        Resolution::Keep => gt.alleles.iter().map(|a| a.and_then(allele_text)).collect(),
+        Resolution::Keep | Resolution::Missing => {
+            gt.alleles.iter().map(|a| a.and_then(allele_text)).collect()
+        }
         Resolution::Complement => gt
             .alleles
             .iter()
@@ -552,7 +714,9 @@ pub fn apply_panel(
             non_ref.push(allele);
         }
     }
-    let chosen = if non_ref.is_empty() {
+    let chosen = if meta.strand_is_known {
+        candidates.first().copied()
+    } else if non_ref.is_empty() {
         // A homozygous-reference call: place it on the most common panel ALT,
         // the one an array probe at this position was most likely designed for.
         candidates.iter().copied().max_by(|a, b| {
@@ -574,7 +738,7 @@ pub fn apply_panel(
         // Two non-reference alleles that live on different split records: no
         // single panel record can carry the genotype.
         panel.qc.split_record_het += 1;
-        return missing_on_panel_alleles(
+        return vec![missing_on_panel_alleles(
             record,
             panel,
             header,
@@ -583,40 +747,38 @@ pub fn apply_panel(
             pos,
             &gt,
             &candidates,
-        );
+        )];
     };
 
-    let site_ref = site.ref_allele.to_ascii_uppercase();
-    let site_alts: Vec<String> = site
-        .alt_alleles
-        .iter()
-        .map(|a| a.to_ascii_uppercase())
-        .collect();
-    let new_gt = Gt {
-        alleles: resolved
-            .iter()
-            .map(|a| {
-                a.as_ref().map(|allele| {
-                    if *allele == site_ref {
-                        0
-                    } else {
-                        site_alts
-                            .iter()
-                            .position(|x| x == allele)
-                            .map_or(0, |i| i + 1)
-                    }
-                })
-            })
-            .collect(),
-        separators: gt.separators.clone(),
+    let sites = if meta.strand_is_known {
+        candidates
+    } else {
+        vec![site]
     };
-    let emitted = emitted_key(pos, &site_ref, &site_alts);
-    let called_after: Option<Vec<String>> = resolved.iter().cloned().collect();
     if let Some(c) = claims(panel, meta, &chrom) {
-        c.emitted.insert(emitted);
-        c.snv_calls.insert(pos, called_after);
+        c.snv_calls.insert(pos, resolved.iter().cloned().collect());
     }
-    rebuild(&record, header, &site_ref, &site_alts, new_gt.render())
+    let on_site = |site: &PanelSite| {
+        let site_ref = site.ref_allele.to_ascii_uppercase();
+        let site_alts: Vec<String> = site
+            .alt_alleles
+            .iter()
+            .map(|a| a.to_ascii_uppercase())
+            .collect();
+        let index = |allele: &String| {
+            let found = site_alts.iter().position(|alt| alt == allele);
+            found.map_or(0, |i| i + 1)
+        };
+        let new_gt = Gt {
+            alleles: resolved.iter().map(|a| a.as_ref().map(index)).collect(),
+            separators: gt.separators.clone(),
+        };
+        if let Some(c) = claims(panel, meta, &chrom) {
+            c.emitted.insert(emitted_key(pos, &site_ref, &site_alts));
+        }
+        rebuild(&record, header, &site_ref, &site_alts, new_gt.render())
+    };
+    sites.into_iter().map(on_site).collect()
 }
 
 /// Emit a genotype that could not be placed as missing, on the first panel
@@ -827,6 +989,57 @@ mod tests {
         assert_eq!(parse_gt_str("1").unwrap().render(), "1");
         assert_eq!(parse_gt_str("./1").unwrap().alleles, vec![None, Some(1)]);
         assert!(parse_gt_str("A/G").is_none());
+    }
+
+    #[test]
+    fn split_lines_say_together_what_the_site_said() {
+        let header = vcf::Header::default();
+        let line = |alt: &str, gt: &str| {
+            RecordBuf::builder()
+                .set_reference_sequence_name("1")
+                .set_variant_start(Position::MIN)
+                .set_reference_bases("G")
+                .set_alternate_bases(AlternateBases::from(vec![alt.to_string()]))
+                .set_samples(Samples::new(
+                    std::iter::once("GT".to_string()).collect(),
+                    vec![vec![Some(Value::String(gt.to_string()))]],
+                ))
+                .build()
+        };
+        for (a, c, expected) in [
+            // As bcftools writes them, with 0 or with a missing copy for the other ALT.
+            ("0/1", "0/0", "0/1"),
+            ("0/0", "0/1", "0/2"),
+            ("1/0", "0/1", "1/2"),
+            ("1/.", "./1", "1/2"),
+            ("1/1", "0/0", "1/1"),
+            ("0/0", "0/0", "0/0"),
+            ("0/1", "0/.", "0/1"),
+            // Without phase the order means nothing.
+            ("0/1", "0/1", "1/2"),
+            ("0|1", "0|1", ".|."),
+            ("0|1", "1|0", "2|1"),
+            ("0|1", "0|.", "0|1"),
+            ("1", "0", "1"),
+            // What no line explains stays missing, and so does a contradiction.
+            ("./1", "0/0", "1/."),
+            ("./.", "0/1", "2/."),
+            ("./.", "./.", "./."),
+            ("1/1", "0/1", "./."),
+            ("1", "0/1", "."),
+        ] {
+            let joined = join_split_lines(vec![line("A", a), line("C", c)], &header);
+            assert_eq!(joined.len(), 1, "{a} {c}");
+            assert_eq!(joined[0].alternate_bases().as_ref(), ["A", "C"]);
+            let gt = first_sample_gt(&joined[0]).unwrap().render();
+            assert_eq!(gt, expected, "{a} {c}");
+        }
+        // The same variant twice is no split site, but has to be written once all the same.
+        for (first, second, expected) in [("0/1", "0/1", "0/1"), ("0/1", "1/1", "./.")] {
+            let joined = join_split_lines(vec![line("A", first), line("A", second)], &header);
+            assert_eq!(joined.len(), 1);
+            assert_eq!(first_sample_gt(&joined[0]).unwrap().render(), expected);
+        }
     }
 
     #[test]

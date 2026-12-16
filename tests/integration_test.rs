@@ -767,6 +767,52 @@ fn a_true_a_c_het_at_a_split_a_c_a_g_panel_site_stays_a_c() -> Result<()> {
     Ok(())
 }
 
+/// The panel's records at one position each count the copies of their own ALT, once.
+#[test]
+fn a_known_strand_gives_every_panel_record_its_copies() -> Result<()> {
+    let temp = TempDir::new()?;
+    let site = |alts: &[&str]| -> String {
+        let row = |alt| format!("1\t1500\t.\tA\t{alt}\t.\tPASS\tAC=5;AN=100\tGT\t0/0\n");
+        alts.iter().map(row).collect()
+    };
+    let (g, both) = (site(&["G"]), site(&["G", "C"]));
+    let known = "##pgsStrandFlipPrior=0\n";
+    for (meta, panel, input, expected) in [
+        (known, &g, "A G 0/1;A C 0/0", "G 0/1"),
+        (known, &g, "A C 0/0;A G 0/1", "G 0/1"),
+        (known, &g, "A G 1/0;A C 0/1", "G 1/0"),
+        (known, &g, "A G,C 1/2", "G 1/0"),
+        (known, &g, "A C 1/1", "G 0/0"),
+        (known, &g, "A G ./1", "G ./1"),
+        (known, &g, "AAA GAA 0/1", "G 0/1"),
+        (known, &both, "A G 0/1;A C 0/0", "C 0/0;G 0/1"),
+        (known, &both, "A G,C 1/2", "C 0/1;G 1/0"),
+        (known, &both, "A . 0/0", "C 0/0;G 0/0"),
+        // Without that line an allele that the panel lacks may be a strand error.
+        ("", &g, "A G 0/1;A C 0/0", "G 0/1"),
+        ("", &g, "A G,C 1/2", "G ./."),
+        ("", &g, "A C 1/1", "G ./."),
+        ("", &both, "A G,C 1/2", "G ./."),
+    ] {
+        let body: String = input
+            .split(';')
+            .map(|line| {
+                let fields: Vec<_> = line.split(' ').collect();
+                let (reference, alt, gt) = (fields[0], fields[1], fields[2]);
+                format!("1\t1500\t.\t{reference}\t{alt}\t.\tPASS\t.\tGT\t{gt}\n")
+            })
+            .collect();
+        let vcf = write_sample_vcf(&temp, meta, &body)?;
+        convert_vcf_against_panel(&temp, vcf, write_panel(&temp, panel)?)?;
+        let rows = vcf_rows(temp.child("out_panel.vcf").path())?;
+        let mut written: Vec<_> = rows.iter().map(|row| format!("{} {}", row[4], row[9])).collect();
+        written.sort();
+        assert_eq!(written.join(";"), expected, "{meta}{input}");
+        assert!(rows.iter().all(|row| row[1] == "1500" && row[3] == "A"));
+    }
+    Ok(())
+}
+
 #[test]
 fn an_a_c_het_is_never_rescued_onto_the_only_panel_alt_g() -> Result<()> {
     let temp = TempDir::new()?;
