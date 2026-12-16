@@ -58,6 +58,10 @@ jobs:
           # manylinux container.
           before-script-linux: |
             yum install -y perl-IPC-Cmd perl-core || true
+      - name: Test the wheel
+        run: |
+          pip install pytest python/dist/*.whl
+          pytest python/tests
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-linux-${{ matrix.platform.target }}
