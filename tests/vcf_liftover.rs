@@ -436,7 +436,10 @@ fn a_complete_file_gets_records_where_the_reference_changed() -> Result<()> {
             .filter(|line| !line.starts_with('#'))
             .map(|line| line.split('\t').collect())
             .collect();
+        // The one record of the input is not written, and the counts say so.
         assert_eq!(summary.changed_reference_records, rows.len());
+        assert_eq!((summary.total_records, summary.emitted_records), (1, 0));
+        assert_eq!((summary.variant_records, summary.reference_records), (0, 0));
         let found = rows.iter().find(|row| row[1] == "169549811");
         let found = found.map(|row| format!("{}>{} {} {}", row[3], row[4], row[7], row[9]));
         assert_eq!(found.as_deref(), expected);

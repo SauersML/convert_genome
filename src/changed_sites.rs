@@ -262,8 +262,6 @@ mod tests {
             ));
         }
         lifted.sort();
-        let added = lifted.iter().filter(|(_, text)| text.ends_with("new"));
-        assert_eq!(summary.changed_reference_records, added.count());
         let texts = lifted.into_iter().map(|(at, text)| format!("{at} {text}"));
         texts.collect::<Vec<_>>().join("; ")
     }

@@ -597,7 +597,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
 
     if liftover_chain.is_some() && config.panel.is_some() && input_qc.covers_absent_sites() {
         return Err(anyhow!(
-            "The input does not name its homozygous reference sites one by one, so they cannot be lifted to {}, and the panel's sites would get wrong genotypes. Use a panel in the input's own build, and pass that build as --output-build.",
+            "The input does not name its homozygous reference sites one by one, so they cannot be lifted to {}, and the panel's sites would get wrong genotypes. Use a panel in the input's own build, and convert to that build.",
             config.assembly
         ));
     }
@@ -609,6 +609,16 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         .as_ref()
         .map_or(&config.assembly, |d| &d.detected_build);
     let mitochondrion_length = mitochondrion_length(input_header.as_ref(), source_build);
+    let has_chrm = |header: &vcf::Header| {
+        let mut names = header.contigs().keys();
+        names.any(|name| canonical_key(name) == "MT" && name.ends_with(['M', 'm']))
+    };
+    if mitochondrion_length.is_none() && input_header.as_ref().is_some_and(has_chrm) {
+        tracing::warn!(
+            "The input's header gives no length for chrM. In GRCh37 files that name stands for two sequences, of 16,569 and 16,571 bases, with different positions. Mitochondrial calls are taken as if on {}.",
+            if is_lifted { "the longer one" } else { "the reference's" }
+        );
+    }
 
     if let Some(chain) = liftover_chain {
         tracing::info!("Applying liftover adapter...");
@@ -956,7 +966,11 @@ fn transform_record(
     for filter in failed {
         *summary.failed_filters.entry(filter.clone()).or_default() += 1;
     }
-    summary.record_emission(!final_record.alternate_bases().as_ref().is_empty());
+    if ctx.is_lifted && final_record.info().get(REFCHANGED_KEY).is_some() {
+        summary.changed_reference_records += 1;
+    } else {
+        summary.record_emission(!final_record.alternate_bases().as_ref().is_empty());
+    }
     Some(final_record)
 }
 

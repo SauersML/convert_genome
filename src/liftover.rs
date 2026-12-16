@@ -9,7 +9,7 @@ use noodles::vcf::variant::record_buf::RecordBuf;
 use rust_lapper::{Interval, Lapper};
 use url::Url;
 
-use crate::changed_sites::ChangedSites;
+use crate::changed_sites::{ChangedSites, REFCHANGED_KEY};
 use crate::input::VariantSource;
 use crate::panel_apply::is_unnamed;
 use crate::reference::{RCRS_LENGTH, ReferenceError, ReferenceGenome, canonical_key};
@@ -886,16 +886,17 @@ impl<S: VariantSource> VariantSource for LiftoverAdapter<S> {
         summary: &mut crate::ConversionSummary,
     ) -> Option<io::Result<RecordBuf>> {
         loop {
-            let record = match self.source.next_variant(summary) {
+            let mut record = match self.source.next_variant(summary) {
                 Some(Ok(record)) => record,
                 Some(Err(e)) => return Some(Err(e)),
                 None => {
                     let changed_sites = self.changed_sites.as_mut()?;
-                    let record = changed_sites.next_record(&self.chain, &self.target_reference)?;
-                    summary.changed_reference_records += 1;
-                    return Some(Ok(record));
+                    let record = changed_sites.next_record(&self.chain, &self.target_reference);
+                    return record.map(Ok);
                 }
             };
+            // An earlier lifting added it. Now the input has it.
+            record.info_mut().as_mut().shift_remove(REFCHANGED_KEY);
             let chrom = record.reference_sequence_name().to_string();
             let start = record.variant_start().map(usize::from);
             let is_one_base = record.reference_bases().len() == 1;

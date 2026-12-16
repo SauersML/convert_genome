@@ -168,5 +168,6 @@ This function executes the pipeline:
 The return object provides precise metrics on the run, useful for quality control or integration testing:
 *   `total_records` vs `emitted_records`.
 *   `liftover_unmapped`: Count of variants lost due to missing chain mappings.
+*   `changed_reference_records`: Count of records marked `REFCHANGED`, which liftover added. The counts of emitted records leave them out.
 *   `invalid_genotypes`: Count of malformed input lines.
 *   `reference_failures`: Count of sites where reference lookup failed.
