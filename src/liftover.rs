@@ -8,13 +8,11 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use noodles::vcf::variant::record_buf::RecordBuf;
 use rust_lapper::{Interval, Lapper};
-use url::Url;
 
 use crate::harmonize::complement;
 use crate::input::VariantSource;
 use crate::reference::{RCRS_LENGTH, ReferenceError, ReferenceGenome, canonical_key};
-use crate::remote::fetch_remote_resource;
-use crate::source_ref::{canonical_build, write_atomically};
+use crate::source_ref::{cache_download, canonical_build};
 use crate::vcf_utils::remap_sample_genotypes;
 
 /// Represents the strand of a genomic region.
@@ -233,19 +231,9 @@ impl ChainRegistry {
         };
 
         let cache_path = self.cache_dir.join(filename);
-        if !cache_path.exists() {
-            let url = Url::parse(&format!(
-                "https://hgdownload.soe.ucsc.edu/goldenPath/{from}/liftOver/{filename}.gz"
-            ))?;
-            tracing::info!("Chain file not found locally. Downloading from {}", url);
-            // The fetched copy is already decompressed.
-            let resource = fetch_remote_resource(&url)?;
-            let mut downloaded = File::open(resource.local_path())?;
-            write_atomically(&cache_path, |file| {
-                io::copy(&mut downloaded, file)?;
-                Ok(())
-            })?;
-        }
+        let url =
+            format!("https://hgdownload.soe.ucsc.edu/goldenPath/{from}/liftOver/{filename}.gz");
+        cache_download(&url, &cache_path)?;
 
         tracing::info!("Loading chain file: {}", cache_path.display());
         ChainMap::load(&cache_path)

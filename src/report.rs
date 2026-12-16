@@ -105,14 +105,17 @@ pub struct BuildDetection {
 
 impl RunReport {
     /// Write the report as JSON to a file alongside the output.
-    /// For output.vcf, writes output_report.json
+    /// For output.vcf and for output.bed, writes output_report.json
     pub fn write(&self, output_path: &Path) -> std::io::Result<()> {
-        let stem = output_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let report_name = format!("{}_report.json", stem);
-        let report_path = output_path.with_file_name(report_name);
+        let plink_prefix = crate::plink::prefix(output_path);
+        let stem = if self.output.format == "plink" {
+            plink_prefix.file_name()
+        } else {
+            output_path.file_stem()
+        }
+        .unwrap_or_default()
+        .to_string_lossy();
+        let report_path = output_path.with_file_name(format!("{stem}_report.json"));
 
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
 

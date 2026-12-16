@@ -105,17 +105,11 @@ pub struct ConversionConfig {
     pub panel: Option<PathBuf>,
     /// Build of the input (e.g. "GRCh37", "GRCh38"), used as given. `None` detects it.
     pub input_build: Option<String>,
-    /// Clinical-safety floor: if the conversion emits fewer than this many
-    /// variant records, [`convert_dtc_file`] returns an `Err` instead of a
-    /// silent near-empty result. See the `DEFAULT_MIN_EMITTED_VARIANTS` const.
+    /// With fewer variant records than this, [`convert_dtc_file`] returns an error.
     pub min_emitted_variants: usize,
-    /// Clinical-safety floor: minimum auto-detected build confidence (0..=1)
-    /// required to proceed without an explicit `--input-build`. See the
-    /// default const of the same name for the rationale.
+    /// The confidence, from 0 to 1, that a detected build needs.
     pub min_build_confidence: f64,
-    /// Clinical-safety ceiling: maximum fraction of input lines that may fail
-    /// to parse before the conversion is rejected. See the default const of
-    /// the same name for the rationale.
+    /// The share of input lines that may be unreadable.
     pub max_parse_error_ratio: f64,
 }
 
@@ -748,26 +742,12 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
     Ok(summary)
 }
 
-/// Fail loud (return `Err`, i.e. nonzero exit) when a conversion produced output
-/// that should not be trusted by a downstream clinical scorer.
-///
-/// Without these gates a malformed, empty, or wrong-build input exits `0` with
-/// an empty / sparse / mis-parsed result, so garbage can silently flow into
-/// clinical scoring with no error signal. Each gate is tunable via a CLI flag
-/// (never an env var, per repo convention) and has a defensible default.
-///
-/// The gates fire in order of how diagnostic they are:
-/// 1. **Parse-error ratio** — most of the input could not be parsed, so the
-///    file is almost certainly the wrong format (binary data, a non-genome CSV
-///    read as DTC, etc.).
-/// 2. **Minimum emitted variants** — a real genome/array yields tens of
-///    thousands of variant sites; a handful (or zero) means empty/malformed
-///    input or a mis-detected format.
+/// Refuse output that a scorer should not trust: most lines could not be read, so the input is
+/// probably in another format, or far fewer variants came out than a genome or an array holds.
 fn enforce_clinical_safety_gates(
     config: &ConversionConfig,
     summary: &ConversionSummary,
 ) -> Result<()> {
-    // Gate 1: parse-error ratio.
     let considered = summary.total_records + summary.parse_errors;
     if considered > 0 {
         let parse_error_ratio = summary.parse_errors as f64 / considered as f64;
@@ -785,7 +765,6 @@ fn enforce_clinical_safety_gates(
         }
     }
 
-    // Gate 2: minimum emitted variant records.
     if summary.variant_records < config.min_emitted_variants {
         return Err(anyhow!(
             "emitted {} variant records, below the minimum of {} — input appears \

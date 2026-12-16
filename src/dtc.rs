@@ -202,23 +202,17 @@ pub enum ParseErrorKind {
     #[error("invalid position: {0}")]
     InvalidPosition(ParseIntError),
     #[error(
-        "invalid variant ID {0:?}: must not contain whitespace or ';' (forbidden in the VCF ID field)"
+        "invalid variant ID {0:?}: must not contain whitespace (forbidden in the VCF ID field)"
     )]
     InvalidId(String),
 }
 
-/// Returns true if `id` is usable as a VCF ID field value.
+/// Whether `id` can stand in the ID field of a VCF, which is a list of IDs joined by `;`.
 ///
-/// Per the VCF spec (§1.6.1.3 "Fixed fields: ID"), the ID field must not
-/// contain whitespace or semicolons. noodles enforces this at serialization
-/// time and, when violated, fails deep in the external-sort spill writer with
-/// a bare "invalid ID" error that does not name the offending line. We mirror
-/// the check here so a malformed ID is rejected cleanly at parse time and the
-/// offending record is skipped with a counted warning, consistent with the
-/// other field-level parse errors. Shared with the GenomeStudio parser, which
-/// validates SNP names the same way.
+/// noodles fails at whitespace only when a record is written, without naming the line, so the
+/// parsers of all array formats check it.
 pub(crate) fn is_valid_vcf_id(id: &str) -> bool {
-    id.chars().all(|c| !c.is_whitespace() && c != ';')
+    !id.contains(char::is_whitespace)
 }
 
 /// Warn when a comment names an older build than GRCh38. True when it did.
@@ -476,20 +470,6 @@ mod tests {
         let line = "rs123\t1\t100\tA\tG";
         let record = parse_record(line).unwrap();
         assert_eq!(record.genotype, "A/G");
-    }
-
-    #[test]
-    fn rejects_id_with_semicolon() {
-        // An ID carrying a ';' is forbidden in the VCF ID field. Previously
-        // this survived parsing and crashed the whole conversion deep in the
-        // external-sort spill writer with a bare "invalid ID". It must now be
-        // rejected cleanly at parse time so the record is skipped with a
-        // counted warning (like the other field-level parse errors).
-        let err = parse_record("rs1;weird\t1\t100\tAA").unwrap_err();
-        match &err {
-            ParseErrorKind::InvalidId(id) => assert_eq!(id, "rs1;weird"),
-            other => panic!("expected InvalidId, got {other:?}"),
-        }
     }
 
     #[test]
