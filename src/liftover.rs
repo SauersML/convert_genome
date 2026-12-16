@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,8 +10,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use noodles::vcf::variant::record_buf::RecordBuf;
 use rust_lapper::{Interval, Lapper};
 
+use crate::changed_sites::{ChangedSites, REFCHANGED_KEY};
 use crate::harmonize::complement;
 use crate::input::VariantSource;
+use crate::panel_apply::is_unnamed;
 use crate::reference::{RCRS_LENGTH, ReferenceError, ReferenceGenome, canonical_key};
 use crate::source_ref::{cache_download, canonical_build};
 use crate::vcf_utils::remap_sample_genotypes;
@@ -69,6 +72,36 @@ struct ChainBlock {
     dest_strand: Strand,
     /// Length of the destination contig.
     dest_size: u64,
+}
+
+/// A block's place on the forward strand of the destination.
+fn landing(block: &Interval<u64, ChainBlock>) -> Range<u64> {
+    let start = block.val.dest_start;
+    let end = start + (block.stop - block.start);
+    match block.val.dest_strand {
+        Strand::Forward => start..end,
+        Strand::Reverse => block.val.dest_size - end..block.val.dest_size - start,
+    }
+}
+
+/// A base that the two genomes read differently.
+#[derive(Debug, Clone)]
+pub(crate) struct ChangedBase {
+    /// 0-based, in the source.
+    pub(crate) position: u64,
+    /// The contig in the target.
+    pub(crate) contig: Arc<str>,
+    /// 0-based, in the target.
+    pub(crate) lifted: u64,
+    /// The source's base, on the target's forward strand.
+    pub(crate) old: u8,
+    pub(crate) new: u8,
+}
+
+fn is_chromosome(name: &str) -> bool {
+    let key = canonical_key(name);
+    matches!(key.as_ref(), "X" | "Y" | "MT")
+        || key.parse().is_ok_and(|number: u8| (1..=22).contains(&number))
 }
 
 /// A map of genomic intervals from Source to Destination.
@@ -196,6 +229,84 @@ impl ChainMap {
         Ok((block.dest_chrom.to_string(), dest_pos, block.dest_strand))
     }
 
+    /// The bases of a chromosome that the target genome reads differently, in order.
+    ///
+    /// Without those that share their place in the target with another part of the source.
+    pub(crate) fn changed_bases(
+        &self,
+        chrom: &str,
+        source: &ReferenceGenome,
+        target: &ReferenceGenome,
+    ) -> Result<Vec<ChangedBase>, ReferenceError> {
+        const STEP: u64 = 1 << 20;
+        let (true, Some(blocks)) = (is_chromosome(chrom), self.blocks(chrom)) else {
+            return Ok(Vec::new());
+        };
+        let mut taken: HashMap<&str, Vec<Interval<u64, ()>>> = HashMap::new();
+        for (name, blocks) in &self.map {
+            // Each contig is here under two names, and one of them starts with `chr`.
+            if name.starts_with("chr") && is_chromosome(name) {
+                for block in blocks.iter() {
+                    let place = landing(block);
+                    taken.entry(&block.val.dest_chrom).or_default().push(Interval {
+                        start: place.start,
+                        stop: place.end,
+                        val: (),
+                    });
+                }
+            }
+        }
+        let taken: HashMap<&str, Lapper<u64, ()>> = taken
+            .into_iter()
+            .map(|(contig, places)| (contig, Lapper::new(places)))
+            .collect();
+
+        let mut changed = Vec::new();
+        for block in blocks.iter() {
+            let contig = &block.val.dest_chrom;
+            if !is_chromosome(contig) || target.contig(contig).is_none() {
+                continue;
+            }
+            let place = landing(block);
+            let is_reverse = block.val.dest_strand == Strand::Reverse;
+            for start in (block.start..block.stop).step_by(STEP as usize) {
+                let len = STEP.min(block.stop - start);
+                let offset = start - block.start;
+                let mut old = source.bases(chrom, start, len)?;
+                let first = if is_reverse {
+                    old.reverse();
+                    for base in &mut old {
+                        *base = complement(char::from(*base)) as u8;
+                    }
+                    place.end - offset - len
+                } else {
+                    place.start + offset
+                };
+                let new = target.bases(contig, first, len)?;
+                for (at, (old, new)) in (0..len).zip(old.into_iter().zip(new)) {
+                    if old == new || !b"ACGT".contains(&old) || !b"ACGT".contains(&new) {
+                        continue;
+                    }
+                    let lifted = first + at;
+                    let position = start + if is_reverse { len - 1 - at } else { at };
+                    let best = self.lift(chrom, position);
+                    let is_best = best.is_ok_and(|(to, at, _)| to == **contig && at == lifted);
+                    if is_best && taken[&**contig].find(lifted, lifted + 1).count() == 1 {
+                        changed.push(ChangedBase {
+                            position,
+                            contig: Arc::clone(contig),
+                            lifted,
+                            old,
+                            new,
+                        });
+                    }
+                }
+            }
+        }
+        changed.sort_unstable_by_key(|base| base.position);
+        Ok(changed)
+    }
+
     /// Chain blocks of a source contig, under any of its names.
     fn blocks(&self, chrom: &str) -> Option<&Lapper<u64, ChainBlock>> {
         let named = self.map.get(chrom);
@@ -249,6 +360,7 @@ pub struct LiftoverAdapter<S> {
     /// Whether mitochondrial positions are on the revised Cambridge sequence whatever the input
     /// calls the contig, as arrays report them.
     mitochondrion_is_rcrs: bool,
+    changed_sites: Option<ChangedSites>,
 }
 
 impl<S> LiftoverAdapter<S> {
@@ -263,7 +375,14 @@ impl<S> LiftoverAdapter<S> {
             chain,
             target_reference,
             mitochondrion_is_rcrs,
+            changed_sites: None,
         }
+    }
+
+    /// Also give records for the sites in `changed_sites` that the input leaves out.
+    pub fn with_changed_sites(mut self, changed_sites: ChangedSites) -> Self {
+        self.changed_sites = Some(changed_sites);
+        self
     }
 
     /// Whether a mitochondrial position needs no lifting.
@@ -318,42 +437,66 @@ impl<S> LiftoverAdapter<S> {
             .map(str::to_ascii_uppercase)
             .collect();
         let is_sequence = |a: &String| a.bytes().all(|b| b.is_ascii_uppercase() || b == b'*');
-        if !alleles.iter().all(|a| !a.is_empty() && is_sequence(a)) {
-            // Symbolic alleles and breakends name a second position, which is not lifted.
+        let is_block = crate::panel_apply::block_end(&record).is_some();
+        let has_place = |a: &String| is_unnamed(a) || (!a.is_empty() && is_sequence(a));
+        if is_block || !alleles.iter().all(has_place) {
+            // Blocks, symbolic alleles and breakends name a second position, which is not lifted.
             return Err(LiftoverError::Straddled);
         }
 
         // VCF positions are 1-based, chain positions 0-based.
         let start = record.variant_start().ok_or(LiftoverError::Unmapped)?;
-        let (contig, lifted, strand) = self.lift_span(
-            record.reference_sequence_name(),
-            usize::from(start) as u64 - 1,
-            alleles[0].len() as u64,
-        )?;
+        let source_contig = record.reference_sequence_name().to_string();
+        let source_start = usize::from(start) as u64 - 1;
+        let ref_len = alleles[0].len() as u64;
+        let (contig, lifted, strand) = self.lift_span(&source_contig, source_start, ref_len)?;
         let mut position = lifted + 1;
-        let contig = self
+        let target_contig = self
             .target_reference
             .resolve_contig_name(&contig)
             .ok_or(LiftoverError::ContigNotFound)?
             .to_string();
 
         if strand == Strand::Reverse {
-            for allele in &mut alleles {
+            for allele in alleles.iter_mut().filter(|a| !is_unnamed(a)) {
                 *allele = allele.chars().rev().map(complement).collect();
             }
         }
 
         if alleles[0] == "N" {
-            self.resolve_placeholder(&mut record, &mut alleles, &contig, position)?;
+            self.resolve_placeholder(&mut record, &mut alleles, &target_contig, position)?;
         } else {
-            self.match_reference(&mut record, &mut alleles, &contig, &mut position, strand)?;
+            self.match_reference(
+                &mut record,
+                &mut alleles,
+                &target_contig,
+                &mut position,
+                strand,
+            )?;
+            // Where the builds differ in length, the target may have the inserted bases already,
+            // or lack the deleted ones.
+            let named = alleles[1..].iter().filter(|a| !is_unnamed(a));
+            for alt in named.filter(|a| a.len() != alleles[0].len()) {
+                let (first, last) = self.indel_reach(&alleles[0], alt, &target_contig, position);
+                let mut lifts_to = |target: u64| {
+                    let source = match strand {
+                        Strand::Forward => (source_start + target).checked_sub(lifted),
+                        Strand::Reverse => (source_start + ref_len + lifted).checked_sub(target + 1),
+                    };
+                    let place = (contig.clone(), target, strand);
+                    source.is_some_and(|at| self.lift_span(&source_contig, at, 1) == Ok(place))
+                };
+                if first == 0 || !lifts_to(first - 1) || !lifts_to(last - 1) {
+                    return Err(LiftoverError::Straddled);
+                }
+            }
         }
 
         let start = usize::try_from(position)
             .ok()
             .and_then(noodles::core::Position::new)
             .ok_or(LiftoverError::Unmapped)?;
-        *record.reference_sequence_name_mut() = contig;
+        *record.reference_sequence_name_mut() = target_contig;
         *record.variant_start_mut() = Some(start);
         *record.reference_bases_mut() = alleles.remove(0);
         *record.alternate_bases_mut() = alleles.into();
@@ -398,7 +541,7 @@ impl<S> LiftoverAdapter<S> {
         position: &mut u64,
         strand: Strand,
     ) -> Result<(), LiftoverError> {
-        let is_snv = alleles.iter().all(|a| a.len() == 1);
+        let is_snv = alleles.iter().all(|a| a.len() == 1 || is_unnamed(a));
 
         if self.reads_as(contig, *position, &alleles[0])? {
             if strand == Strand::Reverse && !is_snv {
@@ -430,6 +573,48 @@ impl<S> LiftoverAdapter<S> {
         Ok(())
     }
 
+    /// The 1-based target positions right before and after an indel and all places in a repeat
+    /// where it would mean the same.
+    fn indel_reach(&self, reference: &str, alt: &str, contig: &str, position: u64) -> (u64, u64) {
+        let (reference, alt) = (reference.as_bytes(), alt.as_bytes());
+        let shorter = reference.len().min(alt.len());
+        let prefix = (0..shorter)
+            .take_while(|&i| reference[i] == alt[i])
+            .count();
+        let suffix = (1..=shorter - prefix)
+            .take_while(|&i| reference[reference.len() - i] == alt[alt.len() - i])
+            .count();
+        if prefix + suffix < shorter {
+            // More than an insertion or a deletion.
+            return (position, position + reference.len() as u64);
+        }
+        let longer = if reference.len() > alt.len() {
+            reference
+        } else {
+            alt
+        };
+        let moved = &longer[prefix..longer.len() - suffix];
+        let reads = |at: u64, base: u8| {
+            let known = self.target_reference.base(contig, at);
+            known.is_ok_and(|known| known == char::from(base))
+        };
+        let mut last = position + prefix as u64;
+        let mut first = last - 1;
+        for base in moved.iter().cycle() {
+            if !reads(last, *base) {
+                break;
+            }
+            last += 1;
+        }
+        for base in moved.iter().rev().cycle() {
+            if !reads(first, *base) {
+                break;
+            }
+            first -= 1;
+        }
+        (first, last)
+    }
+
     /// Whether the target reference reads `bases` from the 1-based `position`.
     fn reads_as(&self, contig: &str, position: u64, bases: &str) -> Result<bool, LiftoverError> {
         for (target_position, base) in (position..).zip(bases.chars()) {
@@ -453,8 +638,12 @@ impl<S> LiftoverAdapter<S> {
         if alleles.len() < 2 {
             return Ok(());
         }
-        // Neither has a leftmost place: an ALT equal to REF, and the overlapping-deletion allele.
-        if alleles[1..].iter().any(|a| *a == alleles[0] || a == "*") {
+        // None has a leftmost place: an ALT equal to REF, the overlapping-deletion allele, and a
+        // gVCF's unnamed one.
+        if alleles[1..]
+            .iter()
+            .any(|a| *a == alleles[0] || a == "*" || is_unnamed(a))
+        {
             return Err(LiftoverError::IncompatibleAlleles);
         }
         loop {
@@ -491,15 +680,36 @@ impl<S: VariantSource> VariantSource for LiftoverAdapter<S> {
         summary: &mut crate::ConversionSummary,
     ) -> Option<io::Result<RecordBuf>> {
         loop {
-            let record = match self.source.next_variant(summary)? {
-                Ok(record) => record,
-                Err(e) => return Some(Err(e)),
+            let mut record = match self.source.next_variant(summary) {
+                Some(Ok(record)) => record,
+                Some(Err(e)) => return Some(Err(e)),
+                None => {
+                    let changed_sites = self.changed_sites.as_mut()?;
+                    let record = changed_sites.next_record(&self.target_reference);
+                    return record.map(Ok);
+                }
             };
+            // An earlier lifting added it. Now the input has it.
+            record.info_mut().as_mut().shift_remove(REFCHANGED_KEY);
             let chrom = record.reference_sequence_name().to_string();
             let start = record.variant_start().map(usize::from);
+            let is_one_base = record.reference_bases().len() == 1;
+            if !self.is_shared_mitochondrion(&chrom)
+                && let Some(changed_sites) = &mut self.changed_sites
+                && let Err(e) = changed_sites.read(&record, &self.chain, &self.target_reference)
+            {
+                return Some(Err(io::Error::other(e)));
+            }
 
             let error = match self.lift_record(record) {
-                Ok(lifted) => return Some(Ok(lifted)),
+                Ok(lifted) => {
+                    if let (Some(changed_sites), Some(start)) = (&mut self.changed_sites, start)
+                        && is_one_base
+                    {
+                        changed_sites.lifted(&chrom, start as u64 - 1);
+                    }
+                    return Some(Ok(lifted));
+                }
                 Err(error) => error,
             };
             tracing::debug!(%chrom, ?start, ?error, "dropping a record that does not lift");
@@ -818,6 +1028,34 @@ mod tests {
             lift_to_chr1(INVERTED, 9, ("A", &["AG"]), "1/1").unwrap(),
             "chr1:11 A>AC 1/1"
         );
+    }
+
+    #[test]
+    fn an_indel_is_dropped_where_the_target_already_has_it() {
+        // The target reads ACGTTTGACC... The source has one T less or one more, and the chain puts
+        // the difference on either side of the run, where the record isn't.
+        for (chain, alleles) in [
+            ("19 + 0 19 chr1 20 + 0 20 1\n3 0 1\n16\n", ("G", "GT")),
+            ("19 + 0 19 chr1 20 + 0 20 1\n5 0 1\n14\n", ("G", "GT")),
+            ("21 + 0 21 chr1 20 + 0 20 1\n3 1 0\n17\n", ("GT", "G")),
+            ("21 + 0 21 chr1 20 + 0 20 1\n6 1 0\n14\n", ("GT", "G")),
+        ] {
+            let chain = format!("chain 1000 chr1 {chain}");
+            let (reference, alt) = alleles;
+            let summary = lift_to_chr1(&chain, 3, (reference, &[alt]), "1/1").unwrap_err();
+            assert_eq!(summary.liftover_straddled, 1, "{chain}");
+        }
+        // The same on an inverted segment: the source reads ...GGTCAACGT, one A less than the
+        // target's complement.
+        for blocks in ["14 0 1\n5", "16 0 1\n3"] {
+            let chain = format!("chain 1000 chr1 19 + 0 19 chr1 20 - 0 20 1\n{blocks}\n");
+            let summary = lift_to_chr1(&chain, 14, ("C", &["CA"]), "1/1").unwrap_err();
+            assert_eq!(summary.liftover_straddled, 1, "{blocks}");
+            assert_eq!(
+                lift_to_chr1(&chain, 9, ("A", &["AG"]), "1/1").unwrap(),
+                "chr1:11 A>AC 1/1"
+            );
+        }
     }
 
     #[test]

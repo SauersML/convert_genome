@@ -36,9 +36,9 @@ curl -fsSL https://raw.githubusercontent.com/SauersML/convert_genome/main/instal
 ### Input Parsing
 The tool automatically detects the input format. It supports:
 *   **DTC Formats**: 23andMe, AncestryDNA (5-column), MyHeritage (CSV), deCODEme (6-column with strand), and generic whitespace-delimited formats.
-*   **Standard Formats**: VCF and BCF inputs are also supported for normalization/liftover tasks.
+*   **Standard Formats**: VCF and BCF inputs are also supported for normalization/liftover tasks. A `0/0` with a depth (`DP`) of 0 is read as missing, unless the sample has a dosage (`DS`) or probabilities (`GP`): one person cut out of a joint call has these where only others had reads. A `0/0` whose `GP` is all 0 is missing too. The summary says how many there were. A record that cannot be read is skipped, but stops the run if the header says `##pgsAbsentGenotypes=HomRef`, because its site would count as homozygous reference.
 
-**Compression**: Inputs can be `.gz`, `.zip`, bgzipped, or some combination thereof.
+**Compression**: Inputs can be `.gz`, `.zip`, bgzipped, or some combination thereof. A compressed file that ends too early is refused, and so is a bgzipped one without the empty block that `bgzip` writes at its end.
 
 ### Genome Build Detection & Liftover
 The conversion pipeline uses a specific logic flow to ensure coordinates are correct:
@@ -51,8 +51,9 @@ The conversion pipeline uses a specific logic flow to ensure coordinates are cor
 4.  **Liftover Execution**:
     *   Required chain files (e.g., `hg19ToHg38.over.chain.gz`) are automatically downloaded from UCSC to a local cache.
     *   Coordinates are remapped. Records on inverted segments are reverse-complemented, and indels there are re-anchored and left-aligned.
-    *   Mitochondrial positions on the revised Cambridge sequence (`MT`, and every DTC export) are the same in both builds and pass through unchanged.
-    *   **Fail-Closed Behavior**: Variants that map to multiple locations (ambiguous), do not map at all, or "straddle" chain boundaries (split indels) are discarded to preserve data integrity. If no chain file can be loaded for the pair of builds, the run fails.
+    *   Mitochondrial positions on the revised Cambridge sequence (`MT`, and every DTC export) are the same in both builds and pass through unchanged. UCSC's hg19 calls an older sequence `chrM`, with other bases at the same positions. With `--standardize` or `--panel`, calls on the one are dropped if the reference has the other.
+    *   **Fail-Closed Behavior**: Variants that map to multiple locations (ambiguous), do not map at all, or "straddle" chain boundaries (split indels) are discarded, and so are indels where the two builds differ in length, because the new build may already have the inserted or deleted bases. This is done to preserve data integrity. If no chain file can be loaded for the pair of builds, the run fails.
+    *   **Changed Reference Bases**: At some sites the builds have different bases. A VCF that lists only differences has no record where the person has the old build's base twice, and without one the new build's base would be assumed. If the header says `##pgsAbsentGenotypes=HomRef`, and inside the reference blocks of a gVCF, such sites get a record with the genotype `1/1` and the INFO flag `REFCHANGED`, or `./.` where the input does not settle it. Without that header line nothing is added, because the tool cannot know whether the file is complete. If you cannot know either, add the line and drop these records later. Sequence that only the new build has stays without records. To compare the builds, the tool reads the whole reference of both, and downloads the old one the first time (about 900 MB for GRCh37).
 
 ### Sex Inference & Ploidy
 Unless explicitly overridden via flags, the tool infers sex to ensure correct VCF representation:
@@ -75,6 +76,8 @@ For preparing data for imputation (e.g., Beagle), strand ambiguity is a major is
 *   By providing a `--panel` (VCF/BCF), the tool checks if the input alleles match the panel's alleles.
 *   It attempts to align the input to the panel, flipping strands if necessary.
 *   It outputs a "padded" panel containing any novel alleles found in the user data, ensuring the reference panel and target VCF are perfectly compatible for imputation tools.
+*   The panel's sites inside a gVCF's blocks get the block's genotype: homozygous reference, or missing where it has no call, or where a depth or quality of 0 says that there was no data.
+*   A gVCF, or a file that declares itself complete, cannot be lifted and aligned to a panel in one run. It does not name its homozygous reference sites one by one, and the new build reads another base at some of them, so the run stops.
 
 ---
 
@@ -165,5 +168,6 @@ This function executes the pipeline:
 The return object provides precise metrics on the run, useful for quality control or integration testing:
 *   `total_records` vs `emitted_records`.
 *   `liftover_unmapped`: Count of variants lost due to missing chain mappings.
+*   `changed_reference_records`: Count of records marked `REFCHANGED`, which liftover added. The counts of emitted records leave them out.
 *   `invalid_genotypes`: Count of malformed input lines.
 *   `reference_failures`: Count of sites where reference lookup failed.

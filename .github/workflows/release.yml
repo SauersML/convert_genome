@@ -1,109 +1,23 @@
 name: Build and Release
 
-# Only by hand or on a tag: install.sh downloads whatever this released last.
+# A tag publishes. By hand, only with the box ticked: install.sh downloads whatever this
+# released last.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
-
-env:
-  CARGO_TERM_COLOR: always
-  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    inputs:
+      publish:
+        description: Publish the release. Otherwise everything runs up to that step.
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   build:
-    name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # MacOS ARM (Apple Silicon) - GH Actions uses M1
-          - os: macos-14
-            target: aarch64-apple-darwin
-            artifact_name: convert_genome
-            asset_name: convert_genome-macos-arm64
-            cpu: apple-m1
-
-          # MacOS Intel - use macos-15-intel which runs on Intel hardware
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            artifact_name: convert_genome
-            asset_name: convert_genome-macos-intel
-            cpu: x86-64-v3
-
-          # Linux x86_64 (ubuntu-22.04 for wider glibc compatibility)
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            artifact_name: convert_genome
-            asset_name: convert_genome-linux-x64
-            cpu: x86-64-v3
-
-          # Linux ARM64
-          - os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            artifact_name: convert_genome
-            asset_name: convert_genome-linux-arm64
-            cpu: neoverse-n1
-
-          # Windows x86_64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact_name: convert_genome.exe
-            asset_name: convert_genome-windows-x64
-            cpu: x86-64-v3
-
-          # Windows ARM64 (native ARM runner)
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            artifact_name: convert_genome.exe
-            asset_name: convert_genome-windows-arm64
-            cpu: cortex-a76
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
-      - name: Build
-        shell: bash
-        env:
-          RUSTFLAGS: "-C target-cpu=${{ matrix.cpu }}"
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Package (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          cp target/${{ matrix.target }}/release/${{ matrix.artifact_name }} ${{ matrix.asset_name }}
-          tar -czf ${{ matrix.asset_name }}.tar.gz ${{ matrix.asset_name }}
-
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Copy-Item target/${{ matrix.target }}/release/${{ matrix.artifact_name }} -Destination ${{ matrix.asset_name }}.exe
-          Compress-Archive -Path ${{ matrix.asset_name }}.exe -DestinationPath ${{ matrix.asset_name }}.zip
-
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.asset_name }}
-          path: |
-            ${{ matrix.asset_name }}.tar.gz
-            ${{ matrix.asset_name }}.zip
-          if-no-files-found: error
+    uses: ./.github/workflows/build.yml
 
   release:
     name: Create Release
@@ -119,8 +33,14 @@ jobs:
         with:
           path: artifacts
 
-      - name: Display structure of downloaded files
-        run: ls -R artifacts
+      - name: Compare the archives with the ones that install.sh asks for
+        run: |
+          (cd artifacts && sha256sum */*)
+          sed -nE 's/.* asset=([a-z]+-[a-z0-9]+).*/convert_genome-\1/p' install.sh |
+            sed -E '/windows/s/$/.zip/; /windows/!s/$/.tar.gz/' | sort > wanted
+          ls artifacts/* | grep '^convert_genome' | sort > built
+          [ "$(wc -l < wanted)" = 6 ]
+          diff wanted built
 
       - name: Generate release tag
         id: tag
@@ -130,9 +50,10 @@ jobs:
           else
             TAG="v$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')-$(date +'%Y%m%d-%H%M%S')"
           fi
-          echo "release_tag=$TAG" >> $GITHUB_OUTPUT
+          echo "release_tag=$TAG" | tee -a "$GITHUB_OUTPUT"
 
       - name: Create Release
+        if: github.event_name == 'push' || inputs.publish
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.release_tag }}

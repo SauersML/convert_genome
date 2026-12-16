@@ -2,11 +2,14 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use assert_fs::{TempDir, prelude::*};
+use convert_genome::cli::Sex;
 use convert_genome::conversion::ConversionConfig;
+use convert_genome::inference::detect_build_from_variant_file;
 use convert_genome::input::InputFormat;
 use convert_genome::liftover::ChainRegistry;
 use convert_genome::reference::ReferenceGenome;
-use convert_genome::{OutputFormat, convert_dtc_file};
+use convert_genome::source_ref::canonical_build;
+use convert_genome::{ConversionSummary, OutputFormat, convert_dtc_file};
 use serial_test::serial;
 
 fn ensure_reference_paths() -> Result<(PathBuf, PathBuf)> {
@@ -165,6 +168,31 @@ fn a_call_keeps_its_bases_where_the_builds_read_different_ones() -> Result<()> {
     Ok(())
 }
 
+/// A large cohort can have more than the sites that detection looks at on the first 177 kb of
+/// chromosome 1, which are the same in both builds.
+#[test]
+#[serial]
+fn the_shared_start_of_chromosome_1_does_not_use_up_the_sites_for_detection() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (hg19, hg38) = ensure_reference_paths()?;
+    let hg19 = ReferenceGenome::open(&hg19, None)?;
+    let hg38 = ReferenceGenome::open(&hg38, None)?;
+    let telling = find_positions_with_base_diff(&hg19, &hg38, None, "chr1", 20)?;
+    let positions: Vec<u64> = (20_001..170_001).step_by(100).chain(telling).collect();
+    let refs = positions
+        .iter()
+        .map(|position| Ok(hg19.base("chr1", *position)?.to_ascii_uppercase()))
+        .collect::<Result<Vec<_>>>()?;
+    let input = temp.child("input.vcf");
+    write_vcf(input.path(), "chr1", &positions, &refs)?;
+
+    let detection = detect_build_from_variant_file(input.path(), InputFormat::Vcf)?.unwrap();
+    assert_eq!((detection.sites, detection.hg19_matches.plus), (20, 20));
+    assert_eq!(detection.hg38_matches.plus, 0);
+    assert_eq!(canonical_build(&detection.detected_build), Some("GRCh37"));
+    Ok(())
+}
+
 #[test]
 #[serial]
 fn vcf_build_detection_triggers_liftover() -> Result<()> {
@@ -246,5 +274,185 @@ fn vcf_build_detection_skips_liftover_when_matching() -> Result<()> {
     assert_eq!(actual_chrom, chrom);
     assert_eq!(actual_pos, first_pos);
 
+    Ok(())
+}
+
+/// Convert `records`, with `meta` in their header, against a genome that reads A except for
+/// `other`: position, alleles and genotype of each row, and the summary.
+fn convert_against(
+    contig: (&str, usize),
+    other: Option<(usize, char)>,
+    meta: &str,
+    records: &str,
+    change: impl FnOnce(&mut ConversionConfig),
+) -> Result<(Vec<String>, ConversionSummary)> {
+    let temp = TempDir::new()?;
+    let (name, length) = contig;
+    let mut genome = "A".repeat(length);
+    if let Some((position, base)) = other {
+        genome.replace_range(position - 1..position, &base.to_string());
+    }
+    let reference = temp.child("ref.fa");
+    reference.write_str(&format!(">{name}\n{genome}\n"))?;
+    let input = temp.child("input.vcf");
+    let columns = "#CHROM POS ID REF ALT QUAL FILTER INFO FORMAT S1";
+    let text = format!("{columns}\n{records}\n").replace(' ', "\t");
+    input.write_str(&format!("##fileformat=VCFv4.2\n{meta}{text}"))?;
+
+    let output = temp.child("output.vcf").path().to_path_buf();
+    let mut config = base_config(
+        input.path().to_path_buf(),
+        reference.path().to_path_buf(),
+        output.clone(),
+    );
+    config.standardize = true;
+    config.sex = Some(Sex::Female);
+    change(&mut config);
+    let summary = convert_dtc_file(config)?;
+    let rows = std::fs::read_to_string(&output)?
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+        .map(|row| format!("{} {}>{} {}", row[1], row[3], row[4], row[9]))
+        .collect();
+    Ok((rows, summary))
+}
+
+/// UCSC's hg19 has an older mitochondrial sequence of 16,571 bases, with other bases at the same
+/// positions than the 16,569 that everyone else numbers on.
+#[test]
+fn a_mitochondrial_call_is_not_compared_with_the_other_sequence() -> Result<()> {
+    let (hg19, revised) = (("chrM", 16_571), ("MT", 16_569));
+    let old = "##contig=<ID=chrM,length=16571>\n";
+    let new = "##contig=<ID=chrM,length=16569>\n";
+    for (reference, meta, contig, kept) in [
+        (hg19, "", "MT", None),
+        (hg19, "##contig=<ID=MT,length=16569>\n", "MT", None),
+        (hg19, new, "chrM", None),
+        (hg19, old, "chrM", Some("8860 G>A 0/0")),
+        (revised, "", "MT", Some("8860 G>A 0/0")),
+        (revised, new, "chrM", Some("8860 G>A 0/0")),
+        (revised, old, "chrM", None),
+    ] {
+        let record = format!("{contig} 8860 . A G . PASS . GT 1/1");
+        let (rows, summary) =
+            convert_against(reference, Some((8860, 'G')), meta, &record, |config| {
+                config.assembly = "GRCh37".into();
+                config.input_build = Some("GRCh37".into());
+            })?;
+        assert_eq!(rows, Vec::from_iter(kept), "{reference:?} {meta}{record}");
+        assert_eq!(summary.reference_failures, usize::from(kept.is_none()));
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn grch38s_chrm_keeps_its_positions_without_a_contig_length() -> Result<()> {
+    let record = "chrM 1000 . A G . PASS . GT 1/1";
+    let (rows, _) = convert_against(("MT", 16_569), None, "", record, |config| {
+        config.assembly = "GRCh37".into();
+        config.input_build = Some("GRCh38".into());
+    })?;
+    assert_eq!(rows, ["1000 A>G 1/1"]);
+    Ok(())
+}
+
+/// A site that the input doesn't name was read as GRCh37's base, which can be another in GRCh38.
+#[test]
+#[serial]
+fn sites_that_a_lifted_input_does_not_name_are_never_filled_in() -> Result<()> {
+    let call = "1 1000000 . A G . PASS . GT 0/1";
+    let block = "1 1000100 . A . . . END=1000200 GT 0/0";
+    let complete = "##pgsAbsentGenotypes=HomRef\n";
+    let dir = TempDir::new()?;
+    let panel = dir.child("panel.vcf");
+    panel.write_str(
+        "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+         1\t1064620\t.\tA\tG\t.\t.\t.\n1\t1064750\t.\tA\tG\t.\t.\t.\n",
+    )?;
+    for (meta, records, is_complete) in [
+        ("", call.to_string(), false),
+        (complete, call.to_string(), true),
+        ("", format!("{call}\n{block}"), true),
+    ] {
+        let convert = |panel: Option<PathBuf>| {
+            convert_against(("1", 1_100_000), None, meta, &records, |config| {
+                config.input_build = Some("GRCh37".into());
+                config.panel = panel;
+            })
+        };
+        assert_eq!(convert(None)?.0, ["1064620 A>G 0/1"], "{meta}{records}");
+        let with_panel = convert(Some(panel.path().to_path_buf()));
+        if is_complete {
+            let error = format!("{:#}", with_panel.unwrap_err());
+            assert!(error.contains("homozygous reference sites"), "{error}");
+        } else {
+            assert!(with_panel?.0.contains(&"1064620 A>G 0/1".to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Lifting exchanges the alleles here, and must not make two copies of T out of no reads.
+#[test]
+#[serial]
+fn a_call_without_a_read_stays_missing_where_the_reference_changed() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (_, hg38) = ensure_reference_paths()?;
+    let input = temp.child("input.vcf");
+    let output = temp.child("output.vcf").path().to_path_buf();
+    for (alt, meta) in [("C", ""), ("G", "##pgsAbsentGenotypes=HomRef\n")] {
+        let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
+        let record = format!("chr1\t169519049\t.\tT\t{alt}\t.\t.\t.\tGT:DP\t0/0:0\n");
+        input.write_str(&format!("##fileformat=VCFv4.2\n{meta}{columns}{record}"))?;
+        let mut config = base_config(input.path().to_path_buf(), hg38.clone(), output.clone());
+        config.input_build = Some("GRCh37".into());
+        config.sex = Some(Sex::Female);
+        convert_dtc_file(config)?;
+        let written = std::fs::read_to_string(&output)?;
+        let row = written.lines().find(|line| line.contains("\t169549811\t"));
+        let row: Vec<&str> = row.expect("factor V").split('\t').collect();
+        let genotype = row[9].split(':').next();
+        assert_eq!((row[3], row[4], genotype), ("C", "T", Some("./.")), "{alt}");
+    }
+    Ok(())
+}
+
+/// The person has GRCh37's base at factor V Leiden twice, which GRCh38 calls the variant.
+#[test]
+#[serial]
+fn a_complete_file_gets_records_where_the_reference_changed() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (_, hg38) = ensure_reference_paths()?;
+    let input = temp.child("input.vcf");
+    let output = temp.child("output.vcf").path().to_path_buf();
+    for (meta, expected) in [
+        ("##pgsAbsentGenotypes=HomRef\n", Some("C>T REFCHANGED 1/1")),
+        ("", None),
+    ] {
+        let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
+        let record = "chr1\t169519048\t.\tC\t<DEL>\t.\t.\t.\tGT\t0/1\n";
+        input.write_str(&format!("##fileformat=VCFv4.2\n{meta}{columns}{record}"))?;
+        let mut config = base_config(input.path().to_path_buf(), hg38.clone(), output.clone());
+        config.input_build = Some("GRCh37".into());
+        config.sex = Some(Sex::Female);
+        let summary = convert_dtc_file(config)?;
+
+        let written = std::fs::read_to_string(&output)?;
+        let rows: Vec<Vec<&str>> = written
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.split('\t').collect())
+            .collect();
+        // The one record of the input is not written, and the counts say so.
+        assert_eq!(summary.changed_reference_records, rows.len());
+        assert_eq!((summary.total_records, summary.emitted_records), (1, 0));
+        assert_eq!((summary.variant_records, summary.reference_records), (0, 0));
+        let found = rows.iter().find(|row| row[1] == "169549811");
+        let found = found.map(|row| format!("{}>{} {} {}", row[3], row[4], row[7], row[9]));
+        assert_eq!(found.as_deref(), expected);
+        assert_eq!(written.contains("##INFO=<ID=REFCHANGED,"), expected.is_some());
+    }
     Ok(())
 }

@@ -25,7 +25,8 @@ echo "Installing $asset to $bin"
 if [[ $asset == *windows* ]]; then
     program=convert_genome.exe
     curl -fL --retry 5 --progress-bar -o "$folder/release.zip" "$releases/$asset.zip"
-    unzip -q "$folder/release.zip" -d "$folder"
+    # Git Bash can come without unzip. The tar that is part of Windows reads ZIP files.
+    "$SYSTEMROOT/System32/tar.exe" -xf "$folder/release.zip" -C "$folder"
     asset="$asset.exe"
 else
     program=convert_genome

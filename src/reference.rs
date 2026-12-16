@@ -140,6 +140,32 @@ impl ReferenceGenome {
         self.cache.lock().len()
     }
 
+    /// `len` bases in upper case from the 0-based `start`, without the cache of [`Self::base`].
+    pub(crate) fn bases(
+        &self,
+        query: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, ReferenceError> {
+        let contig = self
+            .contig(query)
+            .ok_or_else(|| ReferenceError::UnknownContig {
+                query: query.to_string(),
+            })?;
+        if start + len > contig.length {
+            return Err(ReferenceError::PositionOutOfBounds {
+                contig: contig.name.clone(),
+                position: start + len,
+                length: contig.length,
+            });
+        }
+        let first = Position::try_from(start as usize + 1)?;
+        let last = Position::try_from((start + len) as usize)?;
+        let region = Region::new(contig.name.clone(), first..=last);
+        let record = self.reader.lock().query(&region)?;
+        Ok(record.sequence().as_ref().to_ascii_uppercase())
+    }
+
     pub fn base(&self, query: &str, position: u64) -> Result<char, ReferenceError> {
         let canonical = canonical_key(query);
         let contig_idx = *self.alias_to_index.get(canonical.as_ref()).ok_or_else(|| {

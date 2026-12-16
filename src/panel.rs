@@ -318,8 +318,10 @@ pub struct ChromClaims {
     pub emitted: std::collections::HashSet<(u64, String, String)>,
     /// Bases altered by a called non-SNV variant (deleted or substituted).
     pub altered_spans: Vec<(u64, u64)>,
-    /// No-call blocks (gVCF-style records with END and a missing genotype).
+    /// gVCF blocks without a call or without data.
     pub no_call_spans: Vec<(u64, u64)>,
+    /// All gVCF blocks, each with a homozygous reference genotype of its ploidy.
+    pub blocks: Vec<(u64, u64, String)>,
 }
 
 /// Tracks modifications to the panel (novel alleles and sites).
