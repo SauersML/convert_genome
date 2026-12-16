@@ -844,6 +844,86 @@ fn a_complete_call_set_gets_every_absent_panel_site_as_hom_ref() -> Result<()> {
     Ok(())
 }
 
+/// In a complete call set a panel site counts as homozygous reference unless the input says
+/// otherwise, so every record that says so has to reach the panel, whatever the output leaves out.
+#[test]
+fn a_missing_call_in_a_complete_call_set_never_becomes_hom_ref() -> Result<()> {
+    let temp = TempDir::new()?;
+    let panel = write_panel(
+        &temp,
+        "1\t100\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n\
+1\t200\t.\tA\tC\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n\
+1\t300\t.\tA\tT\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n\
+1\t400\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n",
+    )?;
+    // A failed het, a missing call that names no ALT, and a failed reference block over 300.
+    let input = write_sample_vcf(
+        &temp,
+        "##pgsAbsentGenotypes=HomRef\n",
+        "1\t100\t.\tA\tG\t.\tLowQual\t.\tGT\t0/1\n\
+1\t200\t.\tA\t.\t.\tPASS\t.\tGT\t./.\n\
+1\t250\t.\tA\t<*>\t.\tLowQual\tEND=350\tGT\t0/0\n",
+    )?;
+    let reference = write_reference_with_base(&temp, 'A', 2000)?;
+    // In .bed, 3 is homozygous reference, 2 is heterozygous and 1 is missing.
+    for (failed_calls_missing, genotypes, bed) in [
+        (false, ["0/1", "./.", "0/0", "0/0"], [2, 1, 3, 3]),
+        (true, ["./.", "./.", "./.", "0/0"], [1, 1, 1, 3]),
+    ] {
+        let vcf = temp.child("out.vcf").path().to_path_buf();
+        let mut config = base_config(input.clone(), reference.clone(), vcf.clone());
+        config.input_format = InputFormat::Vcf;
+        config.input_build = Some("GRCh38".into());
+        config.panel = Some(panel.clone());
+        config.set_failed_calls_missing = failed_calls_missing;
+        config.include_reference_sites = false;
+        convert_dtc_file(config.clone())?;
+        let written: Vec<_> = vcf_rows(&vcf)?.into_iter().map(|row| row[9].clone()).collect();
+        assert_eq!(written, genotypes, "missing={failed_calls_missing}");
+
+        config.output = temp.child("plink").path().to_path_buf();
+        config.output_format = convert_genome::OutputFormat::Plink;
+        convert_dtc_file(config)?;
+        let written = fs::read(temp.child("plink.bed").path())?;
+        assert_eq!(written[3..], bed, "missing={failed_calls_missing}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_call_loses_its_dosages_with_its_genotype() -> Result<()> {
+    const CALL: &str = "0/1:1:0.5,0.5:0,1,0:7";
+    let temp = TempDir::new()?;
+    let described = [
+        ("DS", "A", "Float"),
+        ("HDS", ".", "Float"),
+        ("GP", "G", "Float"),
+        ("DP", "1", "Integer"),
+    ]
+    .map(|(id, number, kind)| {
+        format!("##FORMAT=<ID={id},Number={number},Type={kind},Description=\"{id}\">\n")
+    });
+    let input = write_sample_vcf(
+        &temp,
+        &described.concat(),
+        &["LowQual", "PASS"]
+            .map(|filter| format!("1\t10\t.\tA\tG\t.\t{filter}\t.\tGT:DS:HDS:GP:DP\t{CALL}\n"))
+            .concat(),
+    )?;
+    let reference = write_reference_with_base(&temp, 'A', 2000)?;
+    for (missing, failed) in [(false, CALL), (true, "./.:.:.:.:7")] {
+        let out = temp.child("out.vcf").path().to_path_buf();
+        let mut config = base_config(input.clone(), reference.clone(), out.clone());
+        config.input_format = InputFormat::Vcf;
+        config.input_build = Some("GRCh38".into());
+        config.set_failed_calls_missing = missing;
+        convert_dtc_file(config)?;
+        let written: Vec<_> = vcf_rows(&out)?.into_iter().map(|row| row[9].clone()).collect();
+        assert_eq!(written, [failed, CALL], "missing={missing}");
+    }
+    Ok(())
+}
+
 #[test]
 fn standardize_outputs_sorted_positions() -> Result<()> {
     let temp = TempDir::new()?;
@@ -963,16 +1043,28 @@ fn standardizing_drops_an_indel_whose_ref_is_not_the_reference_sequence() -> Res
 #[test]
 fn a_truncated_input_is_an_error_not_a_shorter_genome() -> Result<()> {
     use std::io::Write;
+    use zip::CompressionMethod::{Deflated, Stored};
 
     let temp = TempDir::new()?;
     let reference = write_reference_with_base(&temp, 'A', 2000)?;
-    let gzipped = |text: &str, name: &str| -> Result<PathBuf> {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
-        encoder.write_all(text.as_bytes())?;
-        let bytes = encoder.finish()?;
+    let cut = |bytes: &[u8], name: &str| -> Result<PathBuf> {
         let path = temp.child(name).path().to_path_buf();
         fs::write(&path, &bytes[..bytes.len() * 3 / 4])?;
         Ok(path)
+    };
+    let gzipped = |text: &str, name: &str| -> Result<PathBuf> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        encoder.write_all(text.as_bytes())?;
+        cut(&encoder.finish()?, name)
+    };
+    let zipped = |text: &str, name: &str, method: zip::CompressionMethod| -> Result<PathBuf> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut bytes);
+        let options = zip::write::SimpleFileOptions::default().compression_method(method);
+        zip.start_file("genome", options)?;
+        zip.write_all(text.as_bytes())?;
+        zip.finish()?;
+        cut(bytes.get_ref(), name)
     };
     let mut dtc = String::new();
     let mut body = String::new();
@@ -985,12 +1077,17 @@ fn a_truncated_input_is_an_error_not_a_shorter_genome() -> Result<()> {
     for (input, format) in [
         (gzipped(&dtc, "cut.txt.gz")?, InputFormat::Dtc),
         (gzipped(&vcf, "cut.vcf.gz")?, InputFormat::Vcf),
+        (zipped(&dtc, "cut.zip", Deflated)?, InputFormat::Dtc),
+        (zipped(&vcf, "cut.vcf.zip", Deflated)?, InputFormat::Vcf),
+        (zipped(&dtc, "cut.stored.zip", Stored)?, InputFormat::Dtc),
+        (zipped(&vcf, "cut.stored.vcf.zip", Stored)?, InputFormat::Vcf),
     ] {
         let out = temp.child("out.vcf").path().to_path_buf();
         let mut config = base_config(input, reference.clone(), out);
         config.input_format = format;
         config.input_build = Some("GRCh38".into());
-        assert!(convert_dtc_file(config).is_err(), "{format:?}");
+        let case = config.input.display().to_string();
+        assert!(convert_dtc_file(config).is_err(), "{case}");
     }
     Ok(())
 }

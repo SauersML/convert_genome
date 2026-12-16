@@ -27,6 +27,24 @@ pub fn open_input(path: &Path) -> anyhow::Result<Box<dyn BufRead + Send>> {
     Ok(reader)
 }
 
+/// The data of an uncompressed ZIP entry. Unlike with `take`, a file that ends too early is an
+/// error.
+struct StoredEntry<R> {
+    reader: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for StoredEntry<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.reader.by_ref().take(self.remaining).read(buf)?;
+        if read == 0 && self.remaining > 0 && !buf.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
 /// Reads the first entry of a ZIP stream.
 fn read_zip_first_entry(
     mut reader: Box<dyn BufRead + Send>,
@@ -38,16 +56,17 @@ fn read_zip_first_entry(
     let names_len = u64::from(field(26)) + u64::from(field(28));
     io::copy(&mut reader.by_ref().take(names_len), &mut io::sink())?;
 
-    let size_follows_data = field(6) & 0x0008 != 0;
     match field(8) {
         8 => Ok(Box::new(DeflateDecoder::new(reader))),
-        0 if size_follows_data => {
-            tracing::warn!(
-                "ZIP Stored entry has Data Descriptor (bit 3 set). Cannot determine size safely in stream. Reading until EOF."
-            );
-            Ok(Box::new(reader))
+        // Uncompressed data has no mark at its end, so its size has to be here: not in a data
+        // descriptor behind it (bit 3), nor in a ZIP64 field.
+        0 if field(6) & 0x0008 != 0 || compressed_size == u64::from(u32::MAX) => {
+            anyhow::bail!("this ZIP file does not say how long its data is; unpack it first")
         }
-        0 => Ok(Box::new(reader.take(compressed_size))),
+        0 => Ok(Box::new(StoredEntry {
+            reader,
+            remaining: compressed_size,
+        })),
         other => anyhow::bail!("Unsupported ZIP compression method: {other}"),
     }
 }
