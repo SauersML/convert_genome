@@ -5,7 +5,6 @@
 //! to represent novel alleles from user data.
 
 use std::collections::HashMap;
-use std::io::BufReader;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -151,18 +150,17 @@ impl PanelIndex {
     /// Load the sites (chrom, pos, ref, alt and allele counts, not genotypes) of a VCF or BCF.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        let context = || format!("failed to open panel {}", path.display());
         let mut index = Self::default();
-        if path.extension().is_some_and(|extension| extension == "bcf") {
-            let file = std::fs::File::open(path).with_context(context)?;
-            let mut reader = bcf::io::Reader::new(BufReader::new(file));
+        let input = crate::smart_reader::open_input(path)
+            .with_context(|| format!("failed to open panel {}", path.display()))?;
+        if is_bcf(path) {
+            let mut reader = bcf::io::Reader::from(input);
             let header = reader.read_header()?;
             let mut record = bcf::Record::default();
             while reader.read_record(&mut record)? != 0 {
                 index.insert(read_site(&record, &header)?);
             }
         } else {
-            let input = crate::smart_reader::open_input(path).with_context(context)?;
             let mut reader = vcf::io::Reader::new(input);
             let header = reader.read_header()?;
             let mut record = vcf::Record::default();
@@ -331,7 +329,7 @@ pub struct PaddedPanel {
     /// Additional ALTs added to existing sites: (chrom, pos) -> new ALTs to append
     added_alts: HashMap<(String, u64), Vec<String>>,
     /// Entirely novel sites not in original panel
-    novel_sites: Vec<PanelSite>,
+    novel_sites: HashMap<(String, u64), PanelSite>,
     /// Harmonization outcome counts.
     pub qc: PanelQc,
     /// Per-chromosome claims, keyed by the panel's chromosome name.
@@ -344,7 +342,7 @@ impl PaddedPanel {
         Self {
             original,
             added_alts: HashMap::new(),
-            novel_sites: Vec::new(),
+            novel_sites: HashMap::new(),
             qc: PanelQc::default(),
             claims: HashMap::new(),
         }
@@ -384,16 +382,10 @@ impl PaddedPanel {
             return site.alt_alleles.len() + 1 + index;
         }
 
-        let known = self
+        let site = self
             .novel_sites
-            .iter()
-            .position(|site| site.chrom == chrom && site.pos == pos);
-        let known = known.unwrap_or_else(|| {
-            self.novel_sites
-                .push(PanelSite::new(chrom, pos, ref_base, &[]));
-            self.novel_sites.len() - 1
-        });
-        let site = &mut self.novel_sites[known];
+            .entry((chrom.to_string(), pos))
+            .or_insert_with(|| PanelSite::new(chrom, pos, ref_base, &[]));
         site.allele_index(allele).unwrap_or_else(|| {
             site.alt_alleles.push(allele.to_string());
             site.alt_alleles.len()
@@ -436,10 +428,16 @@ impl PaddedPanel {
         self.added_alts.get(&(alternate_chrom_name(chrom), pos))
     }
 
-    /// Iterate over all novel sites.
+    /// Iterate over all novel sites, in no particular order.
     pub fn novel_sites(&self) -> impl Iterator<Item = &PanelSite> {
-        self.novel_sites.iter()
+        self.novel_sites.values()
     }
+}
+
+pub(crate) fn is_bcf(panel: &Path) -> bool {
+    panel
+        .extension()
+        .is_some_and(|extension| extension == "bcf")
 }
 
 /// `chr1` <-> `1`.
