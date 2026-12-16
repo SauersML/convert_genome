@@ -23,17 +23,14 @@ const DOWNLOAD_ATTEMPTS: u32 = 7;
 const LONGEST_SILENCE: Duration = Duration::from_secs(60);
 
 pub struct RemoteResource {
-    temp_dir: TempDir,
+    /// Holds the file, and deletes it when dropped.
+    _temp_dir: TempDir,
     local_path: PathBuf,
 }
 
 impl RemoteResource {
     pub fn local_path(&self) -> &Path {
         &self.local_path
-    }
-
-    pub fn temp_dir(&self) -> &TempDir {
-        &self.temp_dir
     }
 }
 
@@ -55,7 +52,7 @@ pub fn fetch_remote_resource(url: &Url) -> Result<RemoteResource> {
     let prepared = prepare_downloaded_file(temp_dir.path(), &download_path)?;
 
     Ok(RemoteResource {
-        temp_dir,
+        _temp_dir: temp_dir,
         local_path: prepared,
     })
 }
@@ -164,59 +161,31 @@ fn extract_zip_archive(base_dir: &Path, path: &Path) -> Result<PathBuf> {
     let mut archive = ZipArchive::new(file)
         .with_context(|| format!("failed to read zip archive {}", path.display()))?;
 
-    let mut selected_index = None;
-    let mut selected_name = None;
-
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i)?;
-        if entry.is_dir() {
-            continue;
-        }
-
-        let Some(name) = entry.enclosed_name() else {
+    // The first FASTA, or else the first file.
+    let mut chosen = None;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index)?;
+        let Some(name) = entry.enclosed_name().filter(|_| !entry.is_dir()) else {
             continue;
         };
-
-        let name_str = name.to_string_lossy();
-        let name_lower = name_str.to_ascii_lowercase();
-        let is_fasta = FASTA_EXTENSIONS.iter().any(|ext| name_lower.ends_with(ext));
-        if selected_index.is_none() || is_fasta {
-            selected_index = Some(i);
-            selected_name = Some(name.to_owned());
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        let is_fasta = FASTA_EXTENSIONS.iter().any(|ext| lower.ends_with(ext));
+        if is_fasta || chosen.is_none() {
+            chosen = Some((index, name));
         }
-
         if is_fasta {
             break;
         }
     }
-
-    let Some(index) = selected_index else {
+    let Some((index, name)) = chosen else {
         bail!("zip archive {} does not contain files", path.display());
     };
 
-    let mut entry = archive.by_index(index)?;
-    let output_name = selected_name
-        .and_then(|name| {
-            if name.components().count() > 1 {
-                tracing::warn!(
-                    target: "convert_genome",
-                    "zip entry path '{}' flattened to '{}'",
-                    name.display(),
-                    name.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
-                );
-            }
-            name.file_name().map(|os| os.to_owned())
-        })
-        .unwrap_or_else(|| entry.name().into());
-    let mut output_path = base_dir.to_path_buf();
-    output_path.push(output_name);
-
-    {
-        let mut output = File::create(&output_path)
-            .with_context(|| format!("failed to create {}", output_path.display()))?;
-        io::copy(&mut entry, &mut output)
-            .with_context(|| format!("failed to extract {}", entry.name()))?;
-    }
+    let output_path = base_dir.join(name.file_name().unwrap_or(name.as_os_str()));
+    let mut output = File::create(&output_path)
+        .with_context(|| format!("failed to create {}", output_path.display()))?;
+    io::copy(&mut archive.by_index(index)?, &mut output)
+        .with_context(|| format!("failed to extract {}", name.display()))?;
 
     prepare_downloaded_file(base_dir, &output_path)
 }
@@ -294,38 +263,40 @@ mod tests {
     }
 
     #[test]
-    fn decompresses_gzip_files() {
+    fn decompresses_every_part_of_a_gzip_file() {
         let dir = TempDir::new().unwrap();
         let source_path = dir.path().join("test.fa.gz");
-        let data = b"ACGT\n";
-        {
-            let file = File::create(&source_path).unwrap();
-            let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-            encoder.write_all(data).unwrap();
+        let parts = [">chr1\nACGT\n", ">chr2\n", "GGCC\nTT\n"];
+        let mut file = File::create(&source_path).unwrap();
+        for part in parts {
+            let mut encoder =
+                flate2::write::GzEncoder::new(&mut file, flate2::Compression::default());
+            encoder.write_all(part.as_bytes()).unwrap();
             encoder.finish().unwrap();
         }
 
         let decompressed = prepare_downloaded_file(dir.path(), &source_path).unwrap();
-        let contents = fs::read_to_string(decompressed).unwrap();
-        assert_eq!(contents, "ACGT\n");
+        assert_eq!(fs::read_to_string(decompressed).unwrap(), parts.concat());
     }
 
     #[test]
-    fn extracts_zip_archives() {
+    fn extracts_the_fasta_from_a_zip_archive() {
         let dir = TempDir::new().unwrap();
         let zip_path = dir.path().join("archive.zip");
-        {
-            let file = File::create(&zip_path).unwrap();
-            let mut zip = ZipWriter::new(file);
+        let mut zip = ZipWriter::new(File::create(&zip_path).unwrap());
+        for (name, contents) in [
+            ("genome/readme.txt", "about\n"),
+            ("genome/test.fa", ">chr1\nACGT\n"),
+        ] {
             let options = zip::write::FileOptions::<()>::default();
-            zip.start_file("test.fa", options).unwrap();
-            zip.write_all(b">chr1\nACGT\n").unwrap();
-            zip.finish().unwrap();
+            zip.start_file(name, options).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
         }
+        zip.finish().unwrap();
 
         let extracted = prepare_downloaded_file(dir.path(), &zip_path).unwrap();
-        let contents = fs::read_to_string(extracted).unwrap();
-        assert!(contents.contains("ACGT"));
+        assert_eq!(extracted, dir.path().join("test.fa"));
+        assert_eq!(fs::read_to_string(extracted).unwrap(), ">chr1\nACGT\n");
     }
 
     #[test]

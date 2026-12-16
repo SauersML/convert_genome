@@ -202,134 +202,83 @@ pub fn resolve_snv(
 mod tests {
     use super::*;
 
-    fn s(v: &[&str]) -> Vec<String> {
-        v.iter().map(|a| a.to_string()).collect()
+    /// Resolve a call such as `AC` at a panel site with REF A and these ALTs.
+    fn resolve(
+        call: &str,
+        alts: &str,
+        frequency: Option<f64>,
+        prior: f64,
+    ) -> (Resolution, SiteClass) {
+        let bases = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
+        resolve_snv(&bases(call), "A", &bases(alts), frequency, prior)
     }
 
     #[test]
     fn test_complement() {
-        assert_eq!(complement('A'), 'T');
-        assert_eq!(complement('T'), 'A');
-        assert_eq!(complement('C'), 'G');
-        assert_eq!(complement('G'), 'C');
+        assert_eq!(complement_seq("ATCG"), "TAGC");
+        assert_eq!(complement_seq("atcg"), "TAGC");
         assert_eq!(complement('a'), 'T');
     }
 
     #[test]
-    fn test_complement_seq() {
-        assert_eq!(complement_seq("ATCG"), "TAGC");
-        assert_eq!(complement_seq("atcg"), "TAGC");
-    }
-
-    #[test]
-    fn split_site_a_c_call_is_never_rescued_onto_g() {
-        // Panel A>C and A>G (split), sample A/C: fits directly, kept as A/C.
-        assert_eq!(
-            resolve_snv(&s(&["A", "C"]), "A", &s(&["C", "G"]), None, 0.08),
-            (Resolution::Keep, SiteClass::MultiAllelicMatch)
-        );
-        // Panel A>G only (the other split record lost), sample A/C: the old
-        // per-allele rescue complemented C into G. Now it is a mismatch.
-        assert_eq!(
-            resolve_snv(&s(&["A", "C"]), "A", &s(&["G"]), None, 0.08),
-            (Resolution::Missing, SiteClass::AlleleMismatch)
-        );
-        // A strand-uncertain input: G/G fits the split site on both strands
-        // (reversed it reads C/C), so it cannot be placed; A/G can (T/C does
-        // not fit), and so can the strand-invariant C/G het.
-        assert_eq!(
-            resolve_snv(&s(&["G", "G"]), "A", &s(&["C", "G"]), None, 0.08),
-            (Resolution::Missing, SiteClass::MultiAllelicAmbiguous)
-        );
-        assert_eq!(
-            resolve_snv(&s(&["A", "G"]), "A", &s(&["C", "G"]), None, 0.08),
-            (Resolution::Keep, SiteClass::MultiAllelicMatch)
-        );
-        assert_eq!(
-            resolve_snv(&s(&["C", "G"]), "A", &s(&["C", "G"]), None, 0.08),
-            (Resolution::Keep, SiteClass::MultiAllelicMatch)
-        );
-        // On a reference-oriented input the G/G is kept.
-        assert_eq!(
-            resolve_snv(&s(&["G", "G"]), "A", &s(&["C", "G"]), None, 0.0002),
-            (Resolution::Keep, SiteClass::MultiAllelicMatch)
-        );
-        // Several panel ALTs and a call that fits only after complementing:
-        // never strand-rescued.
-        assert_eq!(
-            resolve_snv(&s(&["T", "T"]), "A", &s(&["C", "G"]), None, 0.5),
-            (Resolution::Missing, SiteClass::MultiAllelicMismatch)
-        );
+    fn a_call_at_a_split_site_is_kept_if_it_fits_one_strand_only() {
+        use {Resolution::*, SiteClass::*};
+        for (call, alts, prior, expected) in [
+            ("AC", "CG", 0.08, (Keep, MultiAllelicMatch)),
+            // C was once complemented to G here.
+            ("AC", "G", 0.08, (Missing, AlleleMismatch)),
+            // Reversed, G/G reads C/C, which fits as well. T/C does not fit, and C/G is the same
+            // on both strands.
+            ("GG", "CG", 0.08, (Missing, MultiAllelicAmbiguous)),
+            ("AG", "CG", 0.08, (Keep, MultiAllelicMatch)),
+            ("CG", "CG", 0.08, (Keep, MultiAllelicMatch)),
+            // The input is on the reference's strand.
+            ("GG", "CG", 0.0002, (Keep, MultiAllelicMatch)),
+            // With several ALTs, a call that only fits reversed is never reversed.
+            ("TT", "CG", 0.5, (Missing, MultiAllelicMismatch)),
+        ] {
+            let resolved = resolve(call, alts, None, prior);
+            assert_eq!(resolved, expected, "{call} at A>{alts}, prior {prior}");
+        }
     }
 
     #[test]
     fn unambiguous_flip_is_resolved_only_on_a_strand_uncertain_input() {
-        // Panel A>G; a reverse-strand het reads T/C and a reverse hom-alt CC.
-        assert_eq!(
-            resolve_snv(&s(&["T", "C"]), "A", &s(&["G"]), None, 0.08),
-            (Resolution::Complement, SiteClass::FlipResolved)
-        );
-        assert_eq!(
-            resolve_snv(&s(&["C", "C"]), "A", &s(&["G"]), None, 0.08),
-            (Resolution::Complement, SiteClass::FlipResolved)
-        );
-        assert_eq!(
-            resolve_snv(&s(&["C", "C"]), "A", &s(&["G"]), None, 0.0),
-            (Resolution::Missing, SiteClass::FlipUnresolved)
-        );
-        assert_eq!(
-            resolve_snv(&s(&["A", "G"]), "A", &s(&["G"]), None, 0.08),
-            (Resolution::Keep, SiteClass::Match)
-        );
+        use {Resolution::*, SiteClass::*};
+        for (call, prior, expected) in [
+            ("TC", 0.08, (Complement, FlipResolved)),
+            ("CC", 0.08, (Complement, FlipResolved)),
+            ("CC", 0.0, (Missing, FlipUnresolved)),
+            ("AG", 0.08, (Keep, Match)),
+        ] {
+            assert_eq!(resolve(call, "G", None, prior), expected, "{call}, {prior}");
+        }
     }
 
     #[test]
     fn palindromes_follow_the_prior_and_the_ambiguity_band() {
-        // Het A/T is strand-invariant.
-        assert_eq!(
-            resolve_snv(&s(&["A", "T"]), "A", &s(&["T"]), Some(0.45), 0.5),
-            (Resolution::Keep, SiteClass::PalindromeHet)
-        );
-        // Strand fixed by construction: homozygotes kept whatever the frequency.
-        assert_eq!(
-            resolve_snv(&s(&["T", "T"]), "A", &s(&["T"]), Some(0.01), 0.0),
-            (Resolution::Keep, SiteClass::PalindromeKept)
-        );
-        // Strand uncertain, MAF in the band: dropped.
-        assert_eq!(
-            resolve_snv(&s(&["A", "A"]), "A", &s(&["T"]), Some(0.45), 0.08),
-            (Resolution::Missing, SiteClass::PalindromeAmbiguous)
-        );
-        // A reference-oriented vendor table (a pseudo-count prior): the band
-        // does not apply, and a common homozygote is kept on its posterior.
-        assert_eq!(
-            resolve_snv(&s(&["A", "A"]), "A", &s(&["T"]), Some(0.45), 0.0002),
-            (Resolution::Keep, SiteClass::PalindromeKept)
-        );
-        // Common homozygote on a Forward-like input (8% reversed): kept.
-        assert_eq!(
-            resolve_snv(&s(&["A", "A"]), "A", &s(&["T"]), Some(0.05), 0.08),
-            (Resolution::Keep, SiteClass::PalindromeKept)
-        );
-        // Rare homozygote there: as likely a flipped common one; dropped.
-        assert_eq!(
-            resolve_snv(&s(&["T", "T"]), "A", &s(&["T"]), Some(0.05), 0.08),
-            (Resolution::Missing, SiteClass::PalindromeUnresolved)
-        );
-        // Mostly reversed input (TOP/BOT-like): the rare homozygote is a flip.
-        assert_eq!(
-            resolve_snv(&s(&["T", "T"]), "A", &s(&["T"]), Some(0.01), 0.5),
-            (Resolution::Complement, SiteClass::PalindromeFlipped)
-        );
-        // No panel frequency on a strand-uncertain input: dropped.
-        assert_eq!(
-            resolve_snv(&s(&["A", "A"]), "A", &s(&["T"]), None, 0.08),
-            (Resolution::Missing, SiteClass::PalindromeUnresolved)
-        );
-        // An allele outside the pair is a mismatch, not a palindrome question.
-        assert_eq!(
-            resolve_snv(&s(&["A", "C"]), "A", &s(&["T"]), Some(0.2), 0.0),
-            (Resolution::Missing, SiteClass::AlleleMismatch)
-        );
+        use {Resolution::*, SiteClass::*};
+        for (call, frequency, prior, expected) in [
+            // The same on both strands.
+            ("AT", Some(0.45), 0.5, (Keep, PalindromeHet)),
+            // The strand is known, so the frequency does not matter.
+            ("TT", Some(0.01), 0.0, (Keep, PalindromeKept)),
+            // The strand is not known, and the frequency says nothing.
+            ("AA", Some(0.45), 0.08, (Missing, PalindromeAmbiguous)),
+            // Nearly known: the frequency need not say anything.
+            ("AA", Some(0.45), 0.0002, (Keep, PalindromeKept)),
+            // With 8% reversed, a common homozygote is kept, and a rare one is as likely a
+            // reversed common one.
+            ("AA", Some(0.05), 0.08, (Keep, PalindromeKept)),
+            ("TT", Some(0.05), 0.08, (Missing, PalindromeUnresolved)),
+            // With half of them reversed, a rare homozygote is a reversed common one.
+            ("TT", Some(0.01), 0.5, (Complement, PalindromeFlipped)),
+            ("AA", None, 0.08, (Missing, PalindromeUnresolved)),
+            // C is neither allele on either strand.
+            ("AC", Some(0.2), 0.0, (Missing, AlleleMismatch)),
+        ] {
+            let resolved = resolve(call, "T", frequency, prior);
+            assert_eq!(resolved, expected, "{call}, {frequency:?}, {prior}");
+        }
     }
 }

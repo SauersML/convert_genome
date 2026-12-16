@@ -4,12 +4,11 @@
 
 use std::path::PathBuf;
 
-use crate::conversion::prescan_dtc_records;
 use crate::inference::{
     detect_build_from_dtc, detect_build_from_variant_file, infer_sex_detail_from_records,
     infer_sex_detail_from_variant_file,
 };
-use crate::input::InputFormat;
+use crate::input::{ArrayFile, InputFormat};
 use crate::{ConversionConfig, convert_dtc_file};
 
 use clap::ValueEnum;
@@ -135,7 +134,7 @@ fn infer_sex_py(
     let detail = py
         .detach(|| {
             if in_fmt.is_dtc_like() {
-                infer_sex_detail_from_records(&prescan_dtc_records(&input, in_fmt)?, build)
+                infer_sex_detail_from_records(&ArrayFile::read(&input, in_fmt)?.records, build)
             } else {
                 infer_sex_detail_from_variant_file(&input, in_fmt, build)
             }
@@ -170,7 +169,7 @@ fn detect_build(
     let result = py
         .detach(|| {
             if in_fmt.is_dtc_like() {
-                detect_build_from_dtc(&prescan_dtc_records(&input, in_fmt)?).map(Some)
+                detect_build_from_dtc(&ArrayFile::read(&input, in_fmt)?.records).map(Some)
             } else {
                 detect_build_from_variant_file(&input, in_fmt)
             }

@@ -1,125 +1,113 @@
-use std::path::PathBuf;
+//! VCFs lifted from GRCh37 to GRCh38 over the real chain.
 
-use anyhow::{Context, Result};
-use assert_fs::{TempDir, prelude::*};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, anyhow, bail};
 use convert_genome::cli::Sex;
-use convert_genome::conversion::{ConversionConfig, DEFAULT_MIN_BUILD_CONFIDENCE};
+use convert_genome::conversion::DEFAULT_MIN_BUILD_CONFIDENCE;
 use convert_genome::dtc::Record;
 use convert_genome::inference::{detect_build_from_dtc, detect_build_from_variant_file};
 use convert_genome::input::InputFormat;
 use convert_genome::liftover::ChainRegistry;
 use convert_genome::reference::ReferenceGenome;
-use convert_genome::{ConversionSummary, OutputFormat, convert_dtc_file};
+use convert_genome::source_ref::load_source_reference;
+use convert_genome::{ConversionConfig, ConversionSummary, OutputFormat, convert_dtc_file};
 use serial_test::serial;
+use tempfile::TempDir;
 
-fn ensure_reference_paths() -> Result<(PathBuf, PathBuf)> {
-    convert_genome::source_ref::load_source_reference("GRCh37")?;
-    convert_genome::source_ref::load_source_reference("GRCh38")?;
-    let refs_dir = convert_genome::source_ref::convert_genome_refs_dir()?;
-    Ok((refs_dir.join("hg19.fa"), refs_dir.join("hg38.fa")))
+/// Write a VCF with these header lines and records, whose columns are parted by spaces.
+fn write_vcf(dir: &TempDir, meta: &str, records: &str) -> Result<PathBuf> {
+    let columns = "#CHROM POS ID REF ALT QUAL FILTER INFO FORMAT S1";
+    let table = format!("{columns}\n{records}\n").replace(' ', "\t");
+    let path = dir.path().join("input.vcf");
+    fs::write(&path, format!("##fileformat=VCFv4.2\n{meta}{table}"))?;
+    Ok(path)
 }
 
-fn other_bases(base: char) -> Vec<char> {
-    ['A', 'C', 'G', 'T']
-        .into_iter()
-        .filter(|b| *b != base)
-        .collect()
-}
-
-fn find_positions_with_base_diff(
-    hg19: &ReferenceGenome,
-    hg38: &ReferenceGenome,
-    chain: Option<&convert_genome::liftover::ChainMap>,
-    chrom: &str,
-    target: usize,
-) -> Result<Vec<u64>> {
-    let mut positions = Vec::with_capacity(target);
-    for pos in 1u64..=1_000_000u64 {
-        if positions.len() >= target {
-            break;
-        }
-
-        if let Some(chain) = chain {
-            if chain.lift(chrom, pos - 1).is_err() {
-                continue;
-            }
-        }
-
-        let base_19 = hg19.base(chrom, pos)?.to_ascii_uppercase();
-        let base_38 = hg38.base(chrom, pos)?.to_ascii_uppercase();
-        if !matches!(base_19, 'A' | 'C' | 'G' | 'T') {
-            continue;
-        }
-        if !matches!(base_38, 'A' | 'C' | 'G' | 'T') {
-            continue;
-        }
-        if base_19 != base_38 {
-            positions.push(pos);
-        }
+/// Write a genome of one contig that reads A except for `other`.
+fn write_genome(
+    dir: &TempDir,
+    (name, length): (&str, usize),
+    other: Option<(usize, &str)>,
+) -> Result<PathBuf> {
+    let mut bases = "A".repeat(length);
+    if let Some((position, base)) = other {
+        bases.replace_range(position - 1..position, base);
     }
-
-    if positions.len() < target {
-        anyhow::bail!(
-            "Unable to find enough divergent positions on {} (found {})",
-            chrom,
-            positions.len()
-        );
-    }
-
-    Ok(positions)
+    let path = dir.path().join("ref.fa");
+    fs::write(&path, format!(">{name}\n{bases}\n"))?;
+    Ok(path)
 }
 
-fn write_vcf(path: &std::path::Path, chrom: &str, positions: &[u64], refs: &[char]) -> Result<()> {
-    let mut contents = String::new();
-    contents.push_str("##fileformat=VCFv4.2\n");
-    contents.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n");
-
-    for (pos, ref_base) in positions.iter().zip(refs.iter()) {
-        let alts: String = other_bases(*ref_base)
-            .into_iter()
-            .map(|b| b.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let id = format!("rs{}", pos);
-        contents.push_str(&format!(
-            "{chrom}\t{pos}\t{id}\t{ref_base}\t{alts}\t.\t.\t.\tGT\t0/1\n",
-            chrom = chrom,
-            pos = pos,
-            id = id,
-            ref_base = ref_base,
-            alts = alts
-        ));
-    }
-
-    std::fs::write(path, contents)?;
-    Ok(())
-}
-
-fn base_config(input: PathBuf, reference: PathBuf, output: PathBuf) -> ConversionConfig {
+/// Convert a woman's GRCh37 VCF to GRCh38.
+fn config_for(input: &Path, reference: &Path) -> ConversionConfig {
     ConversionConfig {
-        input_format: convert_genome::input::InputFormat::Vcf,
-        reference_fasta: Some(reference),
+        input_format: InputFormat::Vcf,
+        reference_fasta: Some(reference.into()),
+        input_build: Some("GRCh37".into()),
+        sex: Some(Sex::Female),
         min_emitted_variants: 0,
         min_build_confidence: 0.0,
         max_parse_error_ratio: 1.0,
-        ..ConversionConfig::new(input, output)
+        ..ConversionConfig::new(input.into(), input.with_file_name("output.vcf"))
     }
 }
 
-fn find_record_by_id(data: &str, id: &str) -> Option<(String, u64)> {
-    for line in data.lines() {
-        if line.starts_with('#') {
-            continue;
-        }
-        let mut fields = line.split('\t');
-        let chrom = fields.next()?.to_string();
-        let pos = fields.next()?.parse::<u64>().ok()?;
-        let record_id = fields.next()?;
-        if record_id == id {
-            return Some((chrom, pos));
+/// The records written, split into columns, and the summary.
+fn convert(config: ConversionConfig) -> Result<(Vec<Vec<String>>, ConversionSummary)> {
+    let output = config.output.clone();
+    let summary = convert_dtc_file(config)?;
+    let rows = fs::read_to_string(output)?
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split('\t').map(str::to_string).collect())
+        .collect();
+    Ok((rows, summary))
+}
+
+/// Position, alleles and genotype of every record.
+fn calls(rows: &[Vec<String>]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            let genotype = row[9].split(':').next().unwrap();
+            format!("{} {}>{} {genotype}", row[1], row[3], row[4])
+        })
+        .collect()
+}
+
+/// The first 20 positions of chromosome 1 that can be lifted and read another base in GRCh38.
+fn telling_positions(hg19: &ReferenceGenome, hg38: &ReferenceGenome) -> Result<Vec<u64>> {
+    let chain = ChainRegistry::new()?.get_chain("GRCh37", "GRCh38")?;
+    let mut positions = Vec::new();
+    for position in 1..=1_000_000 {
+        let bases = [hg19.base("chr1", position)?, hg38.base("chr1", position)?];
+        if bases[0] != bases[1]
+            && bases.iter().all(|base| "ACGT".contains(*base))
+            && chain.lift("chr1", position - 1).is_ok()
+        {
+            positions.push(position);
+            if positions.len() == 20 {
+                return Ok(positions);
+            }
         }
     }
-    None
+    bail!("only {} positions differ", positions.len());
+}
+
+/// Heterozygotes whose REF is the base of `genome`, with the position in the ID.
+fn records_at(genome: &ReferenceGenome, positions: &[u64]) -> Result<String> {
+    let rows = positions.iter().map(|position| -> Result<String> {
+        let reference = genome.base("chr1", *position)?;
+        let others = ["A", "C", "G", "T"].into_iter();
+        let others: Vec<_> = others.filter(|base| !base.contains(reference)).collect();
+        let alts = others.join(",");
+        Ok(format!(
+            "chr1 {position} rs{position} {reference} {alts} . . . GT 0/1"
+        ))
+    });
+    Ok(rows.collect::<Result<Vec<_>>>()?.join("\n"))
 }
 
 /// GRCh37 reads the rare allele of factor V Leiden (rs6025) and GRCh38 the common one, so lifting
@@ -127,42 +115,33 @@ fn find_record_by_id(data: &str, id: &str) -> Option<(String, u64)> {
 #[test]
 #[serial]
 fn a_call_keeps_its_bases_where_the_builds_read_different_ones() -> Result<()> {
-    const HEADER: &str = "##fileformat=VCFv4.2
-##contig=<ID=chr1,length=249250621>
-##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
-#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
-";
+    let meta = "##contig=<ID=chr1,length=249250621>\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n";
     let temp = TempDir::new()?;
-    let (hg19, hg38) = ensure_reference_paths()?;
-    let old_base = ReferenceGenome::open(&hg19, None)?.base("chr1", 169_519_049)?;
-    let new_base = ReferenceGenome::open(&hg38, None)?.base("chr1", 169_549_811)?;
-    assert_eq!((old_base, new_base), ('T', 'C'));
+    let hg19 = load_source_reference("GRCh37")?;
+    let hg38 = load_source_reference("GRCh38")?;
+    let bases = (
+        hg19.base("chr1", 169_519_049)?,
+        hg38.base("chr1", 169_549_811)?,
+    );
+    assert_eq!(bases, ('T', 'C'));
 
-    let vcf = temp.child("input.vcf").path().to_path_buf();
-    let bcf = temp.child("input.bcf").path().to_path_buf();
-    let output = temp.child("output.vcf").path().to_path_buf();
     for (genotype, lifted) in [("0/0", "1/1"), ("0/1", "1/0"), ("1/1", "0/0")] {
-        let record = format!("chr1\t169519049\trs6025\tT\tC\t.\tPASS\t.\tGT\t{genotype}\n");
-        std::fs::write(&vcf, format!("{HEADER}{record}"))?;
-        let mut config = base_config(vcf.clone(), hg19.clone(), bcf.clone());
+        let record = format!("chr1 169519049 rs6025 T C . PASS . GT {genotype}");
+        let vcf = write_vcf(&temp, meta, &record)?;
+        let bcf = temp.path().join("input.bcf");
+        let mut config = config_for(&vcf, hg19.path());
         config.assembly = "GRCh37".into();
-        config.input_build = Some("GRCh37".into());
+        config.output = bcf.clone();
         config.output_format = OutputFormat::Bcf;
         convert_dtc_file(config)?;
 
         for (input, format) in [(&vcf, InputFormat::Vcf), (&bcf, InputFormat::Bcf)] {
-            let mut config = base_config(input.clone(), hg38.clone(), output.clone());
+            let mut config = config_for(input, hg38.path());
             config.input_format = format;
-            config.input_build = Some("GRCh37".into());
-            convert_dtc_file(config)?;
-            let written = std::fs::read_to_string(&output)?;
-            let rows = written.lines().filter(|line| !line.starts_with('#'));
-            let row: Vec<&str> = rows.flat_map(|line| line.split('\t')).collect();
-            assert_eq!(
-                (row[1], row[3], row[4], row[9]),
-                ("169549811", "C", "T", lifted),
-                "{format:?} {genotype}"
-            );
+            let written = calls(&convert(config)?.0);
+            let expected = [format!("169549811 C>T {lifted}")];
+            assert_eq!(written, expected, "{format:?} {genotype}");
         }
     }
     Ok(())
@@ -174,40 +153,32 @@ fn a_call_keeps_its_bases_where_the_builds_read_different_ones() -> Result<()> {
 #[serial]
 fn sites_that_are_the_same_in_both_builds_do_not_count_for_detection() -> Result<()> {
     let temp = TempDir::new()?;
-    let input = temp.child("input.vcf");
-    let (hg19, hg38) = ensure_reference_paths()?;
-    for (path, build) in [(hg19, "GRCh37"), (hg38, "GRCh38")] {
-        let reference = ReferenceGenome::open(&path, None)?;
+    for build in ["GRCh37", "GRCh38"] {
+        let reference = load_source_reference(build)?;
         for chrom in ["chr1", "chr9", "chr18"] {
             let shared = (20_001..).step_by(100).take(1_500);
             let telling = (75_000_001..).step_by(101).take(200);
-            let mut positions = Vec::new();
-            let mut refs = Vec::new();
+            let (mut records, mut export) = (Vec::new(), Vec::new());
             for position in shared.chain(telling) {
                 let base = reference.base(chrom, position)?;
                 if "ACGT".contains(base) {
-                    positions.push(position);
-                    refs.push(base);
+                    records.push(format!("{chrom} {position} . {base} . . . . GT 0/0"));
+                    export.push(Record {
+                        id: None,
+                        chromosome: chrom.to_string(),
+                        position,
+                        genotype: format!("{base}{base}"),
+                        metrics: None,
+                    });
                 }
             }
-            write_vcf(input.path(), chrom, &positions, &refs)?;
-            let from_vcf = detect_build_from_variant_file(input.path(), InputFormat::Vcf)?;
-            let export: Vec<Record> = positions
-                .iter()
-                .zip(&refs)
-                .map(|(position, base)| Record {
-                    id: None,
-                    chromosome: chrom.to_string(),
-                    position: *position,
-                    genotype: format!("{base}{base}"),
-                    metrics: None,
-                })
-                .collect();
-            for detection in [from_vcf.unwrap(), detect_build_from_dtc(&export)?] {
+            let input = write_vcf(&temp, "", &records.join("\n"))?;
+            let from_vcf = detect_build_from_variant_file(&input, InputFormat::Vcf)?.unwrap();
+            for detection in [from_vcf, detect_build_from_dtc(&export)?] {
                 assert_eq!(detection.detected_build, build, "{chrom}: {detection:?}");
-                assert!((100..=200).contains(&detection.sites), "{chrom}: {detection:?}");
+                let is_clear = detection.build_confidence() > DEFAULT_MIN_BUILD_CONFIDENCE;
                 assert!(
-                    detection.build_confidence() > DEFAULT_MIN_BUILD_CONFIDENCE,
+                    is_clear && (100..=200).contains(&detection.sites),
                     "{chrom}: {detection:?}"
                 );
             }
@@ -218,153 +189,67 @@ fn sites_that_are_the_same_in_both_builds_do_not_count_for_detection() -> Result
 
 #[test]
 #[serial]
-fn vcf_build_detection_triggers_liftover() -> Result<()> {
+fn a_vcf_is_lifted_only_if_it_is_from_the_other_build() -> Result<()> {
     let temp = TempDir::new()?;
-    let (hg19_path, hg38_path) = ensure_reference_paths()?;
-    let hg19 = ReferenceGenome::open(&hg19_path, None)?;
-    let hg38 = ReferenceGenome::open(&hg38_path, None)?;
-
+    let hg19 = load_source_reference("GRCh37")?;
+    let hg38 = load_source_reference("GRCh38")?;
     let chain = ChainRegistry::new()?.get_chain("GRCh37", "GRCh38")?;
-    let chrom = "chr1";
-    let positions = find_positions_with_base_diff(&hg19, &hg38, Some(&chain), chrom, 20)?;
-    let refs: Vec<char> = positions
-        .iter()
-        .map(|pos| hg19.base(chrom, *pos).unwrap().to_ascii_uppercase())
-        .collect();
-
-    let input_vcf = temp.child("input_hg19.vcf");
-    write_vcf(input_vcf.path(), chrom, &positions, &refs)?;
-
-    let output_vcf = temp.child("output_hg38.vcf");
-    let config = base_config(
-        input_vcf.path().to_path_buf(),
-        hg38_path.clone(),
-        output_vcf.path().to_path_buf(),
-    );
-    let summary = convert_dtc_file(config)?;
-    assert_eq!(summary.emitted_records, positions.len());
-
-    let first_pos = positions[0];
-    let (expected_chrom, expected_pos_0, _) = chain
-        .lift(chrom, first_pos - 1)
-        .map_err(|e| anyhow::anyhow!("failed to lift expected position: {:?}", e))?;
-    let expected_pos = expected_pos_0 + 1;
-    let expected_id = format!("rs{}", first_pos);
-
-    let output_data = std::fs::read_to_string(output_vcf.path())?;
-    let (actual_chrom, actual_pos) =
-        find_record_by_id(&output_data, &expected_id).context("missing lifted record")?;
-
-    assert_eq!(actual_chrom, expected_chrom);
-    assert_eq!(actual_pos, expected_pos);
-
-    Ok(())
-}
-
-#[test]
-#[serial]
-fn vcf_build_detection_skips_liftover_when_matching() -> Result<()> {
-    let temp = TempDir::new()?;
-    let (hg19_path, hg38_path) = ensure_reference_paths()?;
-    let hg19 = ReferenceGenome::open(&hg19_path, None)?;
-    let hg38 = ReferenceGenome::open(&hg38_path, None)?;
-
-    let chrom = "chr1";
-    let positions = find_positions_with_base_diff(&hg19, &hg38, None, chrom, 20)?;
-    let refs: Vec<char> = positions
-        .iter()
-        .map(|pos| hg38.base(chrom, *pos).unwrap().to_ascii_uppercase())
-        .collect();
-
-    let input_vcf = temp.child("input_hg38.vcf");
-    write_vcf(input_vcf.path(), chrom, &positions, &refs)?;
-
-    let output_vcf = temp.child("output_hg38.vcf");
-    let config = base_config(
-        input_vcf.path().to_path_buf(),
-        hg38_path.clone(),
-        output_vcf.path().to_path_buf(),
-    );
-    let summary = convert_dtc_file(config)?;
-    assert_eq!(summary.emitted_records, positions.len());
-
-    let first_pos = positions[0];
-    let expected_id = format!("rs{}", first_pos);
-    let output_data = std::fs::read_to_string(output_vcf.path())?;
-    let (actual_chrom, actual_pos) =
-        find_record_by_id(&output_data, &expected_id).context("missing record")?;
-
-    assert_eq!(actual_chrom, chrom);
-    assert_eq!(actual_pos, first_pos);
-
-    Ok(())
-}
-
-/// Convert `records`, with `meta` in their header, against a genome that reads A except for
-/// `other`: position, alleles and genotype of each row, and the summary.
-fn convert_against(
-    contig: (&str, usize),
-    other: Option<(usize, char)>,
-    meta: &str,
-    records: &str,
-    change: impl FnOnce(&mut ConversionConfig),
-) -> Result<(Vec<String>, ConversionSummary)> {
-    let temp = TempDir::new()?;
-    let (name, length) = contig;
-    let mut genome = "A".repeat(length);
-    if let Some((position, base)) = other {
-        genome.replace_range(position - 1..position, &base.to_string());
+    let positions = telling_positions(&hg19, &hg38)?;
+    let mut lifted = BTreeMap::new();
+    for position in &positions {
+        let place = chain.lift("chr1", position - 1);
+        let (contig, place, _) = place.map_err(|error| anyhow!("{error:?}"))?;
+        lifted.insert(format!("rs{position}"), format!("{contig}:{}", place + 1));
     }
-    let reference = temp.child("ref.fa");
-    reference.write_str(&format!(">{name}\n{genome}\n"))?;
-    let input = temp.child("input.vcf");
-    let columns = "#CHROM POS ID REF ALT QUAL FILTER INFO FORMAT S1";
-    let text = format!("{columns}\n{records}\n").replace(' ', "\t");
-    input.write_str(&format!("##fileformat=VCFv4.2\n{meta}{text}"))?;
-
-    let output = temp.child("output.vcf").path().to_path_buf();
-    let mut config = base_config(
-        input.path().to_path_buf(),
-        reference.path().to_path_buf(),
-        output.clone(),
-    );
-    config.standardize = true;
-    config.sex = Some(Sex::Female);
-    change(&mut config);
-    let summary = convert_dtc_file(config)?;
-    let rows = std::fs::read_to_string(&output)?
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .map(|line| line.split('\t').collect::<Vec<_>>())
-        .map(|row| format!("{} {}>{} {}", row[1], row[3], row[4], row[9]))
+    let kept: BTreeMap<_, _> = positions
+        .iter()
+        .map(|position| (format!("rs{position}"), format!("chr1:{position}")))
         .collect();
-    Ok((rows, summary))
+    assert_ne!(lifted, kept);
+    for (source, expected) in [(&hg19, lifted), (&hg38, kept)] {
+        let input = write_vcf(&temp, "", &records_at(source, &positions)?)?;
+        let mut config = config_for(&input, hg38.path());
+        config.input_build = None;
+        config.sex = None;
+        let (rows, summary) = convert(config)?;
+        let places: BTreeMap<_, _> = rows
+            .into_iter()
+            .map(|row| (row[2].clone(), format!("{}:{}", row[0], row[1])))
+            .collect();
+        assert_eq!(places, expected);
+        assert_eq!(summary.emitted_records, positions.len());
+    }
+    Ok(())
 }
 
 /// UCSC's hg19 has an older mitochondrial sequence of 16,571 bases, with other bases at the same
 /// positions than the 16,569 that everyone else numbers on.
 #[test]
 fn a_mitochondrial_call_is_not_compared_with_the_other_sequence() -> Result<()> {
+    let temp = TempDir::new()?;
     let (hg19, revised) = (("chrM", 16_571), ("MT", 16_569));
     let old = "##contig=<ID=chrM,length=16571>\n";
     let new = "##contig=<ID=chrM,length=16569>\n";
-    for (reference, meta, contig, kept) in [
-        (hg19, "", "MT", None),
-        (hg19, "##contig=<ID=MT,length=16569>\n", "MT", None),
-        (hg19, new, "chrM", None),
-        (hg19, old, "chrM", Some("8860 G>A 0/0")),
-        (revised, "", "MT", Some("8860 G>A 0/0")),
-        (revised, new, "chrM", Some("8860 G>A 0/0")),
-        (revised, old, "chrM", None),
+    for (genome, meta, contig, is_kept) in [
+        (hg19, "", "MT", false),
+        (hg19, "##contig=<ID=MT,length=16569>\n", "MT", false),
+        (hg19, new, "chrM", false),
+        (hg19, old, "chrM", true),
+        (revised, "", "MT", true),
+        (revised, new, "chrM", true),
+        (revised, old, "chrM", false),
     ] {
         let record = format!("{contig} 8860 . A G . PASS . GT 1/1");
-        let (rows, summary) =
-            convert_against(reference, Some((8860, 'G')), meta, &record, |config| {
-                config.assembly = "GRCh37".into();
-                config.input_build = Some("GRCh37".into());
-            })?;
-        assert_eq!(rows, Vec::from_iter(kept), "{reference:?} {meta}{record}");
-        assert_eq!(summary.reference_failures, usize::from(kept.is_none()));
+        let input = write_vcf(&temp, meta, &record)?;
+        let reference = write_genome(&temp, genome, Some((8860, "G")))?;
+        let mut config = config_for(&input, &reference);
+        config.assembly = "GRCh37".into();
+        config.standardize = true;
+        let (rows, summary) = convert(config)?;
+        let written = calls(&rows);
+        let expected = Vec::from_iter(is_kept.then_some("8860 G>A 0/0"));
+        assert_eq!(written, expected, "{genome:?} {meta}{record}");
+        assert_eq!(summary.reference_failures, usize::from(!is_kept));
     }
     Ok(())
 }
@@ -372,12 +257,14 @@ fn a_mitochondrial_call_is_not_compared_with_the_other_sequence() -> Result<()> 
 #[test]
 #[serial]
 fn grch38s_chrm_keeps_its_positions_without_a_contig_length() -> Result<()> {
-    let record = "chrM 1000 . A G . PASS . GT 1/1";
-    let (rows, _) = convert_against(("MT", 16_569), None, "", record, |config| {
-        config.assembly = "GRCh37".into();
-        config.input_build = Some("GRCh38".into());
-    })?;
-    assert_eq!(rows, ["1000 A>G 1/1"]);
+    let temp = TempDir::new()?;
+    let input = write_vcf(&temp, "", "chrM 1000 . A G . PASS . GT 1/1")?;
+    let reference = write_genome(&temp, ("MT", 16_569), None)?;
+    let mut config = config_for(&input, &reference);
+    config.assembly = "GRCh37".into();
+    config.input_build = Some("GRCh38".into());
+    config.standardize = true;
+    assert_eq!(calls(&convert(config)?.0), ["1000 A>G 1/1"]);
     Ok(())
 }
 
@@ -385,48 +272,43 @@ fn grch38s_chrm_keeps_its_positions_without_a_contig_length() -> Result<()> {
 #[test]
 #[serial]
 fn sites_that_a_lifted_input_does_not_name_are_never_filled_in() -> Result<()> {
-    let (_, hg38) = ensure_reference_paths()?;
-    let genome = ReferenceGenome::open(&hg38, None)?;
-    let alleles = |position| -> Result<(char, char)> {
-        let base = genome.base("1", position)?;
-        Ok((base, other_bases(base)[0]))
+    let temp = TempDir::new()?;
+    let hg38 = load_source_reference("GRCh38")?;
+    let site = |position| -> Result<(char, char)> {
+        let base = hg38.base("1", position)?;
+        Ok((base, if base == 'A' { 'C' } else { 'A' }))
     };
-    let (base, alt) = alleles(1_064_620)?;
+    let (base, alt) = site(1_064_620)?;
     let lifted = format!("1064620 {base}>{alt} 0/1");
-    let call = format!("1 1000000 . {base} {alt} . PASS . GT 0/1");
-    let (block_base, block_alt) = alleles(1_064_750)?;
+    let variant = format!("1 1000000 . {base} {alt} . PASS . GT 0/1");
+    let (block_base, block_alt) = site(1_064_750)?;
     let block = format!("1 1000130 . {block_base} . . . END=1000200 GT 0/0");
-    let complete = "##pgsAbsentGenotypes=HomRef\n";
-    let dir = TempDir::new()?;
-    let panel = dir.child("panel.vcf");
-    panel.write_str(&format!(
+    let panel = temp.path().join("panel.vcf");
+    let sites = format!(
         "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
-         1\t1064620\t.\t{base}\t{alt}\t.\t.\t.\n\
-         1\t1064750\t.\t{block_base}\t{block_alt}\t.\t.\t.\n",
-    ))?;
+1\t1064620\t.\t{base}\t{alt}\t.\t.\t.\n1\t1064750\t.\t{block_base}\t{block_alt}\t.\t.\t.\n"
+    );
+    fs::write(&panel, sites)?;
     for (meta, records, is_complete) in [
-        ("", call.clone(), false),
-        (complete, call.clone(), true),
-        ("", format!("{call}\n{block}"), true),
+        ("", variant.clone(), false),
+        ("##pgsAbsentGenotypes=HomRef\n", variant.clone(), true),
+        ("", format!("{variant}\n{block}"), true),
     ] {
-        let convert = |panel: Option<PathBuf>| {
-            convert_against(("1", 1), None, meta, &records, |config| {
-                config.reference_fasta = Some(hg38.clone());
-                config.input_build = Some("GRCh37".into());
-                config.panel = panel;
-            })
-        };
-        let (rows, summary) = convert(None)?;
-        assert!(rows.contains(&lifted), "{meta}{records}");
+        let input = write_vcf(&temp, meta, &records)?;
+        let mut config = config_for(&input, hg38.path());
+        let (rows, summary) = convert(config.clone())?;
+        assert!(calls(&rows).contains(&lifted), "{meta}{records}");
         let added = summary.changed_reference_records;
         assert_eq!(rows.len(), 1 + added, "{meta}{records}");
         assert!(added > 0 || meta.is_empty(), "{meta}{records}");
-        let with_panel = convert(Some(panel.path().to_path_buf()));
+
+        config.panel = Some(panel.clone());
+        let with_panel = convert(config);
         if is_complete {
             let error = format!("{:#}", with_panel.unwrap_err());
             assert!(error.contains("homozygous reference sites"), "{error}");
         } else {
-            assert!(with_panel?.0.contains(&lifted));
+            assert!(calls(&with_panel?.0).contains(&lifted));
         }
     }
     Ok(())
@@ -437,22 +319,14 @@ fn sites_that_a_lifted_input_does_not_name_are_never_filled_in() -> Result<()> {
 #[serial]
 fn a_call_without_a_read_stays_missing_where_the_reference_changed() -> Result<()> {
     let temp = TempDir::new()?;
-    let (_, hg38) = ensure_reference_paths()?;
-    let input = temp.child("input.vcf");
-    let output = temp.child("output.vcf").path().to_path_buf();
+    let hg38 = load_source_reference("GRCh38")?;
     for (alt, meta) in [("C", ""), ("G", "##pgsAbsentGenotypes=HomRef\n")] {
-        let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
-        let record = format!("chr1\t169519049\t.\tT\t{alt}\t.\t.\t.\tGT:DP\t0/0:0\n");
-        input.write_str(&format!("##fileformat=VCFv4.2\n{meta}{columns}{record}"))?;
-        let mut config = base_config(input.path().to_path_buf(), hg38.clone(), output.clone());
-        config.input_build = Some("GRCh37".into());
-        config.sex = Some(Sex::Female);
-        convert_dtc_file(config)?;
-        let written = std::fs::read_to_string(&output)?;
-        let row = written.lines().find(|line| line.contains("\t169549811\t"));
-        let row: Vec<&str> = row.expect("factor V").split('\t').collect();
-        let genotype = row[9].split(':').next();
-        assert_eq!((row[3], row[4], genotype), ("C", "T", Some("./.")), "{alt}");
+        let record = format!("chr1 169519049 . T {alt} . . . GT:DP 0/0:0");
+        let input = write_vcf(&temp, meta, &record)?;
+        let (rows, _) = convert(config_for(&input, hg38.path()))?;
+        let written = calls(&rows);
+        let factor_v = written.iter().find(|call| call.starts_with("169549811 "));
+        assert_eq!(factor_v.unwrap(), "169549811 C>T ./.", "{alt}");
     }
     Ok(())
 }
@@ -462,27 +336,15 @@ fn a_call_without_a_read_stays_missing_where_the_reference_changed() -> Result<(
 #[serial]
 fn a_complete_file_gets_records_where_the_reference_changed() -> Result<()> {
     let temp = TempDir::new()?;
-    let (_, hg38) = ensure_reference_paths()?;
-    let input = temp.child("input.vcf");
-    let output = temp.child("output.vcf").path().to_path_buf();
+    let hg38 = load_source_reference("GRCh38")?;
     for (meta, expected) in [
         ("##pgsAbsentGenotypes=HomRef\n", Some("C>T REFCHANGED 1/1")),
         ("", None),
     ] {
-        let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
-        let record = "chr1\t169519048\t.\tC\t<DEL>\t.\t.\t.\tGT\t0/1\n";
-        input.write_str(&format!("##fileformat=VCFv4.2\n{meta}{columns}{record}"))?;
-        let mut config = base_config(input.path().to_path_buf(), hg38.clone(), output.clone());
-        config.input_build = Some("GRCh37".into());
-        config.sex = Some(Sex::Female);
-        let summary = convert_dtc_file(config)?;
-
-        let written = std::fs::read_to_string(&output)?;
-        let rows: Vec<Vec<&str>> = written
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .map(|line| line.split('\t').collect())
-            .collect();
+        let record = "chr1 169519048 . C <DEL> . . . GT 0/1";
+        let config = config_for(&write_vcf(&temp, meta, record)?, hg38.path());
+        let output = config.output.clone();
+        let (rows, summary) = convert(config)?;
         // The one record of the input is not written, and the counts say so.
         assert_eq!(summary.changed_reference_records, rows.len());
         assert_eq!((summary.total_records, summary.emitted_records), (1, 0));
@@ -490,7 +352,8 @@ fn a_complete_file_gets_records_where_the_reference_changed() -> Result<()> {
         let found = rows.iter().find(|row| row[1] == "169549811");
         let found = found.map(|row| format!("{}>{} {} {}", row[3], row[4], row[7], row[9]));
         assert_eq!(found.as_deref(), expected);
-        assert_eq!(written.contains("##INFO=<ID=REFCHANGED,"), expected.is_some());
+        let is_described = fs::read_to_string(output)?.contains("##INFO=<ID=REFCHANGED,");
+        assert_eq!(is_described, expected.is_some());
     }
     Ok(())
 }

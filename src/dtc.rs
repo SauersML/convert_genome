@@ -277,72 +277,44 @@ fn parse_record(line: &str) -> Result<Record, ParseErrorKind> {
     })
 }
 
-/// Lossless on-disk form for the external sorter: a tab-separated line of every field, unlike
-/// the input formats, which [`parse_record`] tells apart by their number of fields.
-impl Record {
-    pub fn to_spill_line(&self) -> String {
-        fn num(v: Option<f32>) -> String {
-            v.map(|x| x.to_string()).unwrap_or_default()
-        }
-        let m = self.metrics.unwrap_or_default();
-        format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            self.id.as_deref().unwrap_or("."),
-            self.chromosome,
-            self.position,
-            self.genotype,
-            num(m.baf),
-            num(m.lrr),
-            num(m.gencall),
-            num(m.gentrain),
-        )
-    }
-
-    /// `None` when the line is not one that `to_spill_line` writes: the spill file is corrupt.
-    pub fn from_spill_line(line: &str) -> Option<Record> {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [
-            id,
-            chromosome,
-            position,
-            genotype,
-            baf,
-            lrr,
-            gencall,
-            gentrain,
-        ] = fields[..]
-        else {
-            return None;
-        };
-        let metric = |text: &str| text.parse().ok().filter(|value: &f32| value.is_finite());
-        Some(Record {
-            id: (!matches!(id, "." | "")).then(|| id.to_string()),
-            chromosome: chromosome.to_string(),
-            position: position.parse().ok()?,
-            genotype: genotype.to_string(),
-            metrics: ArrayMetrics {
-                baf: metric(baf),
-                lrr: metric(lrr),
-                gencall: metric(gencall),
-                gentrain: metric(gentrain),
-            }
-            .or_none(),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parse_basic_record() {
-        let record = parse_record("rs1\t1\t42\tAG").expect("parse");
-        assert_eq!(record.id.as_deref(), Some("rs1"));
-        assert_eq!(record.chromosome, "1");
-        assert_eq!(record.position, 42);
-        assert_eq!(record.genotype, "AG");
-        assert_eq!(record.metrics, None);
+    fn the_columns_of_every_vendor_are_read() {
+        for (line, id, genotype) in [
+            ("rs1\t1\t100\tAG", Some("rs1"), "AG"),
+            (".\t1\t100\tAA", None, "AA"),
+            // MyHeritage
+            ("\"rs1\",\"1\",\"100\",\"AA\"", Some("rs1"), "AA"),
+            // AncestryDNA
+            ("rs1\t1\t100\tA\tG", Some("rs1"), "A/G"),
+            // deCODEme, with the variant and the strand
+            ("rs1\tvar\t1\t100\t-\tA", Some("rs1"), "T"),
+            // Punctuation that a VCF allows in an ID
+            ("1:100:A:G\t1\t100\tAA", Some("1:100:A:G"), "AA"),
+            ("rs1,SNP1-100\t1\t100\tA\tG", Some("rs1,SNP1-100"), "A/G"),
+        ] {
+            let expected = Record {
+                id: id.map(String::from),
+                ..record(genotype)
+            };
+            assert_eq!(parse_record(line).unwrap(), expected, "{line}");
+        }
+        // A no-break space gets through the split, and no VCF can hold it.
+        let error = parse_record("rs1\u{00a0}x,1,100,AA").unwrap_err();
+        assert!(matches!(error, ParseErrorKind::InvalidId(_)));
+    }
+
+    fn record(genotype: &str) -> Record {
+        Record {
+            id: None,
+            chromosome: "1".into(),
+            position: 100,
+            genotype: genotype.into(),
+            metrics: None,
+        }
     }
 
     #[test]
@@ -352,14 +324,7 @@ mod tests {
             "--", "00", "??", "NN", "nn", "..", "0/0", "-/-", "./.", "N/N", "NA/NA", "NoCall",
         ] {
             assert_eq!(parse_genotype(raw), missing, "{raw}");
-            let record = Record {
-                id: None,
-                chromosome: "Y".into(),
-                position: 1,
-                genotype: raw.into(),
-                metrics: None,
-            };
-            assert!(record.is_missing(), "{raw}");
+            assert!(record(raw).is_missing(), "{raw}");
         }
         assert_eq!(
             parse_genotype("AN"),
@@ -378,64 +343,6 @@ mod tests {
     }
 
     #[test]
-    fn spill_line_round_trips_without_metrics() {
-        let rec = Record {
-            id: Some("rs1".into()),
-            chromosome: "X".into(),
-            position: 12345,
-            genotype: "AG".into(),
-            metrics: None,
-        };
-        let back = Record::from_spill_line(&rec.to_spill_line()).expect("round-trip");
-        assert_eq!(back, rec);
-        // A missing id round-trips to None, too.
-        let anon = Record {
-            id: None,
-            chromosome: "1".into(),
-            position: 1,
-            genotype: "--".into(),
-            metrics: None,
-        };
-        assert_eq!(Record::from_spill_line(&anon.to_spill_line()), Some(anon));
-    }
-
-    #[test]
-    fn spill_line_round_trips_metrics() {
-        let rec = Record {
-            id: Some("rs9".into()),
-            chromosome: "12".into(),
-            position: 88675,
-            genotype: "CT".into(),
-            metrics: Some(ArrayMetrics {
-                baf: Some(0.4653),
-                lrr: Some(-0.0240),
-                gencall: Some(0.8985),
-                gentrain: Some(0.8622),
-            }),
-        };
-        let back = Record::from_spill_line(&rec.to_spill_line()).expect("round-trip");
-        assert_eq!(back, rec);
-    }
-
-    #[test]
-    fn spill_line_round_trips_partial_metrics() {
-        let rec = Record {
-            id: Some("rs9".into()),
-            chromosome: "12".into(),
-            position: 88675,
-            genotype: "CT".into(),
-            metrics: Some(ArrayMetrics {
-                baf: Some(0.5),
-                lrr: None,
-                gencall: None,
-                gentrain: None,
-            }),
-        };
-        let back = Record::from_spill_line(&rec.to_spill_line()).expect("round-trip");
-        assert_eq!(back, rec);
-    }
-
-    #[test]
     fn reader_skips_comments_and_detects_build() {
         let data = b"#comment\n# Build 37\nrs1\t1\t10\tAA\n";
         let mut reader = Reader::new(&data[..]);
@@ -443,67 +350,5 @@ mod tests {
         assert_eq!(record.position, 10);
         assert!(reader.has_warned_build);
         assert!(reader.next().is_none());
-    }
-
-    #[test]
-    fn parses_csv_quoted() {
-        // MyHeritage style
-        let line = "\"rs123\",\"1\",\"100\",\"AA\"";
-        let record = parse_record(line).unwrap();
-        assert_eq!(record.id.as_deref(), Some("rs123"));
-        assert_eq!(record.chromosome, "1");
-        assert_eq!(record.position, 100);
-        assert_eq!(record.genotype, "AA");
-    }
-
-    #[test]
-    fn a_comma_in_the_id_of_a_tab_separated_line_does_not_split_it() {
-        let record = parse_record("rs10,SNP1-752566\t1\t752566\tA\tG").unwrap();
-        assert_eq!(record.id.as_deref(), Some("rs10,SNP1-752566"));
-        assert_eq!((record.chromosome.as_str(), record.position), ("1", 752566));
-        assert_eq!(record.genotype, "A/G");
-    }
-
-    #[test]
-    fn parses_ancestry_5col() {
-        // AncestryDNA style: ID, Chr, Pos, A1, A2
-        let line = "rs123\t1\t100\tA\tG";
-        let record = parse_record(line).unwrap();
-        assert_eq!(record.genotype, "A/G");
-    }
-
-    #[test]
-    fn rejects_id_with_embedded_whitespace() {
-        // Tab/newline-split fields can't carry spaces, but other Unicode
-        // whitespace (e.g. a no-break space) can sneak through a CSV field and
-        // is equally rejected by the VCF ID grammar.
-        let err = parse_record("rs1\u{00a0}x,1,100,AA").unwrap_err();
-        assert!(matches!(err, ParseErrorKind::InvalidId(_)));
-    }
-
-    #[test]
-    fn accepts_normal_rsid() {
-        // Regression guard: ordinary IDs (and the missing-ID sentinels) must
-        // still parse fine after adding ID validation.
-        assert_eq!(
-            parse_record("rs123\t1\t100\tAA").unwrap().id.as_deref(),
-            Some("rs123")
-        );
-        assert_eq!(parse_record(".\t1\t100\tAA").unwrap().id, None);
-        // Colons and other punctuation that the VCF ID grammar allows are kept
-        // (synthetic IDs use ':' as a separator).
-        assert_eq!(
-            parse_record("1:100:A:G\t1\t100\tAA").unwrap().id.as_deref(),
-            Some("1:100:A:G")
-        );
-    }
-
-    #[test]
-    fn parses_decodeme_6col_flipped() {
-        // deCODEme style: ID, Var, Chr, Pos, Strand, Geno
-        // Strand - means flip A->T
-        let line = "rs123\tvar\t1\t100\t-\tA";
-        let record = parse_record(line).unwrap();
-        assert_eq!(record.genotype, "T"); // Flipped from A
     }
 }

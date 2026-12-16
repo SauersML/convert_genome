@@ -25,7 +25,6 @@ python = ["dep:pyo3", "pyo3/extension-module", "pyo3/abi3-py39"]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 noodles = { version = "0.101", features = ["bcf", "vcf", "fasta", "bgzf", "core"] }
-parking_lot = "0.12"
 rayon = "1.11"
 thiserror = "2.0"
 tracing = "0.1"
@@ -33,7 +32,6 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 time = { version = "0.3", features = ["formatting", "macros"] }
 # Before 1.1.10, a ZIP entry that is cut off read like a complete one.
 flate2 = "1.1.10"
-lru = "0.16"
 tempfile = "3.23"
 url = "2.5"
 zip = { version = "6.0", default-features = false, features = ["deflate"] }
@@ -58,23 +56,25 @@ curl = { version = "0.4", features = ["static-curl", "static-ssl"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 curl = { version = "0.4", default-features = false }
 
-[build-dependencies]
-regex = "1"
-walkdir = "2.5"
-
 [dev-dependencies]
-assert_cmd = "2.0"
-assert_fs = "1.1"
 criterion = "0.7"
 proptest = "1.9"
-pretty_assertions = "1.4"
-serde_json = "1.0"
 serial_test = "3.2"
-walkdir = "2.5"
 
 [[bench]]
 name = "conversion"
 harness = false
+
+[lints.rust]
+unused = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+ignore_without_reason = "deny"
+let_underscore_must_use = "deny"
+todo = "deny"
+unimplemented = "deny"
+used_underscore_binding = "deny"
 
 # The data-file tests convert whole genomes, which takes most of an hour unoptimized.
 # Overflow checks and debug assertions stay on.

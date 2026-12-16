@@ -121,7 +121,9 @@ pub(crate) struct ChangedBase {
 fn is_chromosome(name: &str) -> bool {
     let key = canonical_key(name);
     matches!(key.as_ref(), "X" | "Y" | "MT")
-        || key.parse().is_ok_and(|number: u8| (1..=22).contains(&number))
+        || key
+            .parse()
+            .is_ok_and(|number: u8| (1..=22).contains(&number))
 }
 
 /// A map of genomic intervals from Source to Destination.
@@ -288,11 +290,14 @@ impl ChainMap {
             if name.starts_with("chr") && is_chromosome(name) {
                 for block in blocks.iter() {
                     let place = landing(block);
-                    taken.entry(&block.val.dest_chrom).or_default().push(Interval {
-                        start: place.start,
-                        stop: place.end,
-                        val: (),
-                    });
+                    taken
+                        .entry(&block.val.dest_chrom)
+                        .or_default()
+                        .push(Interval {
+                            start: place.start,
+                            stop: place.end,
+                            val: (),
+                        });
                 }
             }
         }
@@ -530,10 +535,12 @@ impl<S> LiftoverAdapter<S> {
             let named = alleles[1..].iter().filter(|a| !is_unnamed(a));
             for alt in named.filter(|a| a.len() != alleles[0].len()) {
                 let (first, last) = self.indel_reach(&alleles[0], alt, &target_contig, position);
-                let mut lifts_to = |target: u64| {
+                let lifts_to = |target: u64| {
                     let source = match strand {
                         Strand::Forward => (source_start + target).checked_sub(lifted),
-                        Strand::Reverse => (source_start + ref_len + lifted).checked_sub(target + 1),
+                        Strand::Reverse => {
+                            (source_start + ref_len + lifted).checked_sub(target + 1)
+                        }
                     };
                     let place = (contig.clone(), target, strand);
                     source.is_some_and(|at| self.lift_span(&source_contig, at, 1) == Ok(place))
@@ -634,9 +641,7 @@ impl<S> LiftoverAdapter<S> {
     fn indel_reach(&self, reference: &str, alt: &str, contig: &str, position: u64) -> (u64, u64) {
         let (reference, alt) = (reference.as_bytes(), alt.as_bytes());
         let shorter = reference.len().min(alt.len());
-        let prefix = (0..shorter)
-            .take_while(|&i| reference[i] == alt[i])
-            .count();
+        let prefix = (0..shorter).take_while(|&i| reference[i] == alt[i]).count();
         let suffix = (1..=shorter - prefix)
             .take_while(|&i| reference[reference.len() - i] == alt[alt.len() - i])
             .count();
@@ -786,28 +791,7 @@ impl<S: VariantSource> VariantSource for LiftoverAdapter<S> {
 mod tests {
     use super::*;
 
-    use assert_fs::TempDir;
-    use assert_fs::prelude::*;
-
-    // Helper to create a dummy chain file
-    fn create_dummy_chain(dir: &TempDir, filename: &str, content: &str) -> PathBuf {
-        let path = dir.child(filename);
-        path.write_str(content).unwrap();
-        path.path().to_path_buf()
-    }
-
-    #[test]
-    fn test_chain_map_loading() {
-        let dir = TempDir::new().unwrap();
-        let chain_content = "chain 100 chr1 1000 + 0 100 chr1 1000 + 0 100 1\n100\n";
-        let chain_path = create_dummy_chain(&dir, "test.chain", chain_content);
-
-        let chain_map = ChainMap::load(chain_path).unwrap();
-        assert!(chain_map.map.contains_key("chr1"));
-        let lapper = chain_map.map.get("chr1").unwrap();
-        assert_eq!(lapper.len(), 1);
-        assert_eq!(&*lapper.iter().next().unwrap().val.dest_chrom, "chr1");
-    }
+    use tempfile::TempDir;
 
     #[test]
     fn a_cut_or_damaged_chain_file_is_an_error() {
@@ -834,134 +818,31 @@ mod tests {
     }
 
     #[test]
-    fn test_lift_point_forward() {
-        let dir = TempDir::new().unwrap();
-        // chr1:100-200 maps to chr1:200-300 on + strand
-        let chain_content = "chain 100 chr1 1000 + 100 200 chr1 1000 + 200 300 1\n100 0 0\n";
-        let chain_path = create_dummy_chain(&dir, "fwd.chain", chain_content);
-        let chain_map = ChainMap::load(chain_path).unwrap();
-
-        // 0-based input. 100 -> 200
-        let (chrom, pos, strand) = chain_map.lift("chr1", 100).unwrap();
-        assert_eq!(chrom, "chr1");
-        assert_eq!(pos, 200);
-        assert_eq!(strand, Strand::Forward);
-
-        // 150 -> 250
-        let (_, pos, _) = chain_map.lift("chr1", 150).unwrap();
-        assert_eq!(pos, 250);
-    }
-
-    #[test]
-    fn test_lift_point_reverse() {
-        let dir = TempDir::new().unwrap();
-        // chr1:100-200 maps to chr1:200-300 on - strand
-        // qStart=200, qEnd=300, qSize=1000.
-        // If qStrand is -, coords in chain are reversed.
-
-        let chain_content = "chain 100 chr1 1000 + 100 200 chr1 1000 - 100 200 1\n100 0 0\n";
-        let chain_path = create_dummy_chain(&dir, "rev.chain", chain_content);
-        let chain_map = ChainMap::load(chain_path).unwrap();
-
-        // Input 100 (start of block).
-        // Offset = 0.
-        // q_rev_pos = 100 + 0 = 100.
-        // physical_pos = size - 1 - q_rev_pos = 1000 - 1 - 100 = 899.
-        let (_, pos, strand) = chain_map.lift("chr1", 100).unwrap();
-        assert_eq!(strand, Strand::Reverse);
-        assert_eq!(pos, 899);
-
-        // Input 199 (end of block - 1).
-        // Offset = 99.
-        // q_rev_pos = 100 + 99 = 199.
-        // physical_pos = 1000 - 1 - 199 = 800.
-        let (_, pos, _) = chain_map.lift("chr1", 199).unwrap();
-        assert_eq!(pos, 800);
-    }
-
-    #[test]
-    fn test_liftover_adapter_round_trip() {
-        // Round trip requires two chains: A->B and B->A.
-        // A: chr1 size 1000.
-        // B: chr1 size 1000.
-        // Mapping: 100..200 -> 200..300 (Offset +100).
-
-        let dir = TempDir::new().unwrap();
-        let chain_ab_content = "chain 100 chr1 1000 + 100 200 chr1 1000 + 200 300 1\n100 0 0\n";
-        let chain_ba_content = "chain 100 chr1 1000 + 200 300 chr1 1000 + 100 200 1\n100 0 0\n";
-
-        let chain_ab_path = create_dummy_chain(&dir, "ab.chain", chain_ab_content);
-        let chain_ba_path = create_dummy_chain(&dir, "ba.chain", chain_ba_content);
-
-        let map_ab = Arc::new(ChainMap::load(chain_ab_path).unwrap());
-        let map_ba = Arc::new(ChainMap::load(chain_ba_path).unwrap());
-
-        // Create a dummy source record at 150.
-        // Should lift to 250.
-        // Then lift back to 150.
-
-        let (c2, p2, _) = map_ab.lift("chr1", 150).unwrap();
-        assert_eq!(p2, 250);
-
-        let (_, p3, _) = map_ba.lift(&c2, p2).unwrap();
-        assert_eq!(p3, 150);
-    }
-
-    #[test]
-    fn test_lift_unmapped_returns_error() {
-        let dir = TempDir::new().unwrap();
-        let chain_content = "chain 100 chr1 1000 + 100 200 chr1 1000 + 200 300 1\n100 0 0\n";
-        let chain_path = create_dummy_chain(&dir, "test.chain", chain_content);
-        let chain_map = ChainMap::load(chain_path).unwrap();
-
-        // Position outside the mapped interval should return Unmapped
-        let result = chain_map.lift("chr1", 50);
-        assert_eq!(result, Err(LiftoverError::Unmapped));
-
-        // Unknown chromosome should return Unmapped
-        let result = chain_map.lift("chr99", 150);
-        assert_eq!(result, Err(LiftoverError::Unmapped));
-    }
-
-    #[test]
-    fn test_lift_ambiguous_returns_error() {
-        let dir = TempDir::new().unwrap();
-        // Create overlapping intervals - same source maps to two destinations
-        // This simulates a segmental duplication scenario
-        let chain_content = concat!(
-            "chain 100 chr1 1000 + 100 200 chr1 1000 + 200 300 1\n",
-            "100 0 0\n",
-            "\n",
-            "chain 90 chr1 1000 + 100 200 chr2 1000 + 400 500 2\n",
-            "100 0 0\n",
-        );
-        let chain_path = create_dummy_chain(&dir, "ambig.chain", chain_content);
-        let chain_map = ChainMap::load(chain_path).unwrap();
-
-        // Position 150 maps to both chains - highest score chain should win
-        let (chrom, pos, strand) = chain_map.lift("chr1", 150).unwrap();
-        assert_eq!(chrom, "chr1");
-        assert_eq!(pos, 250);
-        assert_eq!(strand, Strand::Forward);
-    }
-
-    #[test]
-    fn test_lift_overlap_score_tie_is_ambiguous() {
-        let dir = TempDir::new().unwrap();
-        // Two overlapping chains with the same score but different IDs.
-        // This should fail-closed as ambiguous.
-        let chain_content = concat!(
-            "chain 100 chr1 1000 + 100 200 chr1 1000 + 200 300 1\n",
-            "100 0 0\n",
-            "\n",
-            "chain 100 chr1 1000 + 100 200 chr2 1000 + 400 500 2\n",
-            "100 0 0\n",
-        );
-        let chain_path = create_dummy_chain(&dir, "tie.chain", chain_content);
-        let chain_map = ChainMap::load(chain_path).unwrap();
-
-        let result = chain_map.lift("chr1", 150);
-        assert_eq!(result, Err(LiftoverError::Ambiguous));
+    fn a_position_lifts_over_its_best_chain() {
+        let forward = "chain 100 chr1 1000 + 100 200 chr1 1000 + 200 300 1\n100\n\n";
+        let reverse = "chain 100 chr1 1000 + 100 200 chr1 1000 - 100 200 1\n100\n\n";
+        let weaker = "chain 90 chr1 1000 + 100 200 chr2 1000 + 400 500 2\n100\n\n";
+        let equal = "chain 100 chr1 1000 + 100 200 chr2 1000 + 400 500 2\n100\n\n";
+        let (unmapped, ambiguous) = (LiftoverError::Unmapped, LiftoverError::Ambiguous);
+        for (chains, contig, position, expected) in [
+            ([forward, ""], "chr1", 100, Ok((200, Strand::Forward))),
+            ([forward, ""], "chr1", 150, Ok((250, Strand::Forward))),
+            ([forward, ""], "chr1", 50, Err(unmapped.clone())),
+            ([forward, ""], "chr99", 150, Err(unmapped)),
+            // The reverse strand counts from the end of the contig.
+            ([reverse, ""], "chr1", 100, Ok((899, Strand::Reverse))),
+            ([reverse, ""], "chr1", 199, Ok((800, Strand::Reverse))),
+            ([forward, weaker], "chr1", 150, Ok((250, Strand::Forward))),
+            ([forward, equal], "chr1", 150, Err(ambiguous)),
+        ] {
+            let chain = ChainMap::from_reader(chains.concat().as_bytes()).unwrap();
+            let expected = expected.map(|(place, strand)| ("chr1".to_string(), place, strand));
+            assert_eq!(
+                chain.lift(contig, position),
+                expected,
+                "{chains:?} {position}"
+            );
+        }
     }
 
     /// A source that yields one record.
@@ -992,15 +873,13 @@ mod tests {
         (contig, position): (&str, usize),
         (reference, alts): (&str, &[&str]),
         genotype: &str,
-    ) -> Result<String, crate::ConversionSummary> {
+    ) -> Result<String, Box<crate::ConversionSummary>> {
         use noodles::core::Position;
         use noodles::vcf::variant::record_buf::{Samples, samples::sample::Value};
 
         let dir = TempDir::new().unwrap();
-        let fasta = dir.child("target.fa");
-        fasta
-            .write_str(&format!(">{}\n{}\n", target.0, target.1))
-            .unwrap();
+        let fasta = dir.path().join("target.fa");
+        std::fs::write(&fasta, format!(">{}\n{}\n", target.0, target.1)).unwrap();
 
         let alts: Vec<String> = alts.iter().map(|a| a.to_string()).collect();
         let record = RecordBuf::builder()
@@ -1017,12 +896,12 @@ mod tests {
         let mut adapter = LiftoverAdapter::new(
             OneRecord(Some(record)),
             Arc::new(ChainMap::from_reader(chain.as_bytes()).unwrap()),
-            ReferenceGenome::open(fasta.path(), None).unwrap(),
+            ReferenceGenome::open(&fasta, None).unwrap(),
             mitochondrion_is_rcrs,
         );
         let mut summary = crate::ConversionSummary::default();
         let Some(lifted) = adapter.next_variant(&mut summary) else {
-            return Err(summary);
+            return Err(Box::new(summary));
         };
         let lifted = lifted.unwrap();
         let sample = lifted.samples().values().next().unwrap();
@@ -1049,7 +928,7 @@ mod tests {
         position: usize,
         alleles: (&str, &[&str]),
         genotype: &str,
-    ) -> Result<String, crate::ConversionSummary> {
+    ) -> Result<String, Box<crate::ConversionSummary>> {
         lift_one(
             chain,
             ("chr1", TARGET),
@@ -1189,9 +1068,9 @@ mod tests {
             .chain(["X".into(), "Y".into()])
             .map(|name| SAME_STRAND.replace("chr1", &format!("chr{name}")) + "\n")
             .collect();
-        create_dummy_chain(&dir, "hg19ToHg38.over.chain", &chains);
+        std::fs::write(dir.path().join("hg19ToHg38.over.chain"), &chains).unwrap();
         let cut = chains.split_once("chain 1000 chrY").unwrap().0;
-        create_dummy_chain(&dir, "hg38ToHg19.over.chain", cut);
+        std::fs::write(dir.path().join("hg38ToHg19.over.chain"), cut).unwrap();
         let registry = ChainRegistry {
             cache_dir: dir.path().to_path_buf(),
         };

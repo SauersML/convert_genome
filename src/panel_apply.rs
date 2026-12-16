@@ -577,12 +577,10 @@ pub fn apply_panel(
         0 => Some(record_ref.clone()),
         _ => record_alts.get(index - 1).cloned(),
     };
-    // One entry per allele of the genotype; `None` where it is missing.
-    let alleles: Vec<Option<String>> = match &gt {
-        Some(gt) => gt.alleles.iter().map(|a| a.and_then(allele_text)).collect(),
-        None => Vec::new(),
-    };
-    let called: Option<Vec<String>> = gt.as_ref().and_then(|_| alleles.iter().cloned().collect());
+    // `None` if any allele of the genotype is missing.
+    let called: Option<Vec<String>> = gt
+        .as_ref()
+        .and_then(|gt| gt.alleles.iter().map(|a| a.and_then(allele_text)).collect());
     let is_snv = record_ref.len() == 1 && record_alts.iter().all(|a| a.len() == 1);
 
     let mut panel_records = panel.original().get_all(&chrom, pos);
@@ -657,11 +655,11 @@ pub fn apply_panel(
     // A genotype that cannot be placed is emitted as missing on the first panel record's
     // alleles, so an imputation run treats the position as a known panel marker to impute
     // rather than an unknown one to discard.
-    let partly_called: Vec<String> = alleles.iter().flatten().cloned().collect();
-    if partly_called.is_empty() {
+    // That is also what imputation makes of a genotype with one allele missing.
+    let Some(called) = called.filter(|called| !called.is_empty()) else {
         place.panel.qc.no_call += 1;
         return vec![place.emit(&record, first, missing, None)];
-    }
+    };
 
     let mut union: Vec<String> = Vec::new();
     for alt in candidates.iter().flat_map(|site| &site.alt_alleles) {
@@ -677,24 +675,21 @@ pub fn apply_panel(
         _ => None,
     };
     let (resolution, class) = resolve_snv(
-        &partly_called,
+        &called,
         &record_ref,
         &union,
         alt_frequency,
         meta.strand_prior,
     );
     place.panel.qc.count(class);
-    let mut carried = partly_called.iter().filter(|allele| **allele != record_ref).peekable();
+    let mut carried = called.iter().filter(|allele| **allele != record_ref).peekable();
     let is_deleted = carried.peek().is_some() && carried.all(|allele| allele == "*");
-    let resolved: Vec<Option<String>> = match resolution {
+    let resolved: Vec<String> = match resolution {
         Resolution::Missing if !meta.strand_is_known || is_deleted => {
             return vec![place.emit(&record, first, missing, None)];
         }
-        Resolution::Keep | Resolution::Missing => alleles,
-        Resolution::Complement => alleles
-            .iter()
-            .map(|allele| allele.as_deref().map(complement_seq))
-            .collect(),
+        Resolution::Keep | Resolution::Missing => called,
+        Resolution::Complement => called.iter().map(|allele| complement_seq(allele)).collect(),
     };
 
     let sites = if meta.strand_is_known {
@@ -702,7 +697,6 @@ pub fn apply_panel(
     } else {
         let non_ref: Vec<&String> = resolved
             .iter()
-            .flatten()
             .filter(|allele| **allele != record_ref)
             .collect();
         let chosen = if non_ref.is_empty() {
@@ -727,14 +721,13 @@ pub fn apply_panel(
         };
         vec![*site]
     };
-    let called: Option<Vec<String>> = resolved.iter().cloned().collect();
     let on_site = |site: &PanelSite| {
-        let index = |allele: &String| site.allele_index(allele).unwrap_or(0);
+        let index = |allele: &String| Some(site.allele_index(allele).unwrap_or(0));
         let new_gt = Gt {
-            alleles: resolved.iter().map(|allele| allele.as_ref().map(index)).collect(),
+            alleles: resolved.iter().map(index).collect(),
             separators: gt.separators.clone(),
         };
-        place.emit(&record, site, new_gt.render(), called.clone())
+        place.emit(&record, site, new_gt.render(), Some(resolved.clone()))
     };
     sites.into_iter().map(on_site).collect()
 }

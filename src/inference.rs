@@ -16,7 +16,7 @@ use crate::cli::Sex;
 use crate::dtc::{self, Allele, Record as DtcRecord};
 use crate::harmonize::complement;
 use crate::input::{InputFormat, VariantFile};
-use crate::reference::{ReferenceError, canonical_key};
+use crate::reference::{ReferenceError, ReferenceGenome, canonical_key};
 use crate::source_ref::{canonical_build, load_source_reference};
 
 /// Telling sites compared; the match rates settle long before this many.
@@ -381,60 +381,29 @@ mod tests {
 
     #[test]
     fn test_classify_chromosome() {
-        assert_eq!(classify_chromosome("1"), infer_sex::Chromosome::Autosome);
-        assert_eq!(
-            classify_chromosome("chr22"),
-            infer_sex::Chromosome::Autosome
-        );
-        assert_eq!(classify_chromosome("X"), infer_sex::Chromosome::X);
-        assert_eq!(classify_chromosome("chrY"), infer_sex::Chromosome::Y);
-        assert_eq!(classify_chromosome("23"), infer_sex::Chromosome::X);
-        assert_eq!(classify_chromosome("24"), infer_sex::Chromosome::Y);
-        assert_eq!(classify_chromosome("25"), infer_sex::Chromosome::X);
-        assert_eq!(classify_chromosome("XY"), infer_sex::Chromosome::X);
-        assert_eq!(classify_chromosome("26"), infer_sex::Chromosome::Autosome);
-        assert_eq!(classify_chromosome("chrM"), infer_sex::Chromosome::Autosome);
+        use infer_sex::Chromosome::{Autosome, X, Y};
+        for (names, expected) in [
+            (&["1", "chr22", "26", "chrM"][..], Autosome),
+            (&["X", "23", "25", "XY"], X),
+            (&["chrY", "24"], Y),
+        ] {
+            for name in names {
+                assert_eq!(classify_chromosome(name), expected, "{name}");
+            }
+        }
     }
 
     #[test]
     fn test_is_heterozygous() {
-        assert!(is_heterozygous("AG"));
-        assert!(is_heterozygous("A/G"));
-        assert!(!is_heterozygous("AA"));
-        assert!(!is_heterozygous("--"));
-        assert!(!is_heterozygous("A"));
-    }
-
-    #[test]
-    fn test_infer_sex_indeterminate_without_sex_chromosomes() {
-        let records = vec![
-            DtcRecord {
-                id: Some("rs1".to_string()),
-                chromosome: "1".to_string(),
-                position: 100,
-                genotype: "AA".to_string(),
-                metrics: None,
-            },
-            DtcRecord {
-                id: Some("rs2".to_string()),
-                chromosome: "2".to_string(),
-                position: 200,
-                genotype: "GG".to_string(),
-                metrics: None,
-            },
-            DtcRecord {
-                id: Some("rs3".to_string()),
-                chromosome: "3".to_string(),
-                position: 300,
-                genotype: "TT".to_string(),
-                metrics: None,
-            },
-        ];
-
-        let sex = infer_sex_detail_from_records(&records, "GRCh38")
-            .unwrap()
-            .sex;
-        assert_eq!(sex, Sex::Unknown);
+        for (genotype, expected) in [
+            ("AG", true),
+            ("A/G", true),
+            ("AA", false),
+            ("--", false),
+            ("A", false),
+        ] {
+            assert_eq!(is_heterozygous(genotype), expected, "{genotype}");
+        }
     }
 
     /// 200 autosomal sites and 200 on X outside the pseudoautosomal regions, every
@@ -464,28 +433,26 @@ mod tests {
         records
     }
 
+    fn sex(records: &[DtcRecord]) -> Sex {
+        let detail = infer_sex_detail_from_records(records, "GRCh37");
+        detail.unwrap().sex
+    }
+
     #[test]
     fn slash_separated_y_no_calls_are_not_y_calls() {
         // AncestryDNA writes a no-call as two zeros, read here as 0/0.
-        let sex = |x_is_diploid, y| {
-            infer_sex_detail_from_records(&sex_records(x_is_diploid, Some(y)), "GRCh37")
-                .unwrap()
-                .sex
-        };
-        assert_eq!(sex(true, "0/0"), Sex::Female);
-        assert_eq!(sex(true, "--"), Sex::Female);
-        assert_eq!(sex(false, "A/A"), Sex::Male);
+        assert_eq!(sex(&sex_records(true, Some("0/0"))), Sex::Female);
+        assert_eq!(sex(&sex_records(true, Some("--"))), Sex::Female);
+        assert_eq!(sex(&sex_records(false, Some("A/A"))), Sex::Male);
     }
 
     #[test]
     fn a_file_without_y_sites_is_female_only_when_x_is_diploid() {
-        let sex = |x_is_diploid| {
-            infer_sex_detail_from_records(&sex_records(x_is_diploid, None), "GRCh37")
-                .unwrap()
-                .sex
-        };
-        assert_eq!(sex(true), Sex::Female);
-        assert_eq!(sex(false), Sex::Unknown);
+        assert_eq!(sex(&sex_records(true, None)), Sex::Female);
+        assert_eq!(sex(&sex_records(false, None)), Sex::Unknown);
+        let mut autosomes = sex_records(true, None);
+        autosomes.retain(|record| record.chromosome == "1");
+        assert_eq!(sex(&autosomes), Sex::Unknown);
     }
 
     #[test]

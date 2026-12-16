@@ -199,7 +199,7 @@ fn a_record_that_names_no_alt_is_a_reference_call_when_there_was_data() -> Resul
         ("<NON_REF> . . . GT:GQ 0/0:0", "./."),
         (". . . . GT:DP 0/0:9", "0/0"),
         (". . . . GT:DP 0/0:0", "./."),
-        ("G,<NON_REF> . . . GT 1/2", "1/."),
+        ("G,<NON_REF> . . . GT 1/2", "./."),
         ("<NON_REF>,G . . . GT 0/2", "0/1"),
     ] {
         let written = convert(
