@@ -485,6 +485,15 @@ impl Undescribed {
     }
 }
 
+/// What was found while reading the records of a [`VariantFile`].
+#[derive(Default)]
+pub struct ReadCounts {
+    /// Records that were skipped.
+    pub malformed: usize,
+    /// Records with a reference call that no read supports, which was read as missing.
+    pub calls_without_reads: usize,
+}
+
 /// A VCF or BCF opened for one pass over its records.
 pub struct VariantFile {
     header: vcf::Header,
@@ -520,21 +529,26 @@ impl VariantFile {
 
     /// Visit the records in file order until `visit` returns `false`.
     ///
-    /// A malformed record is skipped; the number of those is returned. A failing read, such as a
-    /// truncated file, is an error, because the records after it are lost.
+    /// A malformed record is skipped. A failing read, such as a truncated file, is an error,
+    /// because the records after it are lost.
     pub fn for_each(
         self,
         mut visit: impl FnMut(RecordBuf) -> io::Result<bool>,
-    ) -> io::Result<usize> {
+    ) -> io::Result<ReadCounts> {
         let Self { header, mut reader } = self;
+        let mut calls_without_reads = 0;
         let visit = |mut record: RecordBuf| {
-            set_calls_without_reads_missing(&mut record);
+            calls_without_reads += usize::from(set_calls_without_reads_missing(&mut record));
             visit(record)
         };
-        match &mut reader {
+        let malformed = match &mut reader {
             VariantFileReader::Vcf(reader) => visit_records(reader.record_bufs(&header), visit),
             VariantFileReader::Bcf(reader) => visit_records(reader.record_bufs(&header), visit),
-        }
+        }?;
+        Ok(ReadCounts {
+            malformed,
+            calls_without_reads,
+        })
     }
 }
 
@@ -566,8 +580,8 @@ pub struct VariantFileSource {
     pub undescribed: Undescribed,
     /// Whether there are gVCF blocks among the records.
     pub has_blocks: bool,
-    /// Malformed records met while reading, handed to the summary with the first record.
-    parse_errors: usize,
+    /// Handed to the summary with the first record.
+    counts: ReadCounts,
 }
 
 impl VariantFileSource {
@@ -585,7 +599,7 @@ impl VariantFileSource {
 
         let max_records = get_max_records_limit();
         let mut records_read = 0;
-        let parse_errors = file.for_each(|record| {
+        let counts = file.for_each(|record| {
             if let Some(limit) = max_records
                 && records_read >= limit
             {
@@ -604,7 +618,7 @@ impl VariantFileSource {
             records,
             undescribed,
             has_blocks,
-            parse_errors,
+            counts,
         })
     }
 }
@@ -614,7 +628,9 @@ impl VariantSource for VariantFileSource {
         &mut self,
         summary: &mut crate::ConversionSummary,
     ) -> Option<io::Result<RecordBuf>> {
-        summary.parse_errors += std::mem::take(&mut self.parse_errors);
+        let counts = std::mem::take(&mut self.counts);
+        summary.parse_errors += counts.malformed;
+        summary.calls_without_reads += counts.calls_without_reads;
         let record = self.records.next()?;
         summary.total_records += 1;
         Some(record)

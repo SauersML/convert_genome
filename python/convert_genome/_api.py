@@ -180,6 +180,7 @@ class Statistics:
     invalid_genotypes: int
     symbolic_allele_records: int
     parse_errors: int
+    calls_without_reads: int = 0
     failed_filter_records: int = 0
     failed_filters: Mapping[str, int] = field(default_factory=dict)
     # Added by liftover, and not part of the counts above.

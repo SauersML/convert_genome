@@ -365,6 +365,13 @@ fn print_summary(summary: &ConversionSummary) {
             count = summary.parse_errors
         );
     }
+
+    if summary.calls_without_reads > 0 {
+        println!(
+            "Read {count} reference calls as missing, because their depth is 0.",
+            count = summary.calls_without_reads
+        );
+    }
 }
 
 #[cfg(test)]

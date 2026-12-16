@@ -25,7 +25,10 @@ use noodles::vcf::{
         io::Write as VariantRecordWrite,
         record::samples::keys::key as format_key,
         record::samples::series::value::genotype::Phasing,
-        record_buf::{RecordBuf, Samples, samples::sample::Value},
+        record_buf::{
+            RecordBuf, Samples,
+            samples::sample::{Value, value::Array},
+        },
     },
 };
 use rayon::prelude::*;
@@ -1158,6 +1161,7 @@ fn merge_summary(into: &mut crate::ConversionSummary, delta: &crate::ConversionS
     into.invalid_genotypes += delta.invalid_genotypes;
     into.symbolic_allele_records += delta.symbolic_allele_records;
     into.parse_errors += delta.parse_errors;
+    into.calls_without_reads += delta.calls_without_reads;
     into.liftover_unmapped += delta.liftover_unmapped;
     into.liftover_ambiguous += delta.liftover_ambiguous;
     into.liftover_incompatible += delta.liftover_incompatible;
@@ -1284,13 +1288,14 @@ fn set_genotypes_missing(record: &mut RecordBuf, chosen: impl Fn(&[Option<Value>
     *record.samples_mut() = Samples::new(keys, samples);
 }
 
-/// Set reference calls with a depth of 0 to missing. A joint call has them where only other
-/// people had reads. A call with a dosage or probabilities of its own was imputed, and stays.
-pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) {
+/// Set reference calls with a depth of 0 to missing, and say whether there were any. A joint call
+/// has them where only other people had reads. A call with a dosage or probabilities of its own
+/// was imputed, and stays.
+pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) -> bool {
     let keys = record.samples().keys().as_ref();
     let index = |name: &str| keys.get_index_of(name);
     let (Some(genotype), Some(depth)) = (index(format_key::GENOTYPE), index("DP")) else {
-        return;
+        return false;
     };
     let imputed = [index("DS"), index("GP")];
     let is_without_reads = |sample: &[Option<Value>]| {
@@ -1304,7 +1309,7 @@ pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) {
         };
         is_reference
             && matches!(field(depth), Some(Value::Integer(0)))
-            && imputed.iter().flatten().all(|&index| field(index).is_none())
+            && !imputed.iter().flatten().any(|&index| field(index).is_some_and(has_a_value))
     };
     let is_affected = {
         let mut samples = record.samples().values();
@@ -1312,6 +1317,17 @@ pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) {
     };
     if is_affected {
         set_genotypes_missing(record, is_without_reads);
+    }
+    is_affected
+}
+
+/// Whether a field has at least one value: a list such as `.,.` has none.
+fn has_a_value(field: &Value) -> bool {
+    match field {
+        Value::Array(Array::Float(values)) => values.iter().any(Option::is_some),
+        Value::Array(Array::Integer(values)) => values.iter().any(Option::is_some),
+        Value::String(text) => text.chars().any(|c| !matches!(c, '.' | ',')),
+        _ => true,
     }
 }
 

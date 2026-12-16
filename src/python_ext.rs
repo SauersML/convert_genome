@@ -140,6 +140,7 @@ fn convert(
     d.set_item("invalid_genotypes", summary.invalid_genotypes)?;
     d.set_item("symbolic_allele_records", summary.symbolic_allele_records)?;
     d.set_item("parse_errors", summary.parse_errors)?;
+    d.set_item("calls_without_reads", summary.calls_without_reads)?;
     d.set_item("liftover_unmapped", summary.liftover_unmapped)?;
     d.set_item("liftover_ambiguous", summary.liftover_ambiguous)?;
     d.set_item("liftover_incompatible", summary.liftover_incompatible)?;

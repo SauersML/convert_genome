@@ -220,6 +220,8 @@ fn a_reference_call_without_a_read_is_missing() -> Result<()> {
         ("GT:DP /0/0:0", "./."),
         ("GT:DP 0:0", "."),
         ("GT:DP:DS 0/0:0:.", "./."),
+        ("GT:DP:DS 0/0:0:.,.", "./."),
+        ("GT:DP:GP 0/0:0:.,.,.", "./."),
         ("GT:DP 0/0:1", "0/0"),
         ("GT:DP 0/0:.", "0/0"),
         ("GT:DP 0/1:0", "0/1"),

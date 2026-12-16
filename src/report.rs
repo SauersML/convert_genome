@@ -121,6 +121,7 @@ pub struct Statistics {
     pub invalid_genotypes: usize,
     pub symbolic_allele_records: usize,
     pub parse_errors: usize,
+    pub calls_without_reads: usize,
     /// Records dropped by liftover, by reason. A caller gates on these: a file
     /// whose sites mostly fail to lift is not in the build it was detected as.
     pub liftover_unmapped: usize,
@@ -147,6 +148,7 @@ impl From<&ConversionSummary> for Statistics {
             invalid_genotypes: s.invalid_genotypes,
             symbolic_allele_records: s.symbolic_allele_records,
             parse_errors: s.parse_errors,
+            calls_without_reads: s.calls_without_reads,
             liftover_unmapped: s.liftover_unmapped,
             liftover_ambiguous: s.liftover_ambiguous,
             liftover_incompatible: s.liftover_incompatible,

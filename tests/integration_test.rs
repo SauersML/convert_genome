@@ -1,10 +1,14 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use assert_fs::{TempDir, prelude::*};
 use convert_genome::input::InputFormat;
 use convert_genome::reference::ReferenceGenome;
 use convert_genome::{ConversionConfig, ConversionSummary, OutputFormat, convert_dtc_file};
+use noodles::bcf;
 use noodles::bcf::io::reader::Builder as BcfReaderBuilder;
 use noodles::vcf;
 use noodles::vcf::variant::record::samples::Sample;
@@ -262,13 +266,27 @@ fn plink_output_keeps_the_dots_of_its_name() -> Result<()> {
     Ok(())
 }
 
+/// `vcf` as a BCF beside it.
+fn as_bcf(vcf: &Path) -> Result<PathBuf> {
+    use noodles::vcf::variant::io::Write as _;
+
+    let bcf = vcf.with_extension("bcf");
+    let mut reader = vcf::io::Reader::new(std::io::BufReader::new(fs::File::open(vcf)?));
+    let header = reader.read_header()?;
+    let mut writer = bcf::io::Writer::new(fs::File::create(&bcf)?);
+    writer.write_header(&header)?;
+    let mut record = vcf::variant::RecordBuf::default();
+    while reader.read_record_buf(&header, &mut record)? != 0 {
+        writer.write_variant_record(&header, &record)?;
+    }
+    writer.try_finish()?;
+    Ok(bcf)
+}
+
 /// Conversion writes one genome, so a VCF or BCF with more than one sample is
 /// refused with the sample count, never merged into a single sample.
 #[test]
 fn multi_sample_vcf_and_bcf_inputs_are_refused() -> Result<()> {
-    use noodles::bcf;
-    use noodles::vcf::variant::io::Write as _;
-
     let temp = TempDir::new()?;
     let reference = write_reference(&temp)?;
     let vcf = temp.child("cohort.vcf").path().to_path_buf();
@@ -281,18 +299,7 @@ fn multi_sample_vcf_and_bcf_inputs_are_refused() -> Result<()> {
          chr1\t2\trs1\tC\tT\t.\tPASS\t.\tGT\t0/1\t1/1\n\
          chr1\t3\trs2\tG\tA\t.\tPASS\t.\tGT\t0/0\t0/1\n",
     )?;
-    let bcf_path = temp.child("cohort.bcf").path().to_path_buf();
-    {
-        let mut reader = vcf::io::Reader::new(std::io::BufReader::new(fs::File::open(&vcf)?));
-        let header = reader.read_header()?;
-        let mut writer = bcf::io::Writer::new(fs::File::create(&bcf_path)?);
-        writer.write_header(&header)?;
-        let mut record = vcf::variant::RecordBuf::default();
-        while reader.read_record_buf(&header, &mut record)? != 0 {
-            writer.write_variant_record(&header, &record)?;
-        }
-        writer.try_finish()?;
-    }
+    let bcf_path = as_bcf(&vcf)?;
 
     for (input, format) in [(&vcf, InputFormat::Vcf), (&bcf_path, InputFormat::Bcf)] {
         let output = temp.child("out.vcf").path().to_path_buf();
@@ -1096,10 +1103,21 @@ fn a_truncated_input_is_an_error_not_a_shorter_genome() -> Result<()> {
         body.push_str(&format!("1\t{pos}\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n"));
     }
     let vcf = fs::read_to_string(write_sample_vcf(&temp, "", &body)?)?;
+    // One block, without the empty one that ends a file: what is left of a file cut in between.
+    let one_block = |text: &str, name: &str| -> Result<PathBuf> {
+        let mut writer = noodles::bgzf::io::Writer::new(Vec::new());
+        writer.write_all(text.as_bytes())?;
+        writer.flush()?;
+        let path = temp.child(name).path().to_path_buf();
+        fs::write(&path, writer.get_ref())?;
+        Ok(path)
+    };
 
     for (input, format) in [
         (gzipped(&dtc, "cut.txt.gz")?, InputFormat::Dtc),
         (gzipped(&vcf, "cut.vcf.gz")?, InputFormat::Vcf),
+        (one_block(&dtc, "block.txt.gz")?, InputFormat::Dtc),
+        (one_block(&vcf, "block.vcf.gz")?, InputFormat::Vcf),
         (zipped(&dtc, "cut.zip", Deflated)?, InputFormat::Dtc),
         (zipped(&vcf, "cut.vcf.zip", Deflated)?, InputFormat::Vcf),
         (zipped(&dtc, "cut.stored.zip", Stored)?, InputFormat::Dtc),
@@ -1114,6 +1132,72 @@ fn a_truncated_input_is_an_error_not_a_shorter_genome() -> Result<()> {
         config.input_build = Some("GRCh38".into());
         let case = config.input.display().to_string();
         assert!(convert_dtc_file(config).is_err(), "{case}");
+    }
+    Ok(())
+}
+
+/// A BCF reader takes an unexpected end for the end of the data where a record should start.
+#[test]
+fn a_bcf_cut_anywhere_is_an_error() -> Result<()> {
+    let temp = TempDir::new()?;
+    let reference = write_reference_with_base(&temp, 'A', 2000)?;
+    let body: String = (1..=100)
+        .map(|pos| format!("1\t{pos}\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n"))
+        .collect();
+    let bcf = as_bcf(&write_sample_vcf(&temp, "", &body)?)?;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+    let mut decoder = flate2::read::MultiGzDecoder::new(fs::File::open(&bcf)?);
+    std::io::copy(&mut decoder, &mut encoder)?;
+    let bytes = encoder.finish()?;
+
+    // The end of the file, its checksum, and more than one record.
+    for lost in 0..80 {
+        let input = temp.child("cut.bcf").path().to_path_buf();
+        fs::write(&input, &bytes[..bytes.len() - lost])?;
+        let out = temp.child("out.vcf").path().to_path_buf();
+        let mut config = base_config(input, reference.clone(), out);
+        config.input_format = InputFormat::Bcf;
+        config.input_build = Some("GRCh38".into());
+        let result = convert_dtc_file(config);
+        assert_eq!(result.is_ok(), lost == 0, "{lost} bytes lost: {result:?}");
+    }
+    Ok(())
+}
+
+/// Tools write an empty list as one missing value or as many.
+#[test]
+fn an_empty_list_does_not_speak_for_a_call_without_a_read() -> Result<()> {
+    let temp = TempDir::new()?;
+    let reference = write_reference_with_base(&temp, 'A', 2000)?;
+    let meta = "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"Dosage\">\n\
+##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Probabilities\">\n";
+    let fields = [
+        ".:.",
+        ".,.:.",
+        ".:.,.,.,.,.,.",
+        "0,.:.",
+        "0,0:1,0,0,0,0,0",
+    ];
+    let body: String = (1..)
+        .zip(fields)
+        .map(|(pos, fields)| {
+            format!("1\t{pos}\t.\tA\tG,T\t.\t.\t.\tGT:DP:DS:GP\t0/0:0:{fields}\n")
+        })
+        .collect();
+    let vcf = write_sample_vcf(&temp, meta, &body)?;
+    let bcf = as_bcf(&vcf)?;
+    for (input, format) in [(vcf, InputFormat::Vcf), (bcf, InputFormat::Bcf)] {
+        let out = temp.child("out.vcf").path().to_path_buf();
+        let mut config = base_config(input, reference.clone(), out.clone());
+        config.input_format = format;
+        config.input_build = Some("GRCh38".into());
+        let summary = convert_dtc_file(config)?;
+        assert_eq!(summary.calls_without_reads, 3, "{format:?}");
+        let rows = vcf_rows(&out)?;
+        let genotypes: Vec<_> = rows.iter().map(|row| row[9].split(':').next()).collect();
+        let expected = ["./.", "./.", "./.", "0/0", "0/0"].map(Some);
+        assert_eq!(genotypes, expected, "{format:?}");
     }
     Ok(())
 }

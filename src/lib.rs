@@ -46,6 +46,8 @@ pub struct ConversionSummary {
     pub invalid_genotypes: usize,
     pub symbolic_allele_records: usize,
     pub parse_errors: usize,
+    /// Records whose reference call had a depth of 0, and was read as missing.
+    pub calls_without_reads: usize,
     // Liftover stats - specific rejection reasons
     pub liftover_unmapped: usize,       // No chain interval found
     pub liftover_ambiguous: usize,      // Multiple chain intervals (rejected)

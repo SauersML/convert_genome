@@ -3,6 +3,46 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
+/// The empty block at the end of a BGZF file. Without it, a file cut between two blocks would look
+/// like a whole one.
+const BGZF_END: [u8; 28] =
+    *b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0BC\x02\0\x1b\0\x03\0\0\0\0\0\0\0\0\0";
+
+/// The compressed bytes of a BGZF file, which have to end with [`BGZF_END`].
+struct BgzfBytes<R> {
+    reader: R,
+    last: [u8; BGZF_END.len()],
+}
+
+impl<R: Read> Read for BgzfBytes<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.reader.read(buf)?;
+        if read == 0 && !buf.is_empty() && self.last != BGZF_END {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let kept = read.min(self.last.len());
+        self.last.rotate_left(kept);
+        let start = self.last.len() - kept;
+        self.last[start..].copy_from_slice(&buf[read - kept..read]);
+        Ok(read)
+    }
+}
+
+/// The data of a compressed file. A file that ends too early is an error of a kind that no reader
+/// takes for the end of the data, as the BCF reader does with `UnexpectedEof`.
+struct WholeFile<R>(R);
+
+impl<R: Read> Read for WholeFile<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).map_err(|error| match error.kind() {
+            io::ErrorKind::UnexpectedEof => {
+                io::Error::other("the file is truncated; copy it again from its source")
+            }
+            _ => error,
+        })
+    }
+}
+
 /// Opens a file and transparently peels off GZIP, BGZF, and ZIP layers
 /// to expose the underlying raw data stream.
 ///
@@ -25,6 +65,7 @@ pub fn open_input(path: &Path) -> anyhow::Result<Box<dyn BufRead + Send>> {
         }
 
         let is_gzip;
+        let is_bgzf;
         let is_zip;
         {
             let buf = reader.fill_buf()?;
@@ -33,6 +74,8 @@ pub fn open_input(path: &Path) -> anyhow::Result<Box<dyn BufRead + Send>> {
             }
             // GZIP magic: 1f 8b
             is_gzip = buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b;
+            // BGZF: a gzip header whose extra field is the block's size
+            is_bgzf = is_gzip && buf.len() >= 16 && buf[3] & 4 != 0 && buf[12..16] == *b"BC\x02\0";
             // ZIP magic: PK\x03\x04 (Little Endian: 50 4b 03 04)
             is_zip = buf.len() >= 4
                 && buf[0] == 0x50
@@ -41,14 +84,20 @@ pub fn open_input(path: &Path) -> anyhow::Result<Box<dyn BufRead + Send>> {
                 && buf[3] == 0x04;
         }
 
+        if is_bgzf {
+            reader = Box::new(BufReader::new(BgzfBytes {
+                reader,
+                last: [0; BGZF_END.len()],
+            }));
+        }
         if is_gzip {
             tracing::debug!("Detected GZIP/BGZF layer");
             // Use MultiGzDecoder to support BGZF and concatenated GZIP members
-            reader = Box::new(BufReader::new(MultiGzDecoder::new(reader)));
+            reader = Box::new(BufReader::new(WholeFile(MultiGzDecoder::new(reader))));
             depth += 1;
         } else if is_zip {
             tracing::debug!("Detected ZIP layer");
-            reader = Box::new(BufReader::new(read_zip_first_entry(reader)?));
+            reader = Box::new(BufReader::new(WholeFile(read_zip_first_entry(reader)?)));
             depth += 1;
         } else {
             // No known compression found
