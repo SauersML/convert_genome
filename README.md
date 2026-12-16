@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/SauersML/convert_genome/main/instal
 ### Input Parsing
 The tool automatically detects the input format. It supports:
 *   **DTC Formats**: 23andMe, AncestryDNA (5-column), MyHeritage (CSV), deCODEme (6-column with strand), and generic whitespace-delimited formats.
-*   **Standard Formats**: VCF and BCF inputs are also supported for normalization/liftover tasks.
+*   **Standard Formats**: VCF and BCF inputs are also supported for normalization/liftover tasks. A `0/0` with a depth (`DP`) of 0 is read as missing, unless the sample has a dosage (`DS`) or probabilities (`GP`): one person cut out of a joint call has these where only others had reads.
 
 **Compression**: Inputs can be `.gz`, `.zip`, bgzipped, or some combination thereof.
 

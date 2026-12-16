@@ -410,6 +410,31 @@ fn sites_that_a_lifted_input_does_not_name_are_never_filled_in() -> Result<()> {
     Ok(())
 }
 
+/// Lifting exchanges the alleles here, and must not make two copies of T out of no reads.
+#[test]
+#[serial]
+fn a_call_without_a_read_stays_missing_where_the_reference_changed() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (_, hg38) = ensure_reference_paths()?;
+    let input = temp.child("input.vcf");
+    let output = temp.child("output.vcf").path().to_path_buf();
+    for (alt, meta) in [("C", ""), ("G", "##pgsAbsentGenotypes=HomRef\n")] {
+        let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
+        let record = format!("chr1\t169519049\t.\tT\t{alt}\t.\t.\t.\tGT:DP\t0/0:0\n");
+        input.write_str(&format!("##fileformat=VCFv4.2\n{meta}{columns}{record}"))?;
+        let mut config = base_config(input.path().to_path_buf(), hg38.clone(), output.clone());
+        config.input_build = Some("GRCh37".into());
+        config.sex = Some(Sex::Female);
+        convert_dtc_file(config)?;
+        let written = std::fs::read_to_string(&output)?;
+        let row = written.lines().find(|line| line.contains("\t169549811\t"));
+        let row: Vec<&str> = row.expect("factor V").split('\t').collect();
+        let genotype = row[9].split(':').next();
+        assert_eq!((row[3], row[4], genotype), ("C", "T", Some("./.")), "{alt}");
+    }
+    Ok(())
+}
+
 /// The person has GRCh37's base at factor V Leiden twice, which GRCh38 calls the variant.
 #[test]
 #[serial]

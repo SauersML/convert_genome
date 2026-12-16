@@ -882,7 +882,7 @@ fn transform_record(
 ) -> Option<RecordBuf> {
     // First, because a gVCF block passes its genotype on to the panel sites inside it.
     if ctx.config.set_failed_calls_missing && failed_filters(&record).next().is_some() {
-        set_genotypes_missing(&mut record);
+        set_genotypes_missing(&mut record, |_| true);
     }
 
     if (ctx.config.standardize || ctx.panel.is_some()) && ctx.is_on_another_mitochondrion(&record) {
@@ -1256,16 +1256,19 @@ pub(crate) fn failed_filters(record: &RecordBuf) -> impl Iterator<Item = &String
     filters.filter(|filter| *filter != "PASS")
 }
 
-/// Make the genotypes missing, and the dosages and probabilities that say the same.
-fn set_genotypes_missing(record: &mut RecordBuf) {
+/// Make the genotypes of the chosen samples missing, and the dosages and probabilities that say the
+/// same.
+fn set_genotypes_missing(record: &mut RecordBuf, chosen: impl Fn(&[Option<Value>]) -> bool) {
     let keys = record.samples().keys().clone();
     let samples: Vec<Vec<_>> = record
         .samples()
         .values()
         .map(|sample| {
+            let is_chosen = chosen(sample.values());
             let fields = keys.as_ref().iter().zip(sample.values());
             fields
                 .map(|(key, value)| match (key.as_str(), value) {
+                    _ if !is_chosen => value.clone(),
                     ("DS" | "HDS" | "GP", _) => None,
                     (format_key::GENOTYPE, Some(Value::Genotype(genotype))) => {
                         Some(missing_like(&genotype_to_string(genotype)))
@@ -1279,6 +1282,37 @@ fn set_genotypes_missing(record: &mut RecordBuf) {
         })
         .collect();
     *record.samples_mut() = Samples::new(keys, samples);
+}
+
+/// Set reference calls with a depth of 0 to missing. A joint call has them where only other
+/// people had reads. A call with a dosage or probabilities of its own was imputed, and stays.
+pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf) {
+    let keys = record.samples().keys().as_ref();
+    let index = |name: &str| keys.get_index_of(name);
+    let (Some(genotype), Some(depth)) = (index(format_key::GENOTYPE), index("DP")) else {
+        return;
+    };
+    let imputed = [index("DS"), index("GP")];
+    let is_without_reads = |sample: &[Option<Value>]| {
+        let field = |index: usize| sample.get(index).and_then(Option::as_ref);
+        let is_reference = match field(genotype) {
+            Some(Value::Genotype(call)) => {
+                let mut alleles = call.as_ref().iter();
+                alleles.all(|allele| allele.position() == Some(0))
+            }
+            _ => false,
+        };
+        is_reference
+            && matches!(field(depth), Some(Value::Integer(0)))
+            && imputed.iter().flatten().all(|&index| field(index).is_none())
+    };
+    let is_affected = {
+        let mut samples = record.samples().values();
+        samples.any(|sample| is_without_reads(sample.values()))
+    };
+    if is_affected {
+        set_genotypes_missing(record, is_without_reads);
+    }
 }
 
 /// `genotype` with `.` for every allele.

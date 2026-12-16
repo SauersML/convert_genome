@@ -6,7 +6,9 @@ use std::io::{self, BufRead};
 use std::path::Path;
 use tracing;
 
-use crate::conversion::{ConversionConfig, Ploidy, determine_ploidy, format_genotype};
+use crate::conversion::{
+    ConversionConfig, Ploidy, determine_ploidy, format_genotype, set_calls_without_reads_missing,
+};
 use crate::dtc::{Allele as DtcAllele, ReadError, Record as DtcRecord};
 use crate::external_sort::{
     DtcExternalSorter, DtcOrder, RecordExternalSorter, RecordOrder, SortFormat, SortedRecordIter,
@@ -520,8 +522,15 @@ impl VariantFile {
     ///
     /// A malformed record is skipped; the number of those is returned. A failing read, such as a
     /// truncated file, is an error, because the records after it are lost.
-    pub fn for_each(self, visit: impl FnMut(RecordBuf) -> io::Result<bool>) -> io::Result<usize> {
+    pub fn for_each(
+        self,
+        mut visit: impl FnMut(RecordBuf) -> io::Result<bool>,
+    ) -> io::Result<usize> {
         let Self { header, mut reader } = self;
+        let visit = |mut record: RecordBuf| {
+            set_calls_without_reads_missing(&mut record);
+            visit(record)
+        };
         match &mut reader {
             VariantFileReader::Vcf(reader) => visit_records(reader.record_bufs(&header), visit),
             VariantFileReader::Bcf(reader) => visit_records(reader.record_bufs(&header), visit),

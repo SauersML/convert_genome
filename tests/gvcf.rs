@@ -44,6 +44,8 @@ const HEADER: &str = "\
 ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">
 ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Lowest depth\">
 ##FORMAT=<ID=RGQ,Number=1,Type=Integer,Description=\"Reference quality\">
+##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"Dosage\">
+##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Probabilities\">
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS
 ";
 
@@ -204,6 +206,31 @@ fn a_record_that_names_no_alt_is_a_reference_call_when_there_was_data() -> Resul
             false,
         )?;
         assert_eq!(written, rows(&[(1200, "G", genotype)]), "{record}");
+    }
+    Ok(())
+}
+
+/// A person cut out of a joint call has these where only the others had reads.
+#[test]
+fn a_reference_call_without_a_read_is_missing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (sample, genotype) in [
+        ("GT:DP 0/0:0", "./."),
+        ("GT:DP 0|0:0", ".|."),
+        ("GT:DP /0/0:0", "./."),
+        ("GT:DP 0:0", "."),
+        ("GT:DP:DS 0/0:0:.", "./."),
+        ("GT:DP 0/0:1", "0/0"),
+        ("GT:DP 0/0:.", "0/0"),
+        ("GT:DP 0/1:0", "0/1"),
+        ("GT:DP:GQ 0/0:5:0", "0/0"),
+        ("GT:DP:MIN_DP 0/0:5:0", "0/0"),
+        ("GT:DP:DS 0/0:0:0.01", "0/0"),
+        ("GT:DP:GP 0/0:0:0.9,0.1,0", "0/0"),
+    ] {
+        let record = format!("1 1200 . A G . . . {sample}\n");
+        let written = convert(dir.path(), "", &record, &[(1200, "A", "G")], false)?;
+        assert_eq!(written, rows(&[(1200, "G", genotype)]), "{sample}");
     }
     Ok(())
 }
