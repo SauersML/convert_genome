@@ -33,7 +33,6 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 time = { version = "0.3", features = ["formatting", "macros"] }
 # Before 1.1.10, a ZIP entry that is cut off read like a complete one.
 flate2 = "1.1.10"
-lru = "0.16"
 tempfile = "3.23"
 url = "2.5"
 zip = { version = "6.0", default-features = false, features = ["deflate"] }
