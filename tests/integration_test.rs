@@ -188,6 +188,37 @@ fn converts_to_vcf_and_bcf() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn plink_output_keeps_homozygous_reference_calls_unless_only_variants_are_wanted() -> Result<()> {
+    let temp = TempDir::new()?;
+    // chr1 reads ACGT: a homozygous reference call, a heterozygote and a missing call.
+    let reference = write_reference(&temp)?;
+    let input = write_dtc(&temp, "rs1\t1\t1\tAA\nrs2\t1\t2\tCT\nrs3\t1\t3\t--\n")?;
+    let convert = |name: &str, include_reference_sites| -> Result<_> {
+        let out = temp.child(name).path().to_path_buf();
+        let mut config = base_config(input.clone(), reference.clone(), out.clone());
+        config.input_build = Some("GRCh38".into());
+        config.output_format = OutputFormat::Plink;
+        config.include_reference_sites = include_reference_sites;
+        let summary = convert_dtc_file(config)?;
+        let bim: Vec<String> = fs::read_to_string(out.with_extension("bim"))?
+            .lines()
+            .map(|row| row.split('\t').skip(1).collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(summary.emitted_records, bim.len());
+        Ok((bim, fs::read(out.with_extension("bed"))?.split_off(3)))
+    };
+
+    let (bim, bed) = convert("all", true)?;
+    assert_eq!(bim, ["rs1 0 1 A 0", "rs2 0 2 C T", "rs3 0 3 G 0"]);
+    assert_eq!(bed, [0b00, 0b10, 0b01]);
+
+    let (bim, bed) = convert("variants", false)?;
+    assert_eq!(bim, ["rs2 0 2 C T"]);
+    assert_eq!(bed, [0b10]);
+    Ok(())
+}
+
 /// Conversion writes one genome, so a VCF or BCF with more than one sample is
 /// refused with the sample count, never merged into a single sample.
 #[test]

@@ -1207,8 +1207,17 @@ fn transform_record(
         );
     }
 
+    let has_alt = !final_record.alternate_bases().as_ref().is_empty();
+    if !has_alt
+        && !ctx.config.include_reference_sites
+        && matches!(ctx.config.output_format, OutputFormat::Plink)
+    {
+        summary.skipped_reference_sites += 1;
+        return None;
+    }
+
     normalize_record(&mut final_record);
-    summary.record_emission(!final_record.alternate_bases().as_ref().is_empty());
+    summary.record_emission(has_alt);
     Some(final_record)
 }
 

@@ -6,7 +6,7 @@ use noodles::vcf::variant::record::samples::keys::key;
 use noodles::vcf::variant::record_buf::RecordBuf;
 use noodles::vcf::variant::record_buf::samples::sample::Value;
 // Import traits for RecordBuf methods
-use noodles::vcf::variant::record::{AlternateBases, Ids};
+use noodles::vcf::variant::record::Ids;
 
 use crate::cli::Sex;
 
@@ -92,12 +92,14 @@ pub fn write_plink_row<B: Write, D: Write>(
     bim: &mut B,
     bed: &mut D,
 ) -> io::Result<()> {
-    let alt_bases = record.alternate_bases();
-    if alt_bases.is_empty() {
-        return Ok(());
-    }
+    // A site without an ALT, such as a homozygous reference call, has one known allele.
+    let unknown = [String::from("0")];
+    let alt_bases: &[String] = match record.alternate_bases().as_ref() {
+        [] => &unknown,
+        alts => alts,
+    };
 
-    for (i, alt_allele) in alt_bases.as_ref().iter().enumerate() {
+    for (i, alt_allele) in alt_bases.iter().enumerate() {
         let alt_idx = i + 1;
 
         let suffix = if alt_bases.len() > 1 {

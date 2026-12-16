@@ -90,6 +90,7 @@ For preparing data for imputation (e.g., Beagle), strand ambiguity is a major is
 Produces a file trio using the output filename as a prefix:
 1.  **`.bed`**: Primary binary genotype matrix.
 2.  **`.bim`**: Variant information (Chromosome, SNP ID, cM, Position, Allele 1, Allele 2).
+    *   *Note*: Allele 1 is REF and Allele 2 is ALT. A site without an ALT, such as a homozygous reference call, has `0` as Allele 2, PLINK's code for an unknown allele. `--variants-only` leaves these sites out.
 3.  **`.fam`**: Sample information (FID, IID, Paternal ID, Maternal ID, Sex, Phenotype).
     *   *Note*: Sex is encoded as 1 (Male) or 2 (Female). Phenotype is set to -9 (Missing).
 
