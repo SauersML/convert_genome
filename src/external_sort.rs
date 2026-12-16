@@ -4,18 +4,16 @@ use std::{
     cmp::Reverse,
     collections::BinaryHeap,
     fs::File,
-    io::{self, BufRead, BufReader, BufWriter, Write},
+    io::{self, BufReader, BufWriter, Write},
 };
 
 use noodles::vcf::variant::{RecordBuf, io::Write as VariantRecordWrite};
 use noodles::{bcf, vcf};
 use tempfile::NamedTempFile;
 
-use crate::dtc::Record as DtcRecord;
 use crate::reference::contig_order;
 
 const RECORDBUF_CHUNK_SIZE: usize = 50_000;
-const DTC_CHUNK_SIZE: usize = 500_000;
 
 #[derive(Clone, Copy, Debug)]
 pub enum SortFormat {
@@ -24,42 +22,85 @@ pub enum SortFormat {
 }
 
 /// Where a record belongs: its contig's place and name, and its position.
-type Place = (u32, String, u64);
+pub(crate) type Place = (u32, String, u64);
 
-fn place(contig: &str, position: u64) -> Place {
+pub(crate) fn place(contig: &str, position: u64) -> Place {
     let (rank, name) = contig_order(contig);
     (rank, name, position)
 }
 
-type NextRecord<R> = Box<dyn FnMut() -> io::Result<Option<R>>>;
-
-/// How one kind of record is kept on disk.
-pub trait Spill {
-    type Record;
-    fn place(record: &Self::Record) -> Place;
-    fn write(&self, records: &[Self::Record], file: &mut File) -> io::Result<()>;
-    fn open(&self, file: File) -> io::Result<NextRecord<Self::Record>>;
+fn record_place(record: &RecordBuf) -> Place {
+    let position = record.variant_start().map_or(0, usize::from) as u64;
+    place(record.reference_sequence_name(), position)
 }
 
-pub struct RecordSpill {
+/// Collects records and gives them back in order, holding one chunk of them in memory.
+pub struct RecordExternalSorter {
     header: vcf::Header,
     format: SortFormat,
+    chunk_size: usize,
+    buffer: Vec<RecordBuf>,
+    spills: Vec<NamedTempFile>,
 }
 
-impl Spill for RecordSpill {
-    type Record = RecordBuf;
-
-    fn place(record: &RecordBuf) -> Place {
-        let position = record.variant_start().map_or(0, usize::from) as u64;
-        place(record.reference_sequence_name(), position)
+impl RecordExternalSorter {
+    pub fn new(mut header: vcf::Header, format: SortFormat) -> Self {
+        // Spills are read back through the header text they were written with, which carries
+        // no IDX; an input's IDX numbering would encode them under different keys.
+        crate::vcf_utils::clear_dictionary_indices(&mut header);
+        Self {
+            header,
+            format,
+            chunk_size: RECORDBUF_CHUNK_SIZE,
+            buffer: Vec::new(),
+            spills: Vec::new(),
+        }
     }
 
-    fn write(&self, records: &[RecordBuf], file: &mut File) -> io::Result<()> {
+    pub fn push(&mut self, record: RecordBuf) -> io::Result<()> {
+        self.buffer.push(record);
+        if self.buffer.len() >= self.chunk_size {
+            self.spill()?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> io::Result<SortedRecordIter> {
+        if self.spills.is_empty() {
+            self.buffer.sort_by_cached_key(record_place);
+            return Ok(SortedRecordIter::InMemory(self.buffer.into_iter()));
+        }
+        if !self.buffer.is_empty() {
+            self.spill()?;
+        }
+        let mut merge = MergeIter {
+            readers: Vec::with_capacity(self.spills.len()),
+            next: Vec::with_capacity(self.spills.len()),
+            places: BinaryHeap::new(),
+        };
+        for (index, spill) in self.spills.iter().enumerate() {
+            merge.readers.push(self.open(spill.reopen()?)?);
+            merge.next.push(None);
+            merge.advance(index)?;
+        }
+        Ok(SortedRecordIter::External(merge))
+    }
+
+    fn spill(&mut self) -> io::Result<()> {
+        self.buffer.sort_by_cached_key(record_place);
+        let mut spill = NamedTempFile::new()?;
+        self.write(spill.as_file_mut())?;
+        self.spills.push(spill);
+        self.buffer.clear();
+        Ok(())
+    }
+
+    fn write(&self, file: &mut File) -> io::Result<()> {
         match self.format {
             SortFormat::Vcf => {
                 let mut writer = vcf::io::Writer::new(BufWriter::new(file));
                 writer.write_header(&self.header)?;
-                for record in records {
+                for record in &self.buffer {
                     writer.write_variant_record(&self.header, record)?;
                 }
                 // Dropping a buffered writer hides a failed write, and with it the lost records.
@@ -68,7 +109,7 @@ impl Spill for RecordSpill {
             SortFormat::Bcf => {
                 let mut writer = bcf::io::Writer::new(file);
                 writer.write_header(&self.header)?;
-                for record in records {
+                for record in &self.buffer {
                     writer.write_variant_record(&self.header, record)?;
                 }
                 writer.into_inner().finish().map(|_| ())
@@ -76,7 +117,7 @@ impl Spill for RecordSpill {
         }
     }
 
-    fn open(&self, file: File) -> io::Result<NextRecord<RecordBuf>> {
+    fn open(&self, file: File) -> io::Result<NextRecord> {
         let file = BufReader::new(file);
         match self.format {
             SortFormat::Vcf => {
@@ -101,127 +142,15 @@ impl Spill for RecordSpill {
     }
 }
 
-pub struct DtcSpill;
+type NextRecord = Box<dyn FnMut() -> io::Result<Option<RecordBuf>>>;
 
-impl Spill for DtcSpill {
-    type Record = DtcRecord;
-
-    fn place(record: &DtcRecord) -> Place {
-        place(&record.chromosome, record.position)
-    }
-
-    fn write(&self, records: &[DtcRecord], file: &mut File) -> io::Result<()> {
-        let mut writer = BufWriter::new(file);
-        for record in records {
-            writeln!(writer, "{}", record.to_spill_line())?;
-        }
-        writer.flush()
-    }
-
-    fn open(&self, file: File) -> io::Result<NextRecord<DtcRecord>> {
-        let mut lines = BufReader::new(file).lines();
-        Ok(Box::new(move || {
-            let Some(line) = lines.next().transpose()? else {
-                return Ok(None);
-            };
-            let record = DtcRecord::from_spill_line(&line).ok_or_else(|| {
-                let message = format!("corrupt spill record: {line}");
-                io::Error::new(io::ErrorKind::InvalidData, message)
-            })?;
-            Ok(Some(record))
-        }))
-    }
+pub enum SortedRecordIter {
+    InMemory(std::vec::IntoIter<RecordBuf>),
+    External(MergeIter),
 }
 
-/// Collects records and gives them back in order, holding one chunk of them in memory.
-pub struct ExternalSorter<S: Spill> {
-    kind: S,
-    chunk_size: usize,
-    buffer: Vec<S::Record>,
-    spills: Vec<NamedTempFile>,
-}
-
-pub type RecordExternalSorter = ExternalSorter<RecordSpill>;
-pub type DtcExternalSorter = ExternalSorter<DtcSpill>;
-
-impl ExternalSorter<RecordSpill> {
-    pub fn new(mut header: vcf::Header, format: SortFormat) -> Self {
-        // Spills are read back through the header text they were written with, which carries
-        // no IDX; an input's IDX numbering would encode them under different keys.
-        crate::vcf_utils::clear_dictionary_indices(&mut header);
-        Self::with_chunk_size(RecordSpill { header, format }, RECORDBUF_CHUNK_SIZE)
-    }
-}
-
-impl Default for ExternalSorter<DtcSpill> {
-    fn default() -> Self {
-        Self::with_chunk_size(DtcSpill, DTC_CHUNK_SIZE)
-    }
-}
-
-impl<S: Spill> ExternalSorter<S> {
-    fn with_chunk_size(kind: S, chunk_size: usize) -> Self {
-        Self {
-            kind,
-            chunk_size,
-            buffer: Vec::new(),
-            spills: Vec::new(),
-        }
-    }
-
-    pub fn push(&mut self, record: S::Record) -> io::Result<()> {
-        self.buffer.push(record);
-        if self.buffer.len() >= self.chunk_size {
-            self.spill()?;
-        }
-        Ok(())
-    }
-
-    pub fn finish(mut self) -> io::Result<SortedIter<S>> {
-        if self.spills.is_empty() {
-            self.sort_buffer();
-            return Ok(SortedIter::InMemory(self.buffer.into_iter()));
-        }
-        if !self.buffer.is_empty() {
-            self.spill()?;
-        }
-        let mut merge = MergeIter::<S> {
-            readers: Vec::with_capacity(self.spills.len()),
-            next: Vec::with_capacity(self.spills.len()),
-            places: BinaryHeap::new(),
-        };
-        for (index, spill) in self.spills.iter().enumerate() {
-            merge.readers.push(self.kind.open(spill.reopen()?)?);
-            merge.next.push(None);
-            merge.advance(index)?;
-        }
-        Ok(SortedIter::External(merge))
-    }
-
-    fn sort_buffer(&mut self) {
-        self.buffer.sort_by_cached_key(S::place);
-    }
-
-    fn spill(&mut self) -> io::Result<()> {
-        self.sort_buffer();
-        let mut spill = NamedTempFile::new()?;
-        self.kind.write(&self.buffer, spill.as_file_mut())?;
-        self.spills.push(spill);
-        self.buffer.clear();
-        Ok(())
-    }
-}
-
-pub enum SortedIter<S: Spill> {
-    InMemory(std::vec::IntoIter<S::Record>),
-    External(MergeIter<S>),
-}
-
-pub type SortedRecordIter = SortedIter<RecordSpill>;
-pub type DtcSortedIter = SortedIter<DtcSpill>;
-
-impl<S: Spill> Iterator for SortedIter<S> {
-    type Item = io::Result<S::Record>;
+impl Iterator for SortedRecordIter {
+    type Item = io::Result<RecordBuf>;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
@@ -232,27 +161,27 @@ impl<S: Spill> Iterator for SortedIter<S> {
 }
 
 /// Merges sorted spills.
-pub struct MergeIter<S: Spill> {
-    readers: Vec<NextRecord<S::Record>>,
+pub struct MergeIter {
+    readers: Vec<NextRecord>,
     /// The next record of each spill.
-    next: Vec<Option<S::Record>>,
+    next: Vec<Option<RecordBuf>>,
     /// The places of these records. Of two at the same place, the one read first is in the earlier
     /// spill.
     places: BinaryHeap<Reverse<(Place, usize)>>,
 }
 
-impl<S: Spill> MergeIter<S> {
+impl MergeIter {
     fn advance(&mut self, spill: usize) -> io::Result<()> {
         self.next[spill] = self.readers[spill]()?;
         if let Some(record) = &self.next[spill] {
-            self.places.push(Reverse((S::place(record), spill)));
+            self.places.push(Reverse((record_place(record), spill)));
         }
         Ok(())
     }
 }
 
-impl<S: Spill> Iterator for MergeIter<S> {
-    type Item = io::Result<S::Record>;
+impl Iterator for MergeIter {
+    type Item = io::Result<RecordBuf>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let Reverse((_, spill)) = self.places.pop()?;

@@ -1,4 +1,4 @@
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use noodles::vcf::variant::record_buf::samples::sample::Value;
 use noodles::vcf::variant::record_buf::{
     AlternateBases, Info, RecordBuf, Samples, info::field::Value as InfoValue, samples::Keys,
@@ -12,7 +12,7 @@ use crate::conversion::{
     ConversionConfig, Ploidy, determine_ploidy, format_genotype, set_calls_without_reads_missing,
 };
 use crate::dtc::{Allele as DtcAllele, ReadError, Record as DtcRecord};
-use crate::external_sort::{DtcExternalSorter, RecordExternalSorter, SortFormat, SortedRecordIter};
+use crate::external_sort::{RecordExternalSorter, SortFormat, SortedRecordIter, place};
 use crate::harmonize::complement;
 use crate::panel_apply::{ABSENT_GENOTYPES_KEY, InputQcMeta};
 use crate::reference::{ReferenceGenome, UCSC_HG19_CHRM_LENGTH, canonical_key};
@@ -86,10 +86,62 @@ impl<T: VariantSource + ?Sized> VariantSource for Box<T> {
     }
 }
 
-/// Adapter for reading DTC (23andMe) files.
-/// Buffers and sorts raw records to ensure cache locality and minimize memory usage.
+/// The genotypes of an array export.
+pub struct ArrayFile {
+    pub records: Vec<DtcRecord>,
+    /// Lines that could not be read and were skipped.
+    pub malformed: usize,
+}
+
+impl ArrayFile {
+    pub fn read(path: &Path, format: InputFormat) -> anyhow::Result<Self> {
+        let input = crate::smart_reader::open_input(path)
+            .with_context(|| format!("failed to open input {}", path.display()))?;
+        if !matches!(format, InputFormat::GenomeStudio) {
+            return Self::collect(crate::dtc::Reader::new(input));
+        }
+        let reader = crate::genomestudio::Reader::new(input)
+            .map_err(|e| anyhow!("failed to read GenomeStudio Final Report: {e}"))?;
+        if let Some(n) = reader.num_samples()
+            && n > 1
+        {
+            tracing::warn!(
+                num_samples = n,
+                "GenomeStudio report contains {n} samples; converting only the first. \
+                 Split the report per-sample to convert the others.",
+            );
+        }
+        Self::collect(reader)
+    }
+
+    fn collect<E: ReadError>(
+        lines: impl Iterator<Item = Result<DtcRecord, E>>,
+    ) -> anyhow::Result<Self> {
+        let mut file = Self {
+            records: Vec::new(),
+            malformed: 0,
+        };
+        for line in lines {
+            match line {
+                Ok(record) => file.records.push(record),
+                Err(e) if e.is_read_failure() => {
+                    return Err(e).context("the input could not be read to its end");
+                }
+                Err(e) => {
+                    file.malformed += 1;
+                    tracing::warn!("failed to read input line: {e}");
+                }
+            }
+        }
+        Ok(file)
+    }
+}
+
+/// Turns the genotypes of an array into records, sorted by contig and position.
 pub struct DtcSource {
-    records: crate::external_sort::DtcSortedIter,
+    records: std::vec::IntoIter<DtcRecord>,
+    /// Handed to the summary with the first record.
+    malformed: usize,
     reference: Option<ReferenceGenome>,
     config: ConversionConfig,
     header_keys: Keys,
@@ -97,8 +149,6 @@ pub struct DtcSource {
     /// BAF/LRR/IGC/GTS FORMAT fields (GenomeStudio inputs). The key order here
     /// must match [`DtcSource::header_keys`] and the FORMAT lines in the header.
     emit_metrics: bool,
-    /// Malformed lines met while reading, handed to the summary with the first record.
-    parse_errors: usize,
     inferred_strand: crate::source_ref::InferredStrand,
 }
 
@@ -108,21 +158,13 @@ pub struct DtcSource {
 pub const ARRAY_METRIC_KEYS: [&str; 4] = ["BAF", "LRR", "IGC", "GTS"];
 
 impl DtcSource {
-    /// Build a source from any iterator of parsed [`DtcRecord`]s.
-    ///
-    /// Generic over the record iterator so it can consume both the 23andMe-style
-    /// [`crate::dtc::Reader`] and the Illumina [`crate::genomestudio::Reader`]. A
-    /// malformed line is skipped and counted; a failing read is an error.
-    pub fn new<I, E>(
-        records: I,
+    /// Without a reference, as before lifting, REF is a placeholder `N`.
+    pub fn new(
+        mut file: ArrayFile,
         reference: Option<ReferenceGenome>,
         config: ConversionConfig,
         inferred_strand: Option<crate::source_ref::InferredStrand>,
-    ) -> io::Result<Self>
-    where
-        I: IntoIterator<Item = Result<DtcRecord, E>>,
-        E: ReadError,
-    {
+    ) -> Self {
         // GenomeStudio inputs carry per-sample array metrics; declare them as
         // FORMAT fields after GT. Other DTC inputs emit GT only.
         let emit_metrics = matches!(config.input_format, crate::input::InputFormat::GenomeStudio);
@@ -134,29 +176,18 @@ impl DtcSource {
             vec![String::from("GT")].into_iter().collect()
         };
 
-        let mut sorter = DtcExternalSorter::default();
-        let mut parse_errors = 0;
-        for record in records {
-            match record {
-                Ok(record) => sorter.push(record)?,
-                Err(e) if e.is_read_failure() => return Err(io::Error::other(e)),
-                Err(e) => {
-                    parse_errors += 1;
-                    tracing::warn!("failed to read input line: {}", e);
-                }
-            }
-        }
-        let records = sorter.finish()?;
+        file.records
+            .sort_by_cached_key(|record| place(&record.chromosome, record.position));
 
-        Ok(Self {
-            records,
+        Self {
+            records: file.records.into_iter(),
+            malformed: file.malformed,
             reference,
             config,
             header_keys: keys,
             emit_metrics,
-            parse_errors,
             inferred_strand: inferred_strand.unwrap_or(crate::source_ref::InferredStrand::Forward),
-        })
+        }
     }
 
     fn convert_record(
@@ -348,16 +379,13 @@ impl VariantSource for DtcSource {
         &mut self,
         summary: &mut crate::ConversionSummary,
     ) -> Option<io::Result<RecordBuf>> {
-        summary.parse_errors += std::mem::take(&mut self.parse_errors);
+        summary.parse_errors += std::mem::take(&mut self.malformed);
 
         loop {
-            let record = match self.records.next()? {
-                Ok(record) => record,
-                Err(e) => return Some(Err(e)),
-            };
+            let record = self.records.next()?;
             summary.total_records += 1;
-            if let Some(buf) = self.convert_record(record, summary) {
-                return Some(Ok(buf));
+            if let Some(record) = self.convert_record(record, summary) {
+                return Some(Ok(record));
             }
         }
     }

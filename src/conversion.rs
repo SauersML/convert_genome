@@ -44,10 +44,10 @@ use time::{OffsetDateTime, macros::format_description};
 
 use crate::{
     ConversionSummary,
-    dtc::{self, Allele as DtcAllele, ReadError},
+    dtc::{self, Allele as DtcAllele},
     external_sort::{RecordExternalSorter, SortFormat},
     inference::{BuildDetectionResult, SexInference, UnclearBuild},
-    input::{VariantFile, VariantFileSource, VariantSource},
+    input::{ArrayFile, DtcSource, VariantFile, VariantFileSource, VariantSource},
     liftover::{ChainMap, ChainRegistry, LiftoverAdapter},
     panel::PaddedPanel,
     plink::PlinkWriter,
@@ -184,82 +184,6 @@ impl VariantWriter for PlinkWriter {
     }
 }
 
-/// Pre-scan a DTC-like file to collect records for inference.
-/// This reads the file once and returns records for both build and sex inference.
-///
-/// `format` selects the line parser: GenomeStudio Final Reports use the
-/// [`crate::genomestudio`] reader; everything else uses the plain DTC reader.
-pub fn prescan_dtc_records(
-    input: &std::path::Path,
-    format: crate::input::InputFormat,
-) -> Result<Vec<dtc::Record>> {
-    let reader = crate::smart_reader::open_input(input)
-        .with_context(|| format!("failed to open input for inference: {}", input.display()))?;
-
-    if matches!(format, crate::input::InputFormat::GenomeStudio) {
-        let gs_reader = crate::genomestudio::Reader::new(reader)
-            .map_err(|e| anyhow!("failed to read GenomeStudio Final Report: {e}"))?;
-        if let Some(n) = gs_reader.num_samples()
-            && n > 1
-        {
-            tracing::warn!(
-                num_samples = n,
-                "GenomeStudio report contains {n} samples; converting only the first. \
-                 Split the report per-sample to convert the others.",
-            );
-        }
-        collect_records(gs_reader)
-    } else {
-        collect_records(dtc::Reader::new(reader))
-    }
-}
-
-fn collect_records<E: ReadError>(
-    results: impl Iterator<Item = Result<dtc::Record, E>>,
-) -> Result<Vec<dtc::Record>> {
-    results
-        // The conversion pass warns about malformed lines and counts them.
-        .filter(|result| !matches!(result, Err(e) if !e.is_read_failure()))
-        .collect::<Result<_, _>>()
-        .context("the input could not be read to its end")
-}
-
-/// Build a [`crate::input::DtcSource`] for a DTC-like input (plain DTC text or a
-/// GenomeStudio Final Report), selecting the line parser by `config.input_format`.
-///
-/// `lifted_from` is the source build when the records will be lifted. The target
-/// reference and pseudoautosomal boundaries do not apply to source coordinates, so
-/// the source then emits a placeholder `N` REF and uses its own build's boundaries.
-fn build_dtc_like_source(
-    config: &ConversionConfig,
-    reference: Option<&ReferenceGenome>,
-    lifted_from: Option<&str>,
-    inferred_strand: Option<InferredStrand>,
-) -> Result<Box<dyn VariantSource>> {
-    let reader = crate::smart_reader::open_input(&config.input)
-        .with_context(|| format!("failed to open input {}", config.input.display()))?;
-
-    let mut source_config = config.clone();
-    let mut dtc_reference = reference.cloned();
-    if let Some(source_build) = lifted_from {
-        dtc_reference = None;
-        if config.par_boundaries.is_some() {
-            source_config.par_boundaries = ParBoundaries::new(source_build);
-        }
-    }
-
-    let source = if matches!(config.input_format, crate::input::InputFormat::GenomeStudio) {
-        let gs_reader = crate::genomestudio::Reader::new(reader)
-            .map_err(|e| anyhow!("failed to read GenomeStudio Final Report: {e}"))?;
-        crate::input::DtcSource::new(gs_reader, dtc_reference, source_config, inferred_strand)
-    } else {
-        let dtc_reader = dtc::Reader::new(reader);
-        crate::input::DtcSource::new(dtc_reader, dtc_reference, source_config, inferred_strand)
-    }
-    .with_context(|| format!("failed to read input {}", config.input.display()))?;
-    Ok(Box::new(source))
-}
-
 fn builds_match(source: &str, target: &str) -> bool {
     match (canonical_build(source), canonical_build(target)) {
         (Some(source), Some(target)) => source == target,
@@ -282,13 +206,9 @@ struct InputFacts {
 /// Settle the input's build, strand and sex, and open the target reference.
 ///
 /// Fills in `config.sex`, the reference paths, and `config.standardize`, which liftover needs.
-fn inspect_input(config: &mut ConversionConfig) -> Result<InputFacts> {
-    let is_dtc = config.input_format.is_dtc_like();
-    let records = if is_dtc {
-        prescan_dtc_records(&config.input, config.input_format)?
-    } else {
-        Vec::new()
-    };
+fn inspect_input(config: &mut ConversionConfig, array: Option<&ArrayFile>) -> Result<InputFacts> {
+    let is_dtc = array.is_some();
+    let records = array.map_or(&[][..], |array| &array.records);
 
     let build_detection = if is_dtc && records.is_empty() && config.input_build.is_none() {
         // The gates after the conversion say more about a file without a readable line.
@@ -296,7 +216,7 @@ fn inspect_input(config: &mut ConversionConfig) -> Result<InputFacts> {
     } else {
         settle_build(config, || {
             if is_dtc {
-                crate::inference::detect_build_from_dtc(&records).map(Some)
+                crate::inference::detect_build_from_dtc(records).map(Some)
             } else {
                 crate::inference::detect_build_from_variant_file(&config.input, config.input_format)
             }
@@ -331,7 +251,7 @@ fn inspect_input(config: &mut ConversionConfig) -> Result<InputFacts> {
                 .context("failed to load source reference for strand inference")?,
         };
         Some(settle_strand(
-            &records,
+            records,
             &source_reference,
             liftover_chain.is_some(),
         )?)
@@ -342,7 +262,7 @@ fn inspect_input(config: &mut ConversionConfig) -> Result<InputFacts> {
     if sex_inferred {
         tracing::info!("Sex not specified, inferring from input data (assuming {source_build})...");
         let inferred = if is_dtc {
-            crate::inference::infer_sex_detail_from_records(&records, &source_build)
+            crate::inference::infer_sex_detail_from_records(records, &source_build)
         } else {
             crate::inference::infer_sex_detail_from_variant_file(
                 &config.input,
@@ -509,6 +429,11 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         tracing::info!(detected = ?config.input_format, "resolved Auto input format");
     }
 
+    let array = config
+        .input_format
+        .is_dtc_like()
+        .then(|| ArrayFile::read(&config.input, config.input_format))
+        .transpose()?;
     let InputFacts {
         build_detection,
         liftover_chain,
@@ -516,7 +441,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         strand,
         sex_inferred,
         sex_evidence,
-    } = inspect_input(&mut config)?;
+    } = inspect_input(&mut config, array.as_ref())?;
 
     // Load panel if provided
     let mut panel = None;
@@ -534,7 +459,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         panel = Some(PaddedPanel::new(index));
     }
 
-    let mut input_header = if config.input_format.is_dtc_like() {
+    let mut input_header = if array.is_some() {
         None
     } else {
         let file = VariantFile::open(&config.input, config.input_format)?;
@@ -567,12 +492,17 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         );
     }
 
-    let mut source: Box<dyn VariantSource> = if config.input_format.is_dtc_like() {
-        let lifted_from = build_detection
-            .as_ref()
-            .filter(|_| liftover_chain.is_some())
-            .map(|d| d.detected_build.as_str());
-        build_dtc_like_source(&config, reference.as_ref(), lifted_from, strand)?
+    let mut source: Box<dyn VariantSource> = if let Some(array) = array {
+        let mut reference = reference.clone();
+        let mut config = config.clone();
+        if let (Some(_), Some(build)) = (&liftover_chain, &build_detection) {
+            // The target's bases and boundaries mean nothing at positions of the input's build.
+            reference = None;
+            if config.par_boundaries.is_some() {
+                config.par_boundaries = ParBoundaries::new(&build.detected_build);
+            }
+        }
+        Box::new(DtcSource::new(array, reference, config, strand))
     } else {
         let file = VariantFile::open(&config.input, config.input_format)?;
         let source = VariantFileSource::new(file)

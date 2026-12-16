@@ -277,60 +277,6 @@ fn parse_record(line: &str) -> Result<Record, ParseErrorKind> {
     })
 }
 
-/// Lossless on-disk form for the external sorter: a tab-separated line of every field, unlike
-/// the input formats, which [`parse_record`] tells apart by their number of fields.
-impl Record {
-    pub fn to_spill_line(&self) -> String {
-        fn num(v: Option<f32>) -> String {
-            v.map(|x| x.to_string()).unwrap_or_default()
-        }
-        let m = self.metrics.unwrap_or_default();
-        format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            self.id.as_deref().unwrap_or("."),
-            self.chromosome,
-            self.position,
-            self.genotype,
-            num(m.baf),
-            num(m.lrr),
-            num(m.gencall),
-            num(m.gentrain),
-        )
-    }
-
-    /// `None` when the line is not one that `to_spill_line` writes: the spill file is corrupt.
-    pub fn from_spill_line(line: &str) -> Option<Record> {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [
-            id,
-            chromosome,
-            position,
-            genotype,
-            baf,
-            lrr,
-            gencall,
-            gentrain,
-        ] = fields[..]
-        else {
-            return None;
-        };
-        let metric = |text: &str| text.parse().ok().filter(|value: &f32| value.is_finite());
-        Some(Record {
-            id: (!matches!(id, "." | "")).then(|| id.to_string()),
-            chromosome: chromosome.to_string(),
-            position: position.parse().ok()?,
-            genotype: genotype.to_string(),
-            metrics: ArrayMetrics {
-                baf: metric(baf),
-                lrr: metric(lrr),
-                gencall: metric(gencall),
-                gentrain: metric(gentrain),
-            }
-            .or_none(),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,33 +340,6 @@ mod tests {
         }
         assert_eq!(parse_genotype("a"), [Allele::Base("A".into())]);
         assert_eq!(parse_genotype("act"), [Allele::Base("ACT".into())]);
-    }
-
-    #[test]
-    fn spilled_records_come_back_unchanged() {
-        let partial = ArrayMetrics {
-            baf: Some(0.4653),
-            ..Default::default()
-        };
-        let full = ArrayMetrics {
-            lrr: Some(-0.0240),
-            gencall: Some(0.8985),
-            gentrain: Some(0.8622),
-            ..partial
-        };
-        for (id, metrics) in [
-            (None, None),
-            (Some("rs9"), Some(partial)),
-            (None, Some(full)),
-        ] {
-            let record = Record {
-                id: id.map(String::from),
-                metrics,
-                ..record("CT")
-            };
-            let read = Record::from_spill_line(&record.to_spill_line());
-            assert_eq!(read, Some(record));
-        }
     }
 
     #[test]
