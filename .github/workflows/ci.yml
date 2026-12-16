@@ -34,11 +34,12 @@ jobs:
       - name: Cache
         uses: Swatinem/rust-cache@v2
 
+      # This also checks the Python module. Only maturin can link it on every system.
       - name: Lints
-        run: cargo clippy --locked --all-targets
+        run: cargo clippy --locked --all-targets --all-features
 
       - name: Tests
-        run: cargo test --locked --all-features --no-fail-fast
+        run: cargo test --locked --no-fail-fast
 
       - name: Benchmarks run
         run: cargo bench --locked --bench conversion -- --test
