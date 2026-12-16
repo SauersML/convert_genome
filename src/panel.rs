@@ -56,15 +56,9 @@ impl PanelSite {
     /// Find the index of an allele (0 = REF, 1+ = ALT).
     /// Returns None if allele is not present.
     pub fn allele_index(&self, allele: &str) -> Option<usize> {
-        if allele.eq_ignore_ascii_case(&self.ref_allele) {
-            return Some(0);
-        }
-        for (i, alt) in self.alt_alleles.iter().enumerate() {
-            if allele.eq_ignore_ascii_case(alt) {
-                return Some(i + 1);
-            }
-        }
-        None
+        std::iter::once(&self.ref_allele)
+            .chain(&self.alt_alleles)
+            .position(|known| known.eq_ignore_ascii_case(allele))
     }
 }
 
@@ -367,8 +361,8 @@ impl PaddedPanel {
         Some(claims)
     }
 
-    /// Get allele index for a base at a position.
-    /// If the allele is novel, adds it to the padded panel and returns the new index.
+    /// Index of an allele at a position (0 = REF), after adding what the panel lacks: the allele to
+    /// its site, or a whole novel site.
     pub fn get_or_add_allele_index(
         &mut self,
         chrom: &str,
@@ -377,68 +371,33 @@ impl PaddedPanel {
         ref_base: &str,
     ) -> usize {
         if let Some(site) = self.original.get(chrom, pos) {
-            // Site exists in panel - USE CANONICAL CHROM NAME FROM SITE
-            // This ensures added_alts is keyed by "chr1" even if user passed "1"
-            let canonical_key = (site.chrom.clone(), pos);
-
-            if let Some(idx) = site.allele_index(allele) {
-                return idx;
+            if let Some(index) = site.allele_index(allele) {
+                return index;
             }
-
-            // Allele not in panel - add it
-            let added = self.added_alts.entry(canonical_key).or_default();
-
-            // Check if we already added this allele
-            for (i, added_alt) in added.iter().enumerate() {
-                if added_alt.eq_ignore_ascii_case(allele) {
-                    return site.alt_alleles.len() + 1 + i;
-                }
-            }
-
-            // Add new allele
-            added.push(allele.to_string());
-            tracing::debug!(
-                "Adding novel ALT {} to panel site {}:{} (index {})",
-                allele,
-                chrom,
-                pos,
-                site.alt_alleles.len() + added.len()
-            );
-            site.alt_alleles.len() + added.len()
-        } else {
-            // Site not in panel - create novel site
-            // Check if we already have this novel site
-            for site in &mut self.novel_sites {
-                if site.chrom == chrom && site.pos == pos {
-                    if let Some(idx) = site.allele_index(allele) {
-                        return idx;
-                    }
-                    // Add allele to existing novel site
-                    site.alt_alleles.push(allele.to_string());
-                    return site.alt_alleles.len();
-                }
-            }
-
-            // Create entirely new site
-            let alt_alleles = if allele.eq_ignore_ascii_case(ref_base) {
-                vec![]
-            } else {
-                vec![allele]
-            };
-            let site = PanelSite::new(chrom, pos, ref_base, &alt_alleles);
-
-            tracing::debug!(
-                "Adding novel site {}:{} REF={} ALT={:?}",
-                chrom,
-                pos,
-                ref_base,
-                site.alt_alleles
-            );
-
-            let index = site.alt_alleles.len();
-            self.novel_sites.push(site);
-            index
+            // Keyed by the panel's name for the contig, whatever the input calls it.
+            let added = self.added_alts.entry((site.chrom, pos)).or_default();
+            let known = added.iter().position(|a| a.eq_ignore_ascii_case(allele));
+            let index = known.unwrap_or_else(|| {
+                added.push(allele.to_string());
+                added.len() - 1
+            });
+            return site.alt_alleles.len() + 1 + index;
         }
+
+        let known = self
+            .novel_sites
+            .iter()
+            .position(|site| site.chrom == chrom && site.pos == pos);
+        let known = known.unwrap_or_else(|| {
+            self.novel_sites
+                .push(PanelSite::new(chrom, pos, ref_base, &[]));
+            self.novel_sites.len() - 1
+        });
+        let site = &mut self.novel_sites[known];
+        site.allele_index(allele).unwrap_or_else(|| {
+            site.alt_alleles.push(allele.to_string());
+            site.alt_alleles.len()
+        })
     }
 
     /// Get count of sites with added ALTs.

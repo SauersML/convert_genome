@@ -5,7 +5,6 @@ use noodles::vcf::variant::record_buf::{
     samples::sample::{Value, value::genotype::Allele as GenotypeAllele},
 };
 use std::collections::HashMap;
-use tracing;
 
 /// Clear the IDX of every contig, INFO, FILTER and FORMAT entry in `header`.
 ///
@@ -36,55 +35,28 @@ pub fn clear_dictionary_indices(header: &mut vcf::Header) {
 /// Index 0 is REF. Indices 1+ are ALTs.
 ///
 /// VCF and BCF readers yield `Value::Genotype`, while records built here carry `Value::String`;
-/// both hold allele indices and both are remapped.
+/// both hold allele indices and both are remapped. Of the other fields only GQ, DP and MIN_DP are
+/// kept: PL, AD and GP hold a value per allele, in the old order.
 pub fn remap_sample_genotypes(samples: &Samples, mapping: &HashMap<usize, usize>) -> Samples {
-    let keys = samples.keys();
-
-    // Build new keys and a map of where each value should come from.
-    let mut new_keys_vec = Vec::new();
-    let mut extraction_map: Vec<(usize, bool)> = Vec::new();
-
-    if let Some(gt_pos) = keys.as_ref().iter().position(|k| k == format_key::GENOTYPE) {
-        new_keys_vec.push(format_key::GENOTYPE.to_string());
-        extraction_map.push((gt_pos, true));
-    }
-
-    for (i, key) in keys.as_ref().iter().enumerate() {
-        if key == format_key::GENOTYPE {
-            continue;
-        }
-        if key == "GQ" || key == "DP" || key == "MIN_DP" {
-            new_keys_vec.push(key.clone());
-            extraction_map.push((i, false));
-        } else {
-            // Drop other fields (PL, AD, GP) as they become invalid when alleles change
-            // and we cannot easily reorder/recalculate them without more complex logic.
-            tracing::debug!("Dropping field {} during polarization/normalization", key);
-        }
-    }
-
-    // Create new keys object
-    let new_keys: noodles::vcf::variant::record_buf::samples::Keys =
-        new_keys_vec.into_iter().collect();
-
-    let mut new_values = Vec::new();
-
-    for sample in samples.values() {
-        let mut new_sample_vals = Vec::with_capacity(extraction_map.len());
-
-        for (idx, is_gt) in &extraction_map {
-            let val_opt = sample.values().get(*idx).cloned().flatten();
-            new_sample_vals.push(if *is_gt {
-                val_opt.map(|value| remap_genotype_value(value, mapping))
-            } else {
-                val_opt
-            });
-        }
-
-        new_values.push(new_sample_vals);
-    }
-
-    Samples::new(new_keys, new_values)
+    let keys = samples.keys().as_ref();
+    let genotype = keys.get_index_of(format_key::GENOTYPE);
+    let others = (0..keys.len()).filter(|&i| matches!(keys[i].as_str(), "GQ" | "DP" | "MIN_DP"));
+    let kept: Vec<usize> = genotype.into_iter().chain(others).collect();
+    let values = samples
+        .values()
+        .map(|sample| {
+            let value = |&i: &usize| {
+                let value = sample.values().get(i).cloned().flatten()?;
+                Some(if genotype == Some(i) {
+                    remap_genotype_value(value, mapping)
+                } else {
+                    value
+                })
+            };
+            kept.iter().map(value).collect()
+        })
+        .collect();
+    Samples::new(kept.iter().map(|&i| keys[i].clone()).collect(), values)
 }
 
 fn remap_genotype_value(value: Value, mapping: &HashMap<usize, usize>) -> Value {

@@ -1,6 +1,6 @@
 use crate::cli::Sex;
 use crate::reference::{ParBoundaries, RCRS_LENGTH, canonical_key};
-use std::{fs, io, path::PathBuf};
+use std::{collections::HashSet, fs, io, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
@@ -48,7 +48,6 @@ use crate::{
     source_ref::{InferredStrand, StrandInferenceError, canonical_build, load_source_reference},
     vcf_utils::remap_sample_genotypes,
 };
-use std::sync::Arc;
 
 /// Supported output formats for the converter.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
@@ -207,10 +206,7 @@ pub fn prescan_dtc_records(
     if matches!(format, crate::input::InputFormat::GenomeStudio) {
         let gs_reader = crate::genomestudio::Reader::new(reader)
             .map_err(|e| anyhow!("failed to read GenomeStudio Final Report: {e}"))?;
-        // convert_genome emits a single sample. A Final Report covering several
-        // samples is converted for its FIRST Sample ID only; warn loudly so the
-        // caller isn't surprised by missing samples.
-        if let Some(n) = gs_reader.metadata().num_samples
+        if let Some(n) = gs_reader.num_samples()
             && n > 1
         {
             tracing::warn!(
@@ -228,22 +224,11 @@ pub fn prescan_dtc_records(
 fn collect_records<E: ReadError>(
     results: impl Iterator<Item = Result<dtc::Record, E>>,
 ) -> Result<Vec<dtc::Record>> {
-    let limit = crate::input::get_max_records_limit().unwrap_or(usize::MAX);
-    let mut records = Vec::new();
-    for result in results {
-        if records.len() >= limit {
-            break;
-        }
-        match result {
-            Ok(record) => records.push(record),
-            Err(e) if e.is_read_failure() => {
-                return Err(anyhow::Error::new(e).context("the input could not be read to its end"));
-            }
-            // The conversion pass warns about malformed lines and counts them.
-            Err(e) => tracing::debug!(error = %e, "malformed input line"),
-        }
-    }
-    Ok(records)
+    results
+        // The conversion pass warns about malformed lines and counts them.
+        .filter(|result| !matches!(result, Err(e) if !e.is_read_failure()))
+        .collect::<Result<_, _>>()
+        .context("the input could not be read to its end")
 }
 
 /// Build a [`crate::input::DtcSource`] for a DTC-like input (plain DTC text or a
@@ -489,7 +474,7 @@ fn mitochondrion_is_rcrs(input_header: Option<&vcf::Header>) -> bool {
 }
 
 /// Convert the provided input file into VCF, BCF, or PLINK.
-pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
+pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummary> {
     tracing::info!(
         input_format = ?config.input_format,
         output_format = ?config.output_format,
@@ -502,12 +487,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         "starting conversion",
     );
 
-    // Resolve `Auto` to a concrete format up front. The CLI already does this
-    // before calling us, but library callers may pass `Auto`; resolving it once
-    // here means every downstream decision — reference requirement, build/sex/
-    // strand inference, FORMAT-field declaration (header) and emission
-    // (DtcSource) — sees the real format and stays consistent.
-    let mut config = config;
+    // The reference, the inferences, the header and the source all depend on the format.
     if matches!(config.input_format, crate::input::InputFormat::Auto) {
         config.input_format = crate::input::InputFormat::detect(&config.input);
         tracing::info!(detected = ?config.input_format, "resolved Auto input format");
@@ -841,7 +821,7 @@ fn transform_record(
     record: RecordBuf,
     ctx: &ProcessingContext,
     summary: &mut crate::ConversionSummary,
-    warned_unknown_chroms: &mut std::collections::HashSet<String>,
+    warned_unknown_chroms: &mut HashSet<String>,
 ) -> Option<RecordBuf> {
     if ctx.input_qc.absent_hom_ref
         && let Some(panel_cell) = ctx.panel
@@ -860,10 +840,8 @@ fn transform_record(
     let mut final_record = if ctx.config.standardize {
         match standardize_record(
             &record,
-            // Guaranteed Some: process_records bails up front when
-            // standardize is set without a reference.
             ctx.reference
-                .expect("reference presence is enforced up front in process_records"),
+                .expect("a reference is opened whenever records are standardized"),
             ctx.config,
             summary,
             warned_unknown_chroms,
@@ -906,12 +884,7 @@ fn transform_record(
     Some(final_record)
 }
 
-/// Upper bound on the number of raw input records pulled into RAM at once for
-/// a parallel transform batch. This — together with the external sorter's
-/// `RECORDBUF_CHUNK_SIZE` spill threshold — caps live `RecordBuf` residency to
-/// a constant independent of genome size, so a dense WGS genome (~4M variants)
-/// no longer materializes wholesale in RAM. Tuned so each rayon worker still
-/// gets a meaty slice while keeping peak memory modest.
+/// Records in memory at once in a parallel run, besides those the sorter holds.
 const TRANSFORM_BATCH_SIZE: usize = 16_384;
 
 /// A source reports malformed input in the summary, so an error from it means records are gone.
@@ -927,136 +900,81 @@ where
     S: VariantSource,
     W: VariantWriter,
 {
-    let mut warned_unknown_chroms = std::collections::HashSet::new();
-
-    // Standardization polarizes alleles against the reference, so it cannot run
-    // without one. This is a configuration invariant (liftover, for instance,
-    // forces standardize=true and is expected to have loaded a target
-    // reference). Fail fast with an actionable message here rather than letting
-    // `transform_record` panic once per record deep inside the hot loop.
-    if ctx.config.standardize && ctx.reference.is_none() {
-        bail!(
-            "standardization is enabled but no reference genome is loaded; cannot \
-             polarize alleles. If liftover was requested, the target-build reference \
-             failed to load — supply it explicitly with --reference."
-        );
-    }
-
-    let mut sorter = if ctx.needs_sort {
-        let order = if let Some(reference) = ctx.reference {
-            RecordOrder::from_reference(reference)
-        } else {
-            RecordOrder::Natural
-        };
+    let mut sorter = ctx.needs_sort.then(|| {
+        let order = ctx
+            .reference
+            .map_or(RecordOrder::Natural, RecordOrder::from_reference);
         let format = match ctx.config.output_format {
             OutputFormat::Bcf => SortFormat::Bcf,
             OutputFormat::Vcf | OutputFormat::Plink => SortFormat::Vcf,
         };
-        Some(RecordExternalSorter::new(ctx.header.clone(), format, order))
-    } else {
-        None
+        RecordExternalSorter::new(ctx.header.clone(), format, order)
+    });
+    // Records only depend on each other through what the panel collects, and the sorter restores
+    // the order that a parallel run loses.
+    let parallel = rayon::current_num_threads() > 1
+        && ctx.panel.is_none()
+        && sorter.is_some()
+        && !matches!(ctx.config.output_format, OutputFormat::Bcf);
+    let mut emit = |record: RecordBuf| match &mut sorter {
+        Some(sorter) => sorter
+            .push(record)
+            .context("failed to spill sorted records"),
+        None => writer
+            .write_variant(ctx.header, &record)
+            .context("failed to write variant record"),
     };
 
-    // Transform records in parallel batches only when it is provably
-    // order-independent: no panel (the panel path mutates shared state whose
-    // mutation order is load-bearing) and a sorter is active (so the external
-    // sort re-establishes emitted order regardless of transform order).
-    // Otherwise transform serially in stream order. Either way memory stays
-    // bounded — the sorter spills to disk every RECORDBUF_CHUNK_SIZE records,
-    // and at most TRANSFORM_BATCH_SIZE raw records are held in RAM at a time.
-    let parallel_transform =
-        should_parallelize(ctx.config) && ctx.panel.is_none() && sorter.is_some();
-
-    if parallel_transform {
-        let mut batch: Vec<RecordBuf> = Vec::with_capacity(TRANSFORM_BATCH_SIZE);
+    if parallel {
         loop {
-            batch.clear();
-            let mut exhausted = false;
-            while batch.len() < TRANSFORM_BATCH_SIZE {
-                match source.next_variant(summary) {
-                    Some(record) => batch.push(record.context(LOST_RECORDS)?),
-                    None => {
-                        exhausted = true;
-                        break;
-                    }
-                }
-            }
-
-            if !batch.is_empty() {
-                // Transform the batch in parallel; each record carries its own
-                // summary delta and warned-chrom set so the merge below is
-                // deterministic in input order (byte-identical to serial).
-                let transformed: Vec<(
-                    Option<RecordBuf>,
-                    crate::ConversionSummary,
-                    std::collections::HashSet<String>,
-                )> = batch
-                    .par_drain(..)
-                    .map(|record| {
-                        let mut local_summary = crate::ConversionSummary::default();
-                        let mut local_warned = std::collections::HashSet::new();
-                        let out =
-                            transform_record(record, &ctx, &mut local_summary, &mut local_warned);
-                        (out, local_summary, local_warned)
-                    })
-                    .collect();
-
-                let sorter = sorter.as_mut().expect("sorter present for parallel path");
-                for (final_record, delta, warned) in transformed {
-                    merge_summary(summary, &delta);
-                    warned_unknown_chroms.extend(warned);
-                    if let Some(final_record) = final_record {
-                        sorter
-                            .push(final_record)
-                            .context("failed to spill sorted records")?;
-                    }
-                }
-            }
-
-            if exhausted {
+            let batch: Vec<RecordBuf> = std::iter::from_fn(|| source.next_variant(summary))
+                .take(TRANSFORM_BATCH_SIZE)
+                .collect::<io::Result<_>>()
+                .context(LOST_RECORDS)?;
+            if batch.is_empty() {
                 break;
+            }
+            let transformed: Vec<_> = batch
+                .into_par_iter()
+                .map(|record| {
+                    let mut counts = crate::ConversionSummary::default();
+                    let record = transform_record(record, &ctx, &mut counts, &mut HashSet::new());
+                    (record, counts)
+                })
+                .collect();
+            for (record, counts) in transformed {
+                merge_summary(summary, &counts);
+                if let Some(record) = record {
+                    emit(record)?;
+                }
             }
         }
     } else {
+        let mut warned_unknown_chroms = HashSet::new();
         while let Some(record) = source.next_variant(summary) {
-            let Some(final_record) = transform_record(
-                record.context(LOST_RECORDS)?,
-                &ctx,
-                summary,
-                &mut warned_unknown_chroms,
-            ) else {
-                continue;
-            };
-
-            if let Some(sorter) = sorter.as_mut() {
-                sorter
-                    .push(final_record)
-                    .context("failed to spill sorted records")?;
-            } else {
-                writer
-                    .write_variant(ctx.header, &final_record)
-                    .context("failed to write variant record")?;
+            let record = record.context(LOST_RECORDS)?;
+            if let Some(record) =
+                transform_record(record, &ctx, summary, &mut warned_unknown_chroms)
+            {
+                emit(record)?;
             }
         }
     }
 
-    if ctx.input_qc.absent_hom_ref {
-        if let (Some(panel_cell), Some(sorter)) = (ctx.panel, sorter.as_mut()) {
-            let mut panel = panel_cell.lock();
-            crate::panel_apply::fill_absent_panel_records(&mut panel, |record| {
-                summary.record_emission(true);
-                sorter
-                    .push(record)
-                    .context("failed to spill filled panel records")
-            })?;
-        }
+    if ctx.input_qc.absent_hom_ref
+        && let Some(panel) = ctx.panel
+    {
+        crate::panel_apply::fill_absent_panel_records(&mut panel.lock(), |record| {
+            summary.record_emission(true);
+            emit(record)
+        })?;
     }
 
     if let Some(sorter) = sorter {
-        let mut sorted_records = sorter
+        let sorted = sorter
             .finish()
             .context("failed to finalize external sorter")?;
-        while let Some(record) = sorted_records.next() {
+        for record in sorted {
             let mut record = record.context("failed to read sorted spill record")?;
             normalize_record(&mut record);
             writer
@@ -1064,7 +982,6 @@ where
                 .context("failed to write variant record")?;
         }
     }
-
     Ok(())
 }
 
@@ -1087,88 +1004,39 @@ fn merge_summary(into: &mut crate::ConversionSummary, delta: &crate::ConversionS
     into.liftover_contig_missing += delta.liftover_contig_missing;
 }
 
-/// Returns true if the parallel code path should be used.
-fn should_parallelize(config: &ConversionConfig) -> bool {
-    if rayon::current_num_threads() <= 1 {
-        return false;
-    }
-    if std::env::var("CONVERT_GENOME_FORCE_SERIAL").ok().as_deref() == Some("1") {
-        return false;
-    }
-    matches!(
-        config.output_format,
-        OutputFormat::Plink | OutputFormat::Vcf
-    )
-}
-
-/// Normalizes and standardizes RecordBuf fields for VCF/BCF compatibility.
-/// Handles empty string normalization, genotype string conversion, and enforces
-/// correct data types for reserved keys like MQ (RMS mapping quality).
+/// Give a record the types and missing values that VCF 4.5 and BCF writers accept.
 fn normalize_record(record: &mut RecordBuf) {
-    // 1. Standardize INFO fields.
-    // Site-level MQ must be a Float in VCF 4.3+. If input data provides it as
-    // an Integer, we cast it to prevent writer definition mismatches.
     use noodles::vcf::variant::record_buf::info::field::Value as InfoValue;
-    if let Some(value_opt) = record.info_mut().get_mut("MQ") {
-        if let Some(InfoValue::Integer(n)) = value_opt {
-            *value_opt = Some(InfoValue::Float(*n as f32));
-        }
+    // A site's MQ is a Float since VCF 4.3; a sample's, below, is an Integer.
+    if let Some(Some(quality)) = record.info_mut().get_mut("MQ")
+        && let InfoValue::Integer(n) = quality
+    {
+        *quality = InfoValue::Float(*n as f32);
     }
 
-    // 2. Standardize Sample (FORMAT) values.
     let keys = record.samples().keys().clone();
-    let keys_len = keys.as_ref().len();
-    if keys_len == 0 {
+    let names = keys.as_ref();
+    if names.is_empty() {
         return;
     }
-
-    let mut needs_fix = false;
-    let mut new_values = Vec::new();
-
-    for sample in record.samples().values() {
-        let values = sample.values();
-        if values.len() != keys_len {
-            needs_fix = true;
-        }
-
-        let mut filled = Vec::with_capacity(keys_len);
-        for idx in 0..keys_len {
-            let value = values.get(idx).cloned().unwrap_or(None);
-            let key_name = keys
-                .as_ref()
-                .get_index(idx)
-                .map(|s| s.as_str())
-                .unwrap_or("");
-
-            let cleaned = match value {
-                Some(Value::String(ref s)) if s.is_empty() => {
-                    needs_fix = true;
-                    None
-                }
-                Some(Value::Genotype(ref gt)) => {
-                    needs_fix = true;
-                    Some(Value::String(genotype_to_string(gt)))
-                }
-                // Ensure sample-level MQ is an Integer as per VCF 4.5 specifications.
-                Some(Value::Float(f)) if key_name == "MQ" => {
-                    needs_fix = true;
-                    Some(Value::Integer(f as i32))
-                }
-                other => other,
-            };
-            filled.push(cleaned);
-        }
-        new_values.push(filled);
+    let mut samples: Vec<Vec<Option<Value>>> = record
+        .samples()
+        .values()
+        .map(|sample| {
+            let field =
+                |(i, name): (usize, &String)| match sample.values().get(i).cloned().flatten()? {
+                    Value::String(text) if text.is_empty() => None,
+                    Value::Genotype(genotype) => Some(Value::String(genotype_to_string(&genotype))),
+                    Value::Float(quality) if name == "MQ" => Some(Value::Integer(quality as i32)),
+                    value => Some(value),
+                };
+            names.iter().enumerate().map(field).collect()
+        })
+        .collect();
+    if samples.is_empty() {
+        samples.push(vec![None; names.len()]);
     }
-
-    if new_values.is_empty() {
-        needs_fix = true;
-        new_values.push(vec![None; keys_len]);
-    }
-
-    if needs_fix {
-        *record.samples_mut() = Samples::new(keys, new_values);
-    }
+    *record.samples_mut() = Samples::new(keys, samples);
 }
 
 fn genotype_to_string(
@@ -1262,7 +1130,7 @@ pub fn standardize_record(
     reference: &ReferenceGenome,
     config: &ConversionConfig,
     summary: &mut crate::ConversionSummary,
-    warned_unknown_chroms: &mut std::collections::HashSet<String>,
+    warned_unknown_chroms: &mut HashSet<String>,
 ) -> Result<Option<RecordBuf>, RecordConversionError> {
     use noodles::vcf::variant::record_buf::{AlternateBases, Ids};
 
