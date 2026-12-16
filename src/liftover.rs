@@ -793,7 +793,7 @@ mod tests {
         (contig, position): (&str, usize),
         (reference, alts): (&str, &[&str]),
         genotype: &str,
-    ) -> Result<String, crate::ConversionSummary> {
+    ) -> Result<String, Box<crate::ConversionSummary>> {
         use noodles::core::Position;
         use noodles::vcf::variant::record_buf::{Samples, samples::sample::Value};
 
@@ -821,7 +821,7 @@ mod tests {
         );
         let mut summary = crate::ConversionSummary::default();
         let Some(lifted) = adapter.next_variant(&mut summary) else {
-            return Err(summary);
+            return Err(Box::new(summary));
         };
         let lifted = lifted.unwrap();
         let sample = lifted.samples().values().next().unwrap();
@@ -848,7 +848,7 @@ mod tests {
         position: usize,
         alleles: (&str, &[&str]),
         genotype: &str,
-    ) -> Result<String, crate::ConversionSummary> {
+    ) -> Result<String, Box<crate::ConversionSummary>> {
         lift_one(
             chain,
             ("chr1", TARGET),
