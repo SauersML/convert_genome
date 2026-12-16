@@ -68,3 +68,8 @@ walkdir = "2.5"
 [[bench]]
 name = "conversion"
 harness = false
+
+# The data-file tests convert whole genomes, which takes most of an hour unoptimized.
+# Overflow checks and debug assertions stay on.
+[profile.test]
+opt-level = 2

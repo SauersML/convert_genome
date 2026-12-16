@@ -23,8 +23,11 @@ impl Fixtures {
 
         let input = dir.path().join("input.txt");
         let mut file = fs::File::create(&input).expect("create input");
+        // Heterozygotes that carry the reference base, so the file reads as forward strand.
+        let genotypes = ["AC", "CA", "GA", "TC"];
         for i in 0..record_count {
-            writeln!(file, "rs{}\t1\t{}\tAC", i, i + 1).expect("write record");
+            let genotype = genotypes[i % genotypes.len()];
+            writeln!(file, "rs{}\t1\t{}\t{}", i, i + 1, genotype).expect("write record");
         }
 
         Self {
@@ -53,7 +56,8 @@ impl Fixtures {
             par_boundaries: None,
             standardize: false,
             panel: None,
-            input_build: None,
+            // Declared build skips network-based detection and liftover.
+            input_build: Some("GRCh38".into()),
             min_emitted_variants: 0,
             min_build_confidence: 0.0,
             max_parse_error_ratio: 1.0,
