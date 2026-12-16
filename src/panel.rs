@@ -143,7 +143,7 @@ impl CompactRecord {
 pub struct PanelIndex {
     /// Chromosome name (panel naming) -> its records, sorted by position.
     records: HashMap<String, Vec<CompactRecord>>,
-    /// The canonical name of each chromosome -> the panel's.
+    /// The canonical name of each chromosome -> the panel's, the first one if it has several.
     names: HashMap<String, String>,
     record_count: usize,
 }
@@ -172,14 +172,12 @@ impl PanelIndex {
             }
             header
         };
-        for name in index.records.keys() {
+        // The chrM of UCSC's hg19 is another sequence than everybody's MT.
+        index.names.retain(|_, name| {
             let contig = header.contigs().get(name.as_str());
             let length = contig.and_then(|contig| contig.length());
-            // The chrM of UCSC's hg19 is another sequence than everybody's MT.
-            if length.map(|length| length as u64) != Some(UCSC_HG19_CHRM_LENGTH) {
-                index.names.insert(canonical_key(name).into_owned(), name.clone());
-            }
-        }
+            length.map(|length| length as u64) != Some(UCSC_HG19_CHRM_LENGTH)
+        });
         for records in index.records.values_mut() {
             // Stable: records at one position keep their file order.
             records.sort_by_key(|r| r.pos);
@@ -198,6 +196,8 @@ impl PanelIndex {
         match self.records.get_mut(site.chrom.as_str()) {
             Some(records) => records.push(compact),
             None => {
+                let name = self.names.entry(canonical_key(&site.chrom).into_owned());
+                name.or_insert_with(|| site.chrom.clone());
                 self.records.insert(site.chrom, vec![compact]);
             }
         }
