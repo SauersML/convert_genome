@@ -257,6 +257,7 @@ mod tests {
                     .build()
             })
             .collect();
+        let given = records.len();
         let changed = ChangedSites::new(genome("old.fa", OLD), absent_hom_ref, false, sex, None);
         let target = genome("new.fa", new);
         let mut adapter = LiftoverAdapter::new(Records(records.into_iter()), chain, target, false)
@@ -281,6 +282,10 @@ mod tests {
             ));
         }
         lifted.sort();
+        // Callers refuse a file that loses too many records, also when others are added.
+        let kept = lifted.iter().filter(|(_, text)| !text.ends_with("new"));
+        let dropped = summary.liftover_incompatible + summary.liftover_straddled;
+        assert_eq!(kept.count() + dropped, given);
         let texts = lifted.into_iter().map(|(at, text)| format!("{at} {text}"));
         texts.collect::<Vec<_>>().join("; ")
     }

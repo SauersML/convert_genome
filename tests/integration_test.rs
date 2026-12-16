@@ -1008,7 +1008,8 @@ fn standardizing_a_swapped_ref_swaps_the_genotype_and_keeps_the_filter() -> Resu
         "1\t100\t.\tG\tA\t.\tLowQual\t.\tGT\t0/0\n\
 1\t200\t.\tG\tA\t.\tPASS\t.\tGT\t1/1\n\
 1\t300\t.\tG\tC,A\t.\tPASS\t.\tGT\t1/2\n\
-1\t400\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n",
+1\t400\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n\
+1\t500\t.\tG\t.\t.\tPASS\t.\tGT\t0/0\n",
     )?;
     let out = temp.child("out.vcf");
     let mut config = base_config(input, reference, out.path().to_path_buf());
@@ -1028,11 +1029,12 @@ fn standardizing_a_swapped_ref_swaps_the_genotype_and_keeps_the_filter() -> Resu
     assert_eq!(called(200), "AA");
     assert_eq!(called(300), "AC");
     assert_eq!(called(400), "AG");
-    let filters: Vec<String> = vcf_rows(out.path())?
-        .into_iter()
-        .map(|row| row[6].clone())
-        .collect();
-    assert_eq!(filters, ["LowQual", "PASS", "PASS", "PASS"]);
+    let rows = vcf_rows(out.path())?;
+    let filters: Vec<&str> = rows.iter().map(|row| row[6].as_str()).collect();
+    assert_eq!(filters, ["LowQual", "PASS", "PASS", "PASS", "PASS"]);
+    // Without the reference's base among the alleles, REF stays wrong for the caller to see: it
+    // is the only sign of a file in another build.
+    assert_eq!((&*rows[4][3], &*rows[4][4], &*rows[4][9]), ("G", ".", "0/0"));
     Ok(())
 }
 
