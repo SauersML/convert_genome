@@ -372,9 +372,10 @@ impl DtcSource {
             };
 
         // Build RecordBuf with IDs
-        let ids = record.id.as_ref().map(|id| {
-            [id.clone()]
-                .into_iter()
+        let ids = record.id.as_deref().map(|ids| {
+            ids.split(';')
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
                 .collect::<noodles::vcf::variant::record_buf::Ids>()
         });
 
