@@ -1,10 +1,6 @@
 use crate::cli::Sex;
-use crate::reference::ParBoundaries;
-use std::{
-    fs,
-    io::{self},
-    path::PathBuf,
-};
+use crate::reference::{ParBoundaries, RCRS_LENGTH, canonical_key};
+use std::{fs, io, path::PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
@@ -38,11 +34,15 @@ use time::{OffsetDateTime, macros::format_description};
 
 use crate::{
     ConversionSummary,
-    dtc::{self, Allele as DtcAllele, parse_genotype},
+    dtc::{self, Allele as DtcAllele, ReadError},
     external_sort::{RecordExternalSorter, RecordOrder, SortFormat},
-    liftover::{ChainRegistry, LiftoverAdapter},
+    inference::{BuildDetectionResult, SexInference},
+    input::{VariantFile, VariantFileSource, VariantSource},
+    liftover::{ChainMap, ChainRegistry, LiftoverAdapter},
     plink::PlinkWriter,
     reference::{ReferenceError, ReferenceGenome},
+    report::BuildDetection,
+    source_ref::{InferredStrand, StrandInferenceError, canonical_build, load_source_reference},
     vcf_utils::remap_sample_genotypes,
 };
 use std::sync::Arc;
@@ -118,10 +118,6 @@ pub struct ConversionConfig {
     pub max_parse_error_ratio: f64,
 }
 
-// ConversionSummary moved to crate root
-
-// DtcAllele moved to dtc.rs
-
 /// Errors raised while converting an individual record.
 #[derive(Debug, Error)]
 pub enum RecordConversionError {
@@ -187,24 +183,6 @@ pub fn prescan_dtc_records(
     let reader = crate::smart_reader::open_input(input)
         .with_context(|| format!("failed to open input for inference: {}", input.display()))?;
 
-    // Collect records (using same max_records limit for safety)
-    let max_records = crate::input::get_max_records_limit();
-    let mut records = Vec::new();
-    let mut records_read = 0;
-
-    let mut collect = |res: Option<dtc::Record>| -> bool {
-        if let Some(limit) = max_records
-            && records_read >= limit
-        {
-            return false;
-        }
-        if let Some(rec) = res {
-            records.push(rec);
-            records_read += 1;
-        }
-        true
-    };
-
     if matches!(format, crate::input::InputFormat::GenomeStudio) {
         let gs_reader = crate::genomestudio::Reader::new(reader)
             .map_err(|e| anyhow!("failed to read GenomeStudio Final Report: {e}"))?;
@@ -220,75 +198,278 @@ pub fn prescan_dtc_records(
                  Split the report per-sample to convert the others.",
             );
         }
-        for res in gs_reader {
-            if !collect(res.ok()) {
-                break;
-            }
-        }
+        collect_records(gs_reader)
     } else {
-        let dtc_reader = dtc::Reader::new(reader);
-        for res in dtc_reader {
-            if !collect(res.ok()) {
-                break;
+        collect_records(dtc::Reader::new(reader))
+    }
+}
+
+fn collect_records<E: ReadError>(
+    results: impl Iterator<Item = Result<dtc::Record, E>>,
+) -> Result<Vec<dtc::Record>> {
+    let limit = crate::input::get_max_records_limit().unwrap_or(usize::MAX);
+    let mut records = Vec::new();
+    for result in results {
+        if records.len() >= limit {
+            break;
+        }
+        match result {
+            Ok(record) => records.push(record),
+            Err(e) if e.is_read_failure() => {
+                return Err(anyhow::Error::new(e).context("the input could not be read to its end"));
             }
+            // The conversion pass warns about malformed lines and counts them.
+            Err(e) => tracing::debug!(error = %e, "malformed input line"),
         }
     }
-
     Ok(records)
 }
 
-/// Build a [`DtcSource`] for a DTC-like input (plain DTC text or a GenomeStudio
-/// Final Report), applying the liftover-aware reference/PAR handling shared by
-/// both. Selects the GenomeStudio line parser when `format` is
-/// [`crate::input::InputFormat::GenomeStudio`], otherwise the plain DTC parser.
+/// Build a [`crate::input::DtcSource`] for a DTC-like input (plain DTC text or a
+/// GenomeStudio Final Report), selecting the line parser by `config.input_format`.
+///
+/// `lifted_from` is the source build when the records will be lifted. The target
+/// reference and pseudoautosomal boundaries do not apply to source coordinates, so
+/// the source then emits a placeholder `N` REF and uses its own build's boundaries.
 fn build_dtc_like_source(
-    format: crate::input::InputFormat,
     config: &ConversionConfig,
-    reference: &Option<ReferenceGenome>,
-    liftover_active: bool,
-    inferred_strand: Option<crate::source_ref::InferredStrand>,
-) -> Result<Box<dyn crate::input::VariantSource>> {
+    reference: Option<&ReferenceGenome>,
+    lifted_from: Option<&str>,
+    inferred_strand: Option<InferredStrand>,
+) -> Result<Box<dyn VariantSource>> {
     let reader = crate::smart_reader::open_input(&config.input)
         .with_context(|| format!("failed to open input {}", config.input.display()))?;
 
-    // If liftover is active, we do NOT provide the reference to DtcSource
-    // (this prevents validation against the wrong genome; records emit an 'N'
-    // ref), and we skip PAR-boundary ploidy checks because config.par_boundaries
-    // are in target coordinates while the source operates in source coordinates.
-    let dtc_reference = if liftover_active {
-        None
-    } else {
-        reference.clone()
-    };
     let mut source_config = config.clone();
-    if liftover_active {
-        source_config.par_boundaries = None;
+    let mut dtc_reference = reference.cloned();
+    if let Some(source_build) = lifted_from {
+        dtc_reference = None;
+        if config.par_boundaries.is_some() {
+            source_config.par_boundaries = ParBoundaries::new(source_build);
+        }
     }
 
-    let source = if matches!(format, crate::input::InputFormat::GenomeStudio) {
+    let source = if matches!(
+        config.input_format,
+        crate::input::InputFormat::GenomeStudio
+    ) {
         let gs_reader = crate::genomestudio::Reader::new(reader)
             .map_err(|e| anyhow!("failed to read GenomeStudio Final Report: {e}"))?;
         crate::input::DtcSource::new(gs_reader, dtc_reference, source_config, inferred_strand)
-            .with_context(|| "failed to initialize GenomeStudio source")?
     } else {
         let dtc_reader = dtc::Reader::new(reader);
         crate::input::DtcSource::new(dtc_reader, dtc_reference, source_config, inferred_strand)
-            .with_context(|| "failed to initialize DTC source")?
-    };
+    }
+    .with_context(|| format!("failed to read input {}", config.input.display()))?;
     Ok(Box::new(source))
 }
 
-fn builds_match(detected_build: &str, target_build: &str) -> bool {
-    let detected_normalized = detected_build.to_lowercase();
-    let target_normalized = target_build.to_lowercase();
-
-    (detected_normalized.contains("37") || detected_normalized.contains("hg19"))
-        && (target_normalized.contains("37") || target_normalized.contains("hg19"))
-        || (detected_normalized.contains("38") || detected_normalized.contains("hg38"))
-            && (target_normalized.contains("38") || target_normalized.contains("hg38"))
+fn builds_match(source: &str, target: &str) -> bool {
+    match (canonical_build(source), canonical_build(target)) {
+        (Some(source), Some(target)) => source == target,
+        _ => source.eq_ignore_ascii_case(target),
+    }
 }
 
-/// Convert the provided direct-to-consumer genotype file into VCF or BCF.
+/// What the input says about itself, settled before any record is converted.
+struct InputFacts {
+    build_detection: Option<BuildDetection>,
+    /// Chain to the target build; `None` when the input is already in it.
+    liftover_chain: Option<Arc<ChainMap>>,
+    /// The target reference.
+    reference: Option<ReferenceGenome>,
+    strand: Option<InferredStrand>,
+    sex_inferred: bool,
+    sex_evidence: Option<SexInference>,
+}
+
+/// Settle the input's build, strand and sex, and open the target reference.
+///
+/// Fills in `config.sex`, the reference paths, and `config.standardize`, which liftover needs.
+fn inspect_input(config: &mut ConversionConfig) -> Result<InputFacts> {
+    let is_dtc = config.input_format.is_dtc_like();
+    let records = if is_dtc {
+        prescan_dtc_records(&config.input, config.input_format)?
+    } else {
+        Vec::new()
+    };
+
+    let build_detection = settle_build(config, || {
+        if !is_dtc {
+            crate::inference::detect_build_from_variant_file(&config.input, config.input_format)
+        } else if records.is_empty() {
+            Ok(None)
+        } else {
+            crate::inference::detect_build_from_dtc(&records).map(Some)
+        }
+    })?;
+    let source_build = build_detection
+        .as_ref()
+        .map_or(&config.assembly, |d| &d.detected_build)
+        .clone();
+    let liftover_chain = load_liftover_chain(&source_build, &config.assembly)?;
+    if liftover_chain.is_some() {
+        config.standardize = true;
+    }
+
+    let needs_reference = is_dtc || config.standardize || config.panel.is_some();
+    let reference = if needs_reference || config.reference_fasta.is_some() {
+        Some(open_target_reference(config)?)
+    } else {
+        None
+    };
+
+    let strand = if matches!(config.input_format, crate::input::InputFormat::GenomeStudio) {
+        // The `Allele1/2 - Plus` columns the reader requires are on the genome's plus
+        // strand marker by marker, which no file-wide inference can improve on.
+        Some(InferredStrand::Forward)
+    } else if records.is_empty() {
+        None
+    } else {
+        let source_reference = match &reference {
+            Some(reference) if liftover_chain.is_none() => reference.clone(),
+            _ => load_source_reference(&source_build)
+                .context("failed to load source reference for strand inference")?,
+        };
+        Some(settle_strand(
+            &records,
+            &source_reference,
+            liftover_chain.is_some(),
+        )?)
+    };
+
+    let sex_inferred = config.sex.is_none();
+    let mut sex_evidence = None;
+    if sex_inferred {
+        tracing::info!("Sex not specified, inferring from input data (assuming {source_build})...");
+        let inferred = if is_dtc {
+            crate::inference::infer_sex_detail_from_records(&records, &source_build)
+        } else {
+            crate::inference::infer_sex_detail_from_variant_file(
+                &config.input,
+                config.input_format,
+                &source_build,
+            )
+        };
+        match inferred {
+            Ok(evidence) => sex_evidence = Some(evidence),
+            Err(e) => tracing::warn!("Sex inference failed: {}. Defaulting to Unknown.", e),
+        }
+        config.sex = Some(sex_evidence.as_ref().map_or(Sex::Unknown, |e| e.sex));
+    }
+
+    Ok(InputFacts {
+        build_detection,
+        liftover_chain,
+        reference,
+        strand,
+        sex_inferred,
+        sex_evidence,
+    })
+}
+
+/// The caller's declared build, or else the detected one. `None` when nothing in the input can
+/// tell, in which case the input is taken to be in the target build.
+fn settle_build(
+    config: &ConversionConfig,
+    detect: impl FnOnce() -> Result<Option<BuildDetectionResult>>,
+) -> Result<Option<BuildDetection>> {
+    if let Some(declared) = &config.input_build {
+        tracing::info!("Build declared by caller: {declared}; skipping detection.");
+        return Ok(Some(BuildDetection {
+            detected_build: declared.clone(),
+            hg19_match_rate: f64::NAN,
+            hg38_match_rate: f64::NAN,
+            build_confidence: None,
+        }));
+    }
+
+    tracing::info!("Detecting genome build using check_build (position-only)...");
+    let detection = detect().map_err(|e| {
+        anyhow!(
+            "Build detection failed: {}. Refusing to assume input matches target ({})",
+            e,
+            config.assembly
+        )
+    })?;
+    if detection.is_none() {
+        tracing::warn!("No records available for build detection; skipping build inference");
+    }
+    Ok(detection.map(|detection| {
+        tracing::info!("Detected input build: {}", detection.detected_build);
+        BuildDetection {
+            build_confidence: detection.build_confidence(),
+            detected_build: detection.detected_build,
+            hg19_match_rate: detection.hg19_match_rate,
+            hg38_match_rate: detection.hg38_match_rate,
+        }
+    }))
+}
+
+/// The chain from `source` to `target`, or `None` when they are the same build.
+///
+/// Failing to get one is an error: the output would otherwise hold source coordinates under the
+/// target's name.
+fn load_liftover_chain(source: &str, target: &str) -> Result<Option<Arc<ChainMap>>> {
+    if builds_match(source, target) {
+        tracing::info!("Input build {source} matches the target assembly. No liftover needed.");
+        return Ok(None);
+    }
+    tracing::info!("Input build {source} differs from target {target}. Initiating liftover.");
+    let chain = ChainRegistry::new()?
+        .get_chain(source, target)
+        .with_context(|| {
+            format!(
+                "cannot lift the input from {source} to {target}; pass --input-build {target} if it is already in {target}"
+            )
+        })?;
+    Ok(Some(Arc::new(chain)))
+}
+
+/// Open the caller's reference, or the standard one for the target build when none was given.
+fn open_target_reference(config: &mut ConversionConfig) -> Result<ReferenceGenome> {
+    if let Some(fasta) = &config.reference_fasta {
+        return ReferenceGenome::open(fasta, config.reference_fai.clone())
+            .with_context(|| format!("failed to open reference genome {}", fasta.display()));
+    }
+    let reference = load_source_reference(&config.assembly).with_context(|| {
+        format!(
+            "this conversion needs a reference FASTA and the standard one for '{}' could not be loaded; pass --reference",
+            config.assembly
+        )
+    })?;
+    config.reference_fasta = Some(reference.path().to_path_buf());
+    config.reference_origin = Some(format!("auto({})", config.assembly));
+    Ok(reference)
+}
+
+/// Infer which strand the whole file is on, failing when it is on both.
+///
+/// A file too small to tell is taken as forward, unless it is also to be lifted.
+fn settle_strand(
+    records: &[dtc::Record],
+    source_reference: &ReferenceGenome,
+    lifting: bool,
+) -> Result<InferredStrand> {
+    match crate::source_ref::infer_strand_lock(records, source_reference) {
+        Err(e @ StrandInferenceError::TooFewSnps { .. }) if !lifting => {
+            tracing::warn!(error = %e, "strand inference failed; defaulting to Forward");
+            Ok(InferredStrand::Forward)
+        }
+        inferred => inferred.context("strand inference failed"),
+    }
+}
+
+/// Whether the input's mitochondrial positions are on the revised Cambridge sequence whatever it
+/// calls the contig: always for arrays (no header), by contig length for a VCF.
+fn mitochondrion_is_rcrs(input_header: Option<&vcf::Header>) -> bool {
+    input_header.is_none_or(|header| {
+        header.contigs().iter().any(|(name, contig)| {
+            canonical_key(name) == "MT" && contig.length().map(|n| n as u64) == Some(RCRS_LENGTH)
+        })
+    })
+}
+
 /// Convert the provided input file into VCF, BCF, or PLINK.
 pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
     tracing::info!(
@@ -314,426 +495,14 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         tracing::info!(detected = ?config.input_format, "resolved Auto input format");
     }
 
-    // Determine if reference is required based on input format and options
-    let mut requires_reference =
-        config.input_format.is_dtc_like() || config.standardize || config.panel.is_some();
-
-    // Track inference results for the report
-    let mut sex_inferred = false;
-    let mut sex_confidence: Option<f64> = None;
-    let mut sex_y_genome_density: Option<f64> = None;
-    let mut sex_x_autosome_het_ratio: Option<f64> = None;
-
-    // Auto-detect build and sex if not provided (DTC format only)
-    let mut liftover_chain: Option<Arc<crate::liftover::ChainMap>> = None;
-    #[allow(unused_assignments)]
-    let mut inferred_build_opt: Option<String> = None;
-    let mut inferred_strand: Option<crate::source_ref::InferredStrand> = None;
-
-    let source_reference_for_liftover: Option<ReferenceGenome> = None;
-    // We will initialize 'reference' strictly as the TARGET reference after build detection.
-    let mut reference: Option<ReferenceGenome> = None;
-
-    // build_detection variable is used in report_builder
-    let mut build_detection: Option<crate::report::BuildDetection> = None;
-
-    fn set_auto_reference_metadata(config: &mut ConversionConfig, reference: &ReferenceGenome) {
-        config.reference_fasta = Some(reference.path().to_path_buf());
-        config.reference_origin = Some(format!("auto({})", config.assembly));
-    }
-
-    if config.input_format.is_dtc_like() {
-        // Pre-scan the genotype file for inference (done once, used for both)
-        let prescan_records = prescan_dtc_records(&config.input, config.input_format)?;
-
-        if prescan_records.is_empty() {
-            tracing::warn!("No records available for build detection; skipping build inference");
-        } else if let Some(declared) = config.input_build.clone() {
-            // Caller asserted the source build; skip position-based detection.
-            tracing::info!(
-                "Build declared by caller: {}; skipping detection.",
-                declared
-            );
-            inferred_build_opt = Some(declared.clone());
-            build_detection = Some(crate::report::BuildDetection {
-                detected_build: declared.clone(),
-                hg19_match_rate: f64::NAN,
-                hg38_match_rate: f64::NAN,
-                // Caller-declared build: no detection was run, so no confidence.
-                build_confidence: None,
-            });
-
-            if !builds_match(&declared, &config.assembly) {
-                tracing::info!(
-                    "Declared build {} differs from target {}. Initiating liftover.",
-                    declared,
-                    config.assembly
-                );
-                match ChainRegistry::new() {
-                    Ok(registry) => match registry.get_chain(&declared, &config.assembly) {
-                        Ok(chain) => {
-                            liftover_chain = Some(Arc::new(chain));
-                            config.standardize = true;
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to load chain file: {}", e);
-                        }
-                    },
-                    Err(e) => {
-                        tracing::error!("Failed to initialize ChainRegistry: {}", e);
-                    }
-                }
-            } else {
-                tracing::info!("Declared build matches target assembly. No liftover needed.");
-            }
-        } else {
-            // Build Detection using check_build library (position-only, not allele-based)
-            // This avoids false liftover triggers on homozygous-alt sites
-            tracing::info!("Detecting genome build using check_build (position-only)...");
-
-            // This uses check_build's internal caching and does NOT require us to provide a reference
-            match crate::inference::detect_build_from_dtc(&prescan_records) {
-                Ok(detection) => {
-                    tracing::info!("Detected input build: {}", detection.detected_build);
-                    inferred_build_opt = Some(detection.detected_build.clone());
-                    build_detection = Some(crate::report::BuildDetection {
-                        detected_build: detection.detected_build.clone(),
-                        hg19_match_rate: detection.hg19_match_rate,
-                        hg38_match_rate: detection.hg38_match_rate,
-                        build_confidence: detection.build_confidence(),
-                    });
-
-                    if !builds_match(&detection.detected_build, &config.assembly) {
-                        println!(
-                            "DEBUG: Detected build {} != target {}. Initiating liftover...",
-                            detection.detected_build, config.assembly
-                        );
-                        tracing::info!(
-                            "Detected build {} differs from target {}. Initiating liftover.",
-                            detection.detected_build,
-                            config.assembly
-                        );
-
-                        // Setup Liftover
-                        match ChainRegistry::new() {
-                            Ok(registry) => {
-                                match registry
-                                    .get_chain(&detection.detected_build, &config.assembly)
-                                {
-                                    Ok(chain) => {
-                                        println!("DEBUG: Chain loaded successfully.");
-                                        let liftover_chain_local = Some(Arc::new(chain));
-                                        liftover_chain = liftover_chain_local;
-                                        // Force standardization for liftover workflow
-                                        config.standardize = true;
-                                    }
-                                    Err(e) => {
-                                        println!("DEBUG: Failed to load chain: {}", e);
-                                        tracing::error!("Failed to load chain file: {}", e);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                println!("DEBUG: ChainRegistry init failed: {}", e);
-                                tracing::error!("Failed to initialize ChainRegistry: {}", e);
-                            }
-                        }
-                    } else {
-                        tracing::info!("Build matches target assembly. No liftover needed.");
-                    }
-                }
-                Err(e) => {
-                    return Err(anyhow!(
-                        "Build detection failed: {}. Refusing to assume input matches target ({})",
-                        e,
-                        config.assembly
-                    ));
-                }
-            }
-        }
-
-        // Strand handling.
-        //
-        // Illumina GenomeStudio Final Reports give us the genotype on the
-        // genome's `+` strand directly (the `Allele1/2 - Plus` columns the
-        // reader requires). That is authoritative and per-marker correct, so we
-        // skip the file-wide strand heuristic entirely — it would be both
-        // redundant (an extra reference download + scan) and *less* accurate
-        // than the source-of-truth the array vendor already provides.
-        if matches!(config.input_format, crate::input::InputFormat::GenomeStudio) {
-            tracing::info!(
-                "GenomeStudio report: using authoritative Plus-strand alleles; skipping strand inference"
-            );
-            inferred_strand = Some(crate::source_ref::InferredStrand::Forward);
-        } else if let Some(ref detected_build) = inferred_build_opt {
-            // Strand Inference (fail-closed)
-            // Use the detected source build and source reference to infer file-wide orientation.
-            tracing::info!(build = %detected_build, "Inferring strand orientation for DTC input");
-            let source_ref = crate::source_ref::load_source_reference(detected_build)
-                .with_context(|| "failed to load source reference for strand inference")?;
-
-            match crate::source_ref::infer_strand_lock(&prescan_records, &source_ref) {
-                Ok(strand) => {
-                    inferred_strand = Some(strand);
-                    // Do NOT populate source_reference_for_liftover.
-                    // Doing so causes LiftoverAdapter to pre-fill REF with the source base.
-                    // This switches LiftoverAdapter from "Permissive N-ref" mode to "Strict" mode.
-                    // Strict mode rejects records where the source ref doesn't match the target ref
-                    // (which happens frequently e.g. hg19 A -> hg38 G).
-                    // We want permissive lifting for DTC files.
-                    // source_reference_for_liftover = Some(source_ref);
-                }
-                Err(e) => {
-                    // If liftover is required, strand uncertainty is a hard error.
-                    // If liftover is not required, allow conversion to proceed (it may emit
-                    // fewer or less-harmonized variants) but do not block empty/sparse inputs.
-                    if liftover_chain.is_some() {
-                        return Err(e).with_context(|| "strand inference failed");
-                    }
-                    tracing::warn!(error = %e, "strand inference failed; defaulting to Forward");
-                    inferred_strand = Some(crate::source_ref::InferredStrand::Forward);
-                }
-            }
-        }
-
-        // Initialize 'reference' for input validation/standardization
-        // Initialize 'reference' (Target Reference) for output/validation/standardization
-        if reference.is_none() {
-            // 1. Try user-provided FASTA
-            if let Some(ref fasta_path) = config.reference_fasta {
-                reference = Some(
-                    ReferenceGenome::open(fasta_path, config.reference_fai.clone())
-                        .with_context(|| "failed to open reference genome")?,
-                );
-            } else {
-                // 2. If no user FASTA, but we need one (e.g. for liftover target validation),
-                // try to load standard reference for the TARGET assembly.
-                // This mirrors how we load source reference, but for the target.
-                match crate::source_ref::load_source_reference(&config.assembly) {
-                    Ok(r) => {
-                        set_auto_reference_metadata(&mut config, &r);
-                        reference = Some(r);
-                    }
-                    Err(e) => {
-                        // Only soft-fail here; hard failure happens below if it was strictly required.
-                        tracing::debug!(
-                            "Could not auto-load target reference for {}: {}",
-                            config.assembly,
-                            e
-                        );
-                    }
-                }
-            }
-        }
-
-        // Validate we have a reference if required (and not doing liftover, where we just loaded it)
-        if reference.is_none() && requires_reference && liftover_chain.is_none() {
-            return Err(anyhow!(
-                "Reference FASTA (Target) is required for {} input or when using --standardize/--panel.
-                Could not load standard reference for target assembly '{}'. Please provide --reference.",
-                match config.input_format {
-                    crate::input::InputFormat::Dtc => "DTC",
-                    crate::input::InputFormat::GenomeStudio => "GenomeStudio",
-                    _ => "this",
-                },
-                config.assembly
-            ));
-        }
-
-        // Infer sex if not provided
-        if config.sex.is_none() {
-            let build_for_sex = inferred_build_opt.as_ref().unwrap_or(&config.assembly);
-            tracing::info!(
-                "Sex not specified, inferring from input data (assuming {})...",
-                build_for_sex
-            );
-            match crate::inference::infer_sex_detail_from_records(&prescan_records, build_for_sex) {
-                Ok(detail) => {
-                    tracing::info!("Inferred sex: {:?}", detail.sex);
-                    config.sex = Some(detail.sex);
-                    sex_inferred = true;
-                    sex_confidence = detail.composite_sex_index;
-                    sex_y_genome_density = detail.y_genome_density;
-                    sex_x_autosome_het_ratio = detail.x_autosome_het_ratio;
-                }
-                Err(e) => {
-                    tracing::warn!("Sex inference failed: {}. Defaulting to Unknown.", e);
-                    config.sex = Some(Sex::Unknown);
-                    sex_inferred = true;
-                }
-            }
-        }
-    }
-
-    if matches!(
-        config.input_format,
-        crate::input::InputFormat::Vcf | crate::input::InputFormat::Bcf
-    ) {
-        if let Some(declared) = config.input_build.clone() {
-            // Caller asserted the source build; skip position-based detection.
-            tracing::info!(
-                "Build declared by caller: {}; skipping detection.",
-                declared
-            );
-            build_detection = Some(crate::report::BuildDetection {
-                detected_build: declared.clone(),
-                hg19_match_rate: f64::NAN,
-                hg38_match_rate: f64::NAN,
-                // Caller-declared build: no detection was run, so no confidence.
-                build_confidence: None,
-            });
-
-            if !builds_match(&declared, &config.assembly) {
-                tracing::info!(
-                    "Declared build {} differs from target {}. Initiating liftover.",
-                    declared,
-                    config.assembly
-                );
-                match ChainRegistry::new() {
-                    Ok(registry) => match registry.get_chain(&declared, &config.assembly) {
-                        Ok(chain) => {
-                            liftover_chain = Some(Arc::new(chain));
-                            config.standardize = true;
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to load chain file: {}", e);
-                        }
-                    },
-                    Err(e) => {
-                        tracing::error!("Failed to initialize ChainRegistry: {}", e);
-                    }
-                }
-            } else {
-                tracing::info!("Declared build matches target assembly. No liftover needed.");
-            }
-        } else {
-            tracing::info!("Detecting genome build using check_build (position-only)...");
-            match crate::inference::detect_build_from_variant_file(
-                &config.input,
-                config.input_format,
-            ) {
-                Ok(Some(detection)) => {
-                    tracing::info!("Detected input build: {}", detection.detected_build);
-                    build_detection = Some(crate::report::BuildDetection {
-                        detected_build: detection.detected_build.clone(),
-                        hg19_match_rate: detection.hg19_match_rate,
-                        hg38_match_rate: detection.hg38_match_rate,
-                        build_confidence: detection.build_confidence(),
-                    });
-
-                    if !builds_match(&detection.detected_build, &config.assembly) {
-                        tracing::info!(
-                            "Detected build {} differs from target {}. Initiating liftover.",
-                            detection.detected_build,
-                            config.assembly
-                        );
-
-                        match ChainRegistry::new() {
-                            Ok(registry) => {
-                                match registry
-                                    .get_chain(&detection.detected_build, &config.assembly)
-                                {
-                                    Ok(chain) => {
-                                        let liftover_chain_local = Some(Arc::new(chain));
-                                        liftover_chain = liftover_chain_local;
-                                        // Force standardization for liftover workflow
-                                        config.standardize = true;
-                                    }
-                                    Err(e) => {
-                                        tracing::error!("Failed to load chain file: {}", e);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!("Failed to initialize ChainRegistry: {}", e);
-                            }
-                        }
-                    } else {
-                        tracing::info!("Build matches target assembly. No liftover needed.");
-                    }
-                }
-                Ok(None) => {
-                    tracing::warn!(
-                        "No records available for build detection; skipping build inference"
-                    );
-                }
-                Err(e) => {
-                    return Err(anyhow!(
-                        "Build detection failed: {}. Refusing to assume input matches target ({})",
-                        e,
-                        config.assembly
-                    ));
-                }
-            }
-        }
-
-        if config.sex.is_none() {
-            let build_for_sex = build_detection
-                .as_ref()
-                .map(|d| d.detected_build.as_str())
-                .unwrap_or(&config.assembly);
-            tracing::info!(
-                "Sex not specified, inferring from variant input (assuming {})...",
-                build_for_sex
-            );
-            match crate::inference::infer_sex_detail_from_variant_file(
-                &config.input,
-                config.input_format,
-                build_for_sex,
-            ) {
-                Ok(detail) => {
-                    tracing::info!("Inferred sex: {:?}", detail.sex);
-                    config.sex = Some(detail.sex);
-                    sex_inferred = true;
-                    sex_confidence = detail.composite_sex_index;
-                    sex_y_genome_density = detail.y_genome_density;
-                    sex_x_autosome_het_ratio = detail.x_autosome_het_ratio;
-                }
-                Err(e) => {
-                    tracing::warn!("Sex inference failed: {}. Defaulting to Unknown.", e);
-                    config.sex = Some(Sex::Unknown);
-                    sex_inferred = true;
-                }
-            }
-        }
-    }
-
-    if liftover_chain.is_some() {
-        requires_reference = true;
-    }
-
-    if !config.input_format.is_dtc_like() {
-        if reference.is_none() && (config.reference_fasta.is_some() || requires_reference) {
-            if let Some(ref fasta_path) = config.reference_fasta {
-                reference = Some(
-                    ReferenceGenome::open(fasta_path, config.reference_fai.clone())
-                        .with_context(|| "failed to open reference genome")?,
-                );
-            } else if requires_reference {
-                match crate::source_ref::load_source_reference(&config.assembly) {
-                    Ok(r) => {
-                        set_auto_reference_metadata(&mut config, &r);
-                        reference = Some(r);
-                    }
-                    Err(e) => {
-                        tracing::debug!(
-                            "Could not auto-load target reference for {}: {}",
-                            config.assembly,
-                            e
-                        );
-                    }
-                }
-            }
-        }
-
-        if reference.is_none() && requires_reference {
-            return Err(anyhow!(
-                "Reference FASTA (Target) is required for this input or when using --standardize/--panel.
-                Could not load standard reference for target assembly '{}'. Please provide --reference.",
-                config.assembly
-            ));
-        }
-    }
+    let InputFacts {
+        build_detection,
+        liftover_chain,
+        reference,
+        strand,
+        sex_inferred,
+        sex_evidence,
+    } = inspect_input(&mut config)?;
 
     // Load panel if provided
     let padded_panel: Option<parking_lot::Mutex<crate::panel::PaddedPanel>> =
@@ -755,28 +524,11 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
             None
         };
 
-    let input_header = match config.input_format {
-        crate::input::InputFormat::Vcf => {
-            let reader = crate::smart_reader::open_input(&config.input)
-                .with_context(|| format!("failed to open input {}", config.input.display()))?;
-            let mut vcf_reader = vcf::io::Reader::new(reader);
-            Some(
-                vcf_reader
-                    .read_header()
-                    .with_context(|| "failed to read VCF header")?,
-            )
-        }
-        crate::input::InputFormat::Bcf => {
-            let reader = crate::smart_reader::open_input(&config.input)
-                .with_context(|| format!("failed to open input {}", config.input.display()))?;
-            let mut bcf_reader = bcf::io::Reader::from(reader);
-            Some(
-                bcf_reader
-                    .read_header()
-                    .with_context(|| "failed to read BCF header")?,
-            )
-        }
-        _ => None,
+    let input_header = if config.input_format.is_dtc_like() {
+        None
+    } else {
+        let file = VariantFile::open(&config.input, config.input_format)?;
+        Some(file.header().clone())
     };
 
     // Conversion writes one genome. Merging a cohort's samples into it would give a
@@ -808,108 +560,46 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
 
     let header = build_header(&config, reference.as_ref(), input_header.as_ref())?;
 
-    // Instantiate Source Iterator
-    let mut source: Box<dyn crate::input::VariantSource> = match config.input_format {
-        crate::input::InputFormat::Dtc | crate::input::InputFormat::GenomeStudio => {
-            build_dtc_like_source(
-                config.input_format,
-                &config,
-                &reference,
-                liftover_chain.is_some(),
-                inferred_strand,
-            )?
-        }
-        crate::input::InputFormat::Vcf => {
-            let reader = crate::smart_reader::open_input(&config.input)
-                .with_context(|| format!("failed to open input {}", config.input.display()))?;
-            let vcf_reader = vcf::io::Reader::new(reader);
-            let source = if let Some(ref ref_genome) = reference {
-                crate::input::VcfSource::new(vcf_reader, ref_genome)
-                    .with_context(|| "failed to initialize VCF source")?
-            } else {
-                crate::input::VcfSource::new_without_reference(vcf_reader)
-                    .with_context(|| "failed to initialize VCF source")?
-            };
-            Box::new(source)
-        }
-        crate::input::InputFormat::Bcf => {
-            let reader = crate::smart_reader::open_input(&config.input)
-                .with_context(|| format!("failed to open input {}", config.input.display()))?;
-            let bcf_reader = bcf::io::Reader::from(reader);
-            let source = if let Some(ref ref_genome) = reference {
-                crate::input::BcfSource::new(bcf_reader, ref_genome)
-                    .with_context(|| "failed to initialize BCF source")?
-            } else {
-                crate::input::BcfSource::new_without_reference(bcf_reader)
-                    .with_context(|| "failed to initialize BCF source")?
-            };
-            Box::new(source)
-        }
-        crate::input::InputFormat::Auto => {
-            // This should have been resolved by CLI, but if used as library, we might need to resolve it.
-            let format = crate::input::InputFormat::detect(&config.input);
-            match format {
-                crate::input::InputFormat::Dtc | crate::input::InputFormat::GenomeStudio => {
-                    build_dtc_like_source(
-                        format,
-                        &config,
-                        &reference,
-                        liftover_chain.is_some(),
-                        inferred_strand,
-                    )?
-                }
-                crate::input::InputFormat::Vcf => {
-                    let reader =
-                        crate::smart_reader::open_input(&config.input).with_context(|| {
-                            format!("failed to open input {}", config.input.display())
-                        })?;
-                    let vcf_reader = vcf::io::Reader::new(reader);
-                    let source = if let Some(ref ref_genome) = reference {
-                        crate::input::VcfSource::new(vcf_reader, ref_genome)
-                            .with_context(|| "failed to initialize VCF source")?
-                    } else {
-                        crate::input::VcfSource::new_without_reference(vcf_reader)
-                            .with_context(|| "failed to initialize VCF source")?
-                    };
-                    Box::new(source)
-                }
-                crate::input::InputFormat::Bcf => {
-                    let reader =
-                        crate::smart_reader::open_input(&config.input).with_context(|| {
-                            format!("failed to open input {}", config.input.display())
-                        })?;
-                    let bcf_reader = bcf::io::Reader::from(reader);
-                    let source = if let Some(ref ref_genome) = reference {
-                        crate::input::BcfSource::new(bcf_reader, ref_genome)
-                            .with_context(|| "failed to initialize BCF source")?
-                    } else {
-                        crate::input::BcfSource::new_without_reference(bcf_reader)
-                            .with_context(|| "failed to initialize BCF source")?
-                    };
-                    Box::new(source)
-                }
-                crate::input::InputFormat::Auto => {
-                    return Err(anyhow!("Auto format detection failed recursively"));
-                }
-            }
-        }
+    let mut source: Box<dyn VariantSource> = if config.input_format.is_dtc_like() {
+        let lifted_from = build_detection
+            .as_ref()
+            .filter(|_| liftover_chain.is_some())
+            .map(|d| d.detected_build.as_str());
+        build_dtc_like_source(&config, reference.as_ref(), lifted_from, strand)?
+    } else {
+        let file = VariantFile::open(&config.input, config.input_format)?;
+        let source = VariantFileSource::new(file, reference.as_ref())
+            .with_context(|| format!("failed to read input {}", config.input.display()))?;
+        Box::new(source)
     };
 
     let needs_sort = liftover_chain.is_some() || config.standardize || config.panel.is_some();
 
-    // Apply Liftover Adapter if active
     if let Some(chain) = liftover_chain {
         tracing::info!("Applying liftover adapter...");
+        let target_reference = reference
+            .clone()
+            .context("liftover needs the target reference")?;
         source = Box::new(LiftoverAdapter::new(
             source,
             chain,
-            reference.clone().unwrap(),
-            source_reference_for_liftover.clone(),
+            target_reference,
+            mitochondrion_is_rcrs(input_header.as_ref()),
         ));
     }
 
     let mut summary = crate::ConversionSummary::default();
+    let ctx = ProcessingContext {
+        reference: reference.as_ref(),
+        header: &header,
+        config: &config,
+        panel: padded_panel.as_ref(),
+        needs_sort,
+        input_qc,
+    };
 
+    // Each writer is finished explicitly: dropping one hides a write that failed in its buffer,
+    // and a truncated output would pass for a complete one.
     match config.output_format {
         OutputFormat::Vcf => {
             let output = fs::File::create(&config.output)
@@ -918,53 +608,32 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
             writer
                 .write_header(&header)
                 .with_context(|| "failed to write VCF header")?;
-            let ctx = ProcessingContext {
-                reference: reference.as_ref(),
-                header: &header,
-                config: &config,
-                panel: padded_panel.as_ref(),
-                needs_sort,
-                input_qc,
-            };
             process_records(source, &mut writer, &mut summary, ctx)?;
+            io::Write::flush(writer.get_mut()).context("failed to finish the VCF output")?;
         }
         OutputFormat::Bcf => {
-            let mut writer = bcf::io::writer::Builder::default()
-                .build_from_path(&config.output)
+            let output = fs::File::create(&config.output)
                 .with_context(|| format!("failed to create output {}", config.output.display()))?;
+            let mut writer = bcf::io::Writer::new(output);
             writer
                 .write_header(&header)
                 .with_context(|| "failed to write BCF header")?;
-            let ctx = ProcessingContext {
-                reference: reference.as_ref(),
-                header: &header,
-                config: &config,
-                panel: padded_panel.as_ref(),
-                needs_sort,
-                input_qc,
-            };
             process_records(source, &mut writer, &mut summary, ctx)?;
+            writer
+                .into_inner()
+                .finish()
+                .context("failed to finish the BCF output")?;
         }
         OutputFormat::Plink => {
             let mut writer =
                 PlinkWriter::new(&config.output).context("failed to create PLINK writer")?;
-
-            // Sex is normally filled by inference (which itself defaults to
-            // Unknown on failure); default here too rather than panicking, so a
-            // caller path that skipped inference still produces a valid FAM.
             writer
                 .write_fam(&config.sample_id, config.sex.unwrap_or(Sex::Unknown))
                 .context("failed to write FAM file")?;
-
-            let ctx = ProcessingContext {
-                reference: reference.as_ref(),
-                header: &header,
-                config: &config,
-                panel: padded_panel.as_ref(),
-                needs_sort,
-                input_qc,
-            };
             process_records(source, &mut writer, &mut summary, ctx)?;
+            writer
+                .finish()
+                .context("failed to finish the PLINK output")?;
         }
     }
 
@@ -1004,18 +673,12 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         }
     });
 
-    // Use build_detection if available from previous steps
-    // (Wait, I removed the usage locally in the previous `replace` attempt which was a mistake,
-    //  but wait, `build_detection` is passed to `RunReportBuilder` below. Why did it warn?)
-
-    // Ah, `let mut build_detection` was declared but not mutated in some paths?
-    // Or maybe I just need to remove `mut`.
-
-    // Capture the build-detection confidence before `build_detection` is moved
-    // into the report builder, so the clinical-safety gate below can inspect it.
-    // `None` means either no detection ran (caller asserted `--input-build`) or
-    // there was no informative signal to compute a confidence from.
-    let detected_confidence = build_detection.as_ref().and_then(|d| d.build_confidence);
+    // Taken before `build_detection` moves into the report. A detection that found nothing to go
+    // on has no confidence, which is not the same as a build the caller declared.
+    let build_confidence = build_detection
+        .as_ref()
+        .and_then(|d| d.build_confidence)
+        .unwrap_or(0.0);
 
     let panel_qc = padded_panel.as_ref().map(|p| p.lock().qc.clone());
     if let Some(qc) = &panel_qc {
@@ -1052,9 +715,9 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         sample_id: config.sample_id.clone(),
         sex: config.sex,
         sex_inferred,
-        sex_confidence,
-        sex_y_genome_density,
-        sex_x_autosome_het_ratio,
+        sex_confidence: sex_evidence.as_ref().and_then(|e| e.composite_sex_index),
+        sex_y_genome_density: sex_evidence.as_ref().and_then(|e| e.y_genome_density),
+        sex_x_autosome_het_ratio: sex_evidence.as_ref().and_then(|e| e.x_autosome_het_ratio),
         build_detection,
         panel_qc,
     };
@@ -1063,7 +726,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         tracing::warn!("Failed to write run report: {}", e);
     }
 
-    enforce_clinical_safety_gates(&config, &summary, detected_confidence)?;
+    enforce_clinical_safety_gates(&config, &summary, build_confidence)?;
 
     Ok(summary)
 }
@@ -1089,7 +752,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
 fn enforce_clinical_safety_gates(
     config: &ConversionConfig,
     summary: &ConversionSummary,
-    detected_confidence: Option<f64>,
+    build_confidence: f64,
 ) -> Result<()> {
     // Gate 1: parse-error ratio.
     let considered = summary.total_records + summary.parse_errors;
@@ -1109,19 +772,19 @@ fn enforce_clinical_safety_gates(
         }
     }
 
-    // Gate 2: build confidence. Only meaningful when position-based detection
-    // actually ran; a caller-asserted `--input-build` yields `None` here and
-    // deliberately bypasses this gate (the caller took responsibility).
+    // Gate 2: build confidence. A caller-asserted `--input-build` deliberately
+    // bypasses it (the caller took responsibility), and an input without records
+    // is left to gate 3, which says so.
     if config.input_build.is_none()
-        && let Some(confidence) = detected_confidence
-        && confidence < config.min_build_confidence
+        && summary.total_records > 0
+        && build_confidence < config.min_build_confidence
     {
         return Err(anyhow!(
             "could not confidently determine genome build (confidence {:.2} < {:.2}); the \
              coordinates match neither GRCh37 nor GRCh38 decisively. Refusing to silently \
              assume a build for clinical scoring. Re-run with an explicit --input-build, or \
              lower --min-build-confidence if you accept the risk.",
-            confidence,
+            build_confidence,
             config.min_build_confidence,
         ));
     }
@@ -1196,6 +859,16 @@ fn transform_record(
         record
     };
 
+    // An array source drops these itself, except when its records are lifted: only
+    // the target reference tells which of them are homozygous reference.
+    if ctx.config.input_format.is_dtc_like()
+        && !ctx.config.include_reference_sites
+        && final_record.alternate_bases().as_ref().is_empty()
+    {
+        summary.skipped_reference_sites += 1;
+        return None;
+    }
+
     if let Some(panel_cell) = ctx.panel {
         let mut panel = panel_cell.lock();
         final_record = crate::panel_apply::apply_panel(
@@ -1220,6 +893,9 @@ fn transform_record(
 /// gets a meaty slice while keeping peak memory modest.
 const TRANSFORM_BATCH_SIZE: usize = 16_384;
 
+/// A source reports malformed input in the summary, so an error from it means records are gone.
+const LOST_RECORDS: &str = "failed to read back the sorted input records";
+
 fn process_records<S, W>(
     mut source: S,
     writer: &mut W,
@@ -1227,7 +903,7 @@ fn process_records<S, W>(
     ctx: ProcessingContext,
 ) -> Result<()>
 where
-    S: crate::input::VariantSource,
+    S: VariantSource,
     W: VariantWriter,
 {
     let mut warned_unknown_chroms = std::collections::HashSet::new();
@@ -1277,11 +953,7 @@ where
             let mut exhausted = false;
             while batch.len() < TRANSFORM_BATCH_SIZE {
                 match source.next_variant(summary) {
-                    Some(Ok(record)) => batch.push(record),
-                    Some(Err(e)) => {
-                        summary.parse_errors += 1;
-                        tracing::warn!(error = %e, "failed to parse/convert input record");
-                    }
+                    Some(record) => batch.push(record.context(LOST_RECORDS)?),
                     None => {
                         exhausted = true;
                         break;
@@ -1325,29 +997,24 @@ where
             }
         }
     } else {
-        while let Some(result) = source.next_variant(summary) {
-            match result {
-                Ok(record) => {
-                    let Some(final_record) =
-                        transform_record(record, &ctx, summary, &mut warned_unknown_chroms)
-                    else {
-                        continue;
-                    };
+        while let Some(record) = source.next_variant(summary) {
+            let Some(final_record) = transform_record(
+                record.context(LOST_RECORDS)?,
+                &ctx,
+                summary,
+                &mut warned_unknown_chroms,
+            ) else {
+                continue;
+            };
 
-                    if let Some(sorter) = sorter.as_mut() {
-                        sorter
-                            .push(final_record)
-                            .context("failed to spill sorted records")?;
-                    } else {
-                        writer
-                            .write_variant(ctx.header, &final_record)
-                            .context("failed to write variant record")?;
-                    }
-                }
-                Err(e) => {
-                    summary.parse_errors += 1;
-                    tracing::warn!(error = %e, "failed to parse/convert input record");
-                }
+            if let Some(sorter) = sorter.as_mut() {
+                sorter
+                    .push(final_record)
+                    .context("failed to spill sorted records")?;
+            } else {
+                writer
+                    .write_variant(ctx.header, &final_record)
+                    .context("failed to write variant record")?;
             }
         }
     }
@@ -1507,8 +1174,6 @@ fn genotype_to_string(
     }
     out
 }
-
-// parse_genotype moved to dtc.rs
 
 pub fn format_genotype(
     alleles: &[DtcAllele],
@@ -1686,6 +1351,22 @@ pub fn standardize_record(
             .map(|s| s.to_string())
             .collect();
 
+        // An indel's ALT holds the bases next to REF, so it means nothing after REF is replaced.
+        if alt_bases
+            .iter()
+            .any(|a| a.len() > 1 && !a.starts_with('<'))
+        {
+            tracing::warn!(
+                "Indel REF mismatch at {}:{}: input REF={} but reference={}. Skipping.",
+                canonical_name,
+                pos,
+                input_ref,
+                ref_base_str
+            );
+            summary.reference_failures += 1;
+            return Ok(None);
+        }
+
         // Check if reference base is in ALTs
         if let Some(flip_idx) = alt_bases.iter().position(|a| a == &ref_base_str) {
             // Swap: new REF = ref_base, new ALTs = [old_ref] + (old_alts - ref_base)
@@ -1723,25 +1404,23 @@ pub fn standardize_record(
             (input_ref.clone(), alt_bases, None)
         }
     } else {
-        // REF matches or is multi-base (indel)
-        // Validation: For Indels, check at least the first base matches reference
-        // (VCF spec requires POS to be the position of the first base of REF)
-        if input_ref.len() > 1 {
-            let first_char = input_ref.chars().next().unwrap();
-            let ref_first_char = ref_base_str.chars().next().unwrap(); // ref_base is usually single char from .base() call
-
-            // Wait, reference.base() returns a single char at `pos`.
-            // If input_ref="TGT", first base 'T' must match ref_base 'T'.
-            if first_char != ref_first_char {
-                tracing::warn!(
-                    "Indel REF mismatch at {}:{}: user REF={} but reference base={}. Skipping.",
-                    canonical_name,
-                    pos,
-                    input_ref,
-                    ref_first_char
-                );
-                return Ok(None);
-            }
+        // REF matches or is multi-base (indel), which has to match over its whole length.
+        let matches_reference = input_ref == ref_base_str
+            || input_ref.chars().zip(pos..).all(|(base, at)| {
+                base == 'N'
+                    || reference
+                        .base(&canonical_name, at)
+                        .is_ok_and(|b| b == base)
+            });
+        if !matches_reference {
+            tracing::warn!(
+                "Indel REF mismatch at {}:{}: input REF={} is not the reference sequence. Skipping.",
+                canonical_name,
+                pos,
+                input_ref
+            );
+            summary.reference_failures += 1;
+            return Ok(None);
         }
 
         let alt_bases: Vec<String> = record
@@ -1804,9 +1483,9 @@ pub fn standardize_record(
         .set_ids(ids)
         .set_reference_bases(final_ref)
         .set_alternate_bases(AlternateBases::from(final_alts))
+        .set_filters(record.filters().clone())
         .set_samples(samples);
 
-    // Preserve quality and filters if present
     if let Some(qual) = record.quality_score() {
         builder = builder.set_quality_score(qual);
     }
@@ -1821,11 +1500,6 @@ pub fn format_genotype_for_tests(
     alt_bases: &[String],
 ) -> Result<String, String> {
     format_genotype(alleles, reference_base, alt_bases)
-}
-
-#[doc(hidden)]
-pub fn parse_genotype_for_tests(raw: &str) -> Vec<DtcAllele> {
-    parse_genotype(raw)
 }
 
 fn build_header(
@@ -2020,6 +1694,7 @@ fn is_remote_source(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dtc::parse_genotype;
     use assert_fs::prelude::*;
 
     #[test]
@@ -2300,7 +1975,7 @@ mod tests {
         let config = config_with_default_gates();
         // Plenty of variants, no parse errors, confident build.
         let summary = summary_with(600_000, 600_000, 0);
-        assert!(enforce_clinical_safety_gates(&config, &summary, Some(0.98)).is_ok());
+        assert!(enforce_clinical_safety_gates(&config, &summary, 0.98).is_ok());
     }
 
     #[test]
@@ -2308,7 +1983,7 @@ mod tests {
         let config = config_with_default_gates();
         // Zero emitted variants (empty / header-only input).
         let summary = summary_with(0, 0, 0);
-        let err = enforce_clinical_safety_gates(&config, &summary, Some(0.98)).unwrap_err();
+        let err = enforce_clinical_safety_gates(&config, &summary, 0.98).unwrap_err();
         assert!(
             err.to_string().contains("below the minimum"),
             "unexpected: {err}"
@@ -2320,7 +1995,7 @@ mod tests {
         let config = config_with_default_gates();
         // A handful of variants, well under the floor.
         let summary = summary_with(12, 12, 0);
-        let err = enforce_clinical_safety_gates(&config, &summary, Some(0.98)).unwrap_err();
+        let err = enforce_clinical_safety_gates(&config, &summary, 0.98).unwrap_err();
         assert!(err.to_string().contains("emitted 12 variant records"));
     }
 
@@ -2330,7 +2005,7 @@ mod tests {
         // 900 of 1000 lines unparseable (binary garbage / wrong-format CSV).
         // Even with enough variants, the parse-error gate must fire first.
         let summary = summary_with(2_000, 100, 900);
-        let err = enforce_clinical_safety_gates(&config, &summary, Some(0.98)).unwrap_err();
+        let err = enforce_clinical_safety_gates(&config, &summary, 0.98).unwrap_err();
         assert!(
             err.to_string().contains("failed to parse"),
             "unexpected: {err}"
@@ -2342,10 +2017,33 @@ mod tests {
         let config = config_with_default_gates();
         let summary = summary_with(600_000, 600_000, 0);
         // Coordinates match neither build decisively (≈ tie).
-        let err = enforce_clinical_safety_gates(&config, &summary, Some(0.50)).unwrap_err();
+        let err = enforce_clinical_safety_gates(&config, &summary, 0.50).unwrap_err();
         assert!(
             err.to_string()
                 .contains("could not confidently determine genome build"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn gate_rejects_a_build_detection_that_matched_neither_build() {
+        let config = config_with_default_gates();
+        let summary = summary_with(600_000, 600_000, 0);
+        let err = enforce_clinical_safety_gates(&config, &summary, 0.0).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("could not confidently determine genome build"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn a_missing_chain_is_an_error_not_an_unlifted_conversion() {
+        assert!(load_liftover_chain("hg19", "GRCh37").unwrap().is_none());
+        assert!(load_liftover_chain("CHM13", "chm13").unwrap().is_none());
+        let err = load_liftover_chain("GRCh37", "CHM13").err().unwrap();
+        assert!(
+            err.to_string().contains("cannot lift the input"),
             "unexpected: {err}"
         );
     }
@@ -2356,9 +2054,7 @@ mod tests {
         config.input_build = Some("GRCh37".into());
         let summary = summary_with(600_000, 600_000, 0);
         // Low confidence is ignored because the caller asserted the build.
-        assert!(enforce_clinical_safety_gates(&config, &summary, Some(0.10)).is_ok());
-        // And None confidence (no detection ran) is also fine.
-        assert!(enforce_clinical_safety_gates(&config, &summary, None).is_ok());
+        assert!(enforce_clinical_safety_gates(&config, &summary, 0.10).is_ok());
     }
 
     #[test]
@@ -2366,7 +2062,7 @@ mod tests {
         let config = config_with_default_gates();
         // 5 bad lines out of ~600k is well under the 50% ceiling.
         let summary = summary_with(600_000, 600_000, 5);
-        assert!(enforce_clinical_safety_gates(&config, &summary, Some(0.98)).is_ok());
+        assert!(enforce_clinical_safety_gates(&config, &summary, 0.98).is_ok());
     }
 
     #[test]
@@ -2375,6 +2071,6 @@ mod tests {
         config.min_emitted_variants = 10;
         config.min_build_confidence = 0.0;
         let summary = summary_with(50, 50, 0);
-        assert!(enforce_clinical_safety_gates(&config, &summary, Some(0.51)).is_ok());
+        assert!(enforce_clinical_safety_gates(&config, &summary, 0.51).is_ok());
     }
 }

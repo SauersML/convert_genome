@@ -70,24 +70,19 @@ impl PlinkWriter {
     }
 
     pub fn write_variant(&mut self, record: &RecordBuf) -> io::Result<()> {
-        // Delegate to the shared row formatter, writing into the live .bim/.bed files.
-        let Self { bed, bim, .. } = self;
-        write_plink_row(record, bim, bed)
+        write_plink_row(record, &mut self.bim, &mut self.bed)
     }
 
-    /// Append a raw PLINK chunk (.bim text + .bed bytes) produced by a worker.
-    /// Used by the parallel pipeline to merge per-chromosome output.
-    pub fn append_chunk(&mut self, bim: &[u8], bed: &[u8]) -> io::Result<()> {
-        self.bim.write_all(bim)?;
-        self.bed.write_all(bed)?;
-        Ok(())
+    /// Flush all three files, reporting a write that failed in a buffer.
+    pub fn finish(mut self) -> io::Result<()> {
+        self.bed.flush()?;
+        self.bim.flush()?;
+        self.fam.flush()
     }
 }
 
-/// Emit the PLINK rows for one variant record into the given .bim text sink
-/// and .bed byte sink. Extracted from `PlinkWriter::write_variant` so the
-/// parallel pipeline can target in-memory buffers.
-pub fn write_plink_row<B: Write, D: Write>(
+/// Emit the PLINK rows for one variant record, one per ALT allele.
+fn write_plink_row<B: Write, D: Write>(
     record: &RecordBuf,
     bim: &mut B,
     bed: &mut D,

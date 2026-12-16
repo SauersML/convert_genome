@@ -16,6 +16,13 @@ use parking_lot::Mutex;
 use std::str::Utf8Error;
 use thiserror::Error;
 
+/// Length of the revised Cambridge sequence, the mitochondrion of GRCh37, GRCh38 and consumer arrays.
+pub(crate) const RCRS_LENGTH: u64 = 16_569;
+
+/// Length of the older mitochondrial sequence that UCSC hg19 calls `chrM`. Its positions are
+/// shifted against the revised Cambridge sequence.
+pub(crate) const UCSC_HG19_CHRM_LENGTH: u64 = 16_571;
+
 #[derive(Debug, Clone)]
 pub struct ReferenceContig {
     pub name: String,
@@ -227,31 +234,37 @@ fn build_and_write_index(path: &Path, index_path: &Path) -> Result<fai::Index, R
     Ok(index)
 }
 
+/// Contig name without a `chr` prefix, uppercased, with vendor aliases resolved (`23` is `X`).
 pub(crate) fn canonical_key(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim();
-    let stripped = trimmed.strip_prefix("chr").unwrap_or(trimmed);
+    let stripped = match trimmed.get(..3) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("chr") => &trimmed[3..],
+        _ => trimmed,
+    };
 
     // Optimization: avoid allocation for common uppercase inputs
     if stripped
         .bytes()
         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
     {
-        match stripped {
-            "M" => return Cow::Borrowed("MT"),
-            "23" | "25" => return Cow::Borrowed("X"),
-            "24" => return Cow::Borrowed("Y"),
-            "26" => return Cow::Borrowed("MT"),
-            _ => return Cow::Borrowed(stripped),
-        }
+        return Cow::Borrowed(contig_alias(stripped).unwrap_or(stripped));
     }
 
     let upper = stripped.to_ascii_uppercase();
-    match upper.as_str() {
-        "M" => Cow::Borrowed("MT"),
-        "23" | "25" => Cow::Borrowed("X"),
-        "24" => Cow::Borrowed("Y"),
-        "26" => Cow::Borrowed("MT"),
-        _ => Cow::Owned(upper),
+    match contig_alias(&upper) {
+        Some(name) => Cow::Borrowed(name),
+        None => Cow::Owned(upper),
+    }
+}
+
+/// PLINK and AncestryDNA number the sex chromosomes and mitochondrion 23 to 26. Their 25, which
+/// Illumina manifests call `XY`, is the pseudoautosomal region, given in X coordinates.
+fn contig_alias(name: &str) -> Option<&'static str> {
+    match name {
+        "23" | "25" | "XY" => Some("X"),
+        "24" => Some("Y"),
+        "26" | "M" => Some("MT"),
+        _ => None,
     }
 }
 
@@ -369,6 +382,10 @@ mod tests {
 
         // 26 -> MT (mapped to chrM -> MT)
         assert_eq!(reference.resolve_contig_name("26").unwrap(), "chrM");
+
+        // Illumina's name for pseudoautosomal probes, and any case of the chr prefix
+        assert_eq!(reference.resolve_contig_name("XY").unwrap(), "chrX");
+        assert_eq!(reference.resolve_contig_name("Chry").unwrap(), "chrY");
     }
 
     #[test]

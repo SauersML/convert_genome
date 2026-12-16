@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::MultiGzDecoder;
+use thiserror::Error;
 use url::Url;
 
 use crate::dtc::{self, Record as DtcRecord};
@@ -10,15 +11,6 @@ use std::fs::OpenOptions;
 use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-
-/// Strand orientation mode for the input file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StrandMode {
-    #[default]
-    Auto, // Infer from data (default)
-    Forward, // Force forward strand (no flipping)
-    Reverse, // Force reverse strand (flip everything)
-}
 
 fn xdg_cache_dir() -> Result<PathBuf> {
     if let Ok(dir) = std::env::var("XDG_CACHE_HOME") {
@@ -103,65 +95,42 @@ pub fn convert_genome_refs_dir() -> Result<PathBuf> {
     ))
 }
 
-fn build_to_check_build_filename(build: &str) -> Option<&'static str> {
-    let normalized = build.to_lowercase();
-    if normalized.contains("37") || normalized.contains("hg19") {
-        Some("hg19.fa.gz")
-    } else if normalized.contains("38") || normalized.contains("hg38") {
-        Some("hg38.fa.gz")
+/// The assembly a build name such as `hg19`, `b37` or `GRCh38.p14` refers to.
+pub fn canonical_build(name: &str) -> Option<&'static str> {
+    let name = name.to_ascii_lowercase();
+    if name.contains("37") || name.contains("hg19") {
+        Some("GRCh37")
+    } else if name.contains("38") {
+        Some("GRCh38")
+    } else if name.contains("36") || name.contains("hg18") {
+        Some("NCBI36")
     } else {
         None
     }
 }
 
-fn build_to_uncompressed_name(build: &str) -> Option<&'static str> {
-    let normalized = build.to_lowercase();
-    if normalized.contains("37") || normalized.contains("hg19") {
-        Some("hg19.fa")
-    } else if normalized.contains("38") || normalized.contains("hg38") {
-        Some("hg38.fa")
-    } else {
-        None
-    }
-}
-
-fn decompress_gzip_to_path(gz_path: &Path, out_path: &Path) -> Result<()> {
-    let input = fs::File::open(gz_path)
-        .with_context(|| format!("failed to open gz reference {}", gz_path.display()))?;
-    let mut decoder = MultiGzDecoder::new(input);
-
-    let parent = out_path
-        .parent()
-        .ok_or_else(|| anyhow!("Invalid output path"))?;
-    fs::create_dir_all(parent)?;
-
-    // Create a unique temporary file in the same directory to avoid race conditions
-    // and ensure atomic rename.
+/// Fill `dst` through a temporary file beside it, so an interrupted or concurrent run never leaves
+/// or sees a partial file.
+pub(crate) fn write_atomically(
+    dst: &Path,
+    fill: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> Result<()> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let suffix = format!(".tmp.{}.{}", std::process::id(), nanos);
+    let mut tmp_path = dst.as_os_str().to_os_string();
+    tmp_path.push(format!(".tmp.{}.{}", std::process::id(), nanos));
 
-    let file_name = out_path
-        .file_name()
-        .ok_or_else(|| anyhow!("Invalid filename"))?;
-    let mut tmp_name = file_name.to_os_string();
-    tmp_name.push(suffix);
-    let tmp_path = parent.join(tmp_name);
-
-    let output = fs::File::create(&tmp_path)
-        .with_context(|| format!("failed to create output {}", tmp_path.display()))?;
-    let mut writer = io::BufWriter::new(output);
-    io::copy(&mut decoder, &mut writer)
-        .with_context(|| format!("failed to decompress {}", gz_path.display()))?;
-    writer.flush()?;
-    // Ensure data is on disk before rename
-    writer.get_ref().sync_all()?;
-
-    fs::rename(&tmp_path, out_path)
-        .with_context(|| format!("failed to finalize {}", out_path.display()))?;
-    Ok(())
+    let written = fs::File::create(&tmp_path).and_then(|mut file| {
+        fill(&mut file)?;
+        file.sync_all()?;
+        fs::rename(&tmp_path, dst)
+    });
+    if written.is_err() {
+        fs::remove_file(&tmp_path).ok();
+    }
+    written.with_context(|| format!("failed to write {}", dst.display()))
 }
 
 /// Inferred strand state of the file.
@@ -171,304 +140,135 @@ pub enum InferredStrand {
     Reverse,
 }
 
-/// Registry of known source reference genomes.
-pub struct SourceReferenceRegistry;
-
-impl SourceReferenceRegistry {
-    /// Get the download URL for a specific genome build.
-    pub fn get_url(build: &str) -> Option<Url> {
-        let normalized = build.to_lowercase();
-        // URLs for basic FASTA files (no alts/patches for speed/simplicity).
-        // Use HTTPS to avoid UCSC HTTP 403 responses.
-        if normalized.contains("37") || normalized.contains("hg19") {
-            Some(
-                Url::parse("https://hgdownload.soe.ucsc.edu/goldenPath/hg19/bigZips/hg19.fa.gz")
-                    .unwrap(),
-            )
-        } else if normalized.contains("38") || normalized.contains("hg38") {
-            Some(
-                Url::parse("https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.fa.gz")
-                    .unwrap(),
-            )
-        } else {
-            None
-        }
-    }
-}
-
-/// Download and open a source reference genome.
+/// Open the UCSC reference for a build, downloading it into the cache on first use.
 pub fn load_source_reference(build: &str) -> Result<ReferenceGenome> {
-    let refs_dir = convert_genome_refs_dir()?;
-    fs::create_dir_all(&refs_dir)?;
+    let name = match canonical_build(build) {
+        Some("GRCh37") => "hg19",
+        Some("GRCh38") => "hg38",
+        _ => bail!("no reference is available for build '{build}'; expected GRCh37 or GRCh38"),
+    };
+    let reference_path = convert_genome_refs_dir()?.join(format!("{name}.fa"));
 
-    let uncompressed_name = build_to_uncompressed_name(build).ok_or_else(|| {
-        anyhow!(
-            "Unknown build '{}', cannot map to reference filename",
-            build
-        )
-    })?;
-    let reference_path = refs_dir.join(uncompressed_name);
-
-    // If we already have the .fa cached, use it (generate .fai if needed)
-    let fai_path = reference_path.with_extension("fa.fai");
-    if reference_path.exists() {
-        if fai_path.exists() {
-            // Both exist, use directly
-            return ReferenceGenome::open(&reference_path, Some(fai_path)).with_context(|| {
-                format!(
-                    "Failed to open cached source reference at {}",
-                    reference_path.display()
-                )
-            });
-        } else {
-            // .fa exists but .fai missing - generate it
-            ReferenceGenome::open(&reference_path, None).with_context(|| {
-                format!(
-                    "Failed to open cached source reference at {} (generating index)",
-                    reference_path.display()
-                )
-            })?;
-            // Now use the generated index
-            return ReferenceGenome::open(&reference_path, Some(fai_path)).with_context(|| {
-                format!(
-                    "Failed to open cached source reference at {}",
-                    reference_path.display()
-                )
-            });
-        }
-    }
-    // Try to reuse check_build's cached .fa.gz.
-    if let Some(check_build_filename) = build_to_check_build_filename(build) {
-        let check_build_gz = check_build_cache_dir()?.join(check_build_filename);
-        if check_build_gz.exists() {
+    if !reference_path.exists() {
+        // check_build may already have downloaded the same file.
+        let cached_gz = check_build_cache_dir()
+            .map(|dir| dir.join(format!("{name}.fa.gz")))
+            .ok()
+            .filter(|path| path.exists());
+        if let Some(gz_path) = cached_gz {
             tracing::info!(
-                gz = %check_build_gz.display(),
+                gz = %gz_path.display(),
                 out = %reference_path.display(),
                 "expanding check_build cached reference"
             );
-            decompress_gzip_to_path(&check_build_gz, &reference_path)?;
-
-            // Open once to generate .fai index, which noodles will cache next to the .fa file
-            ReferenceGenome::open(&reference_path, None).with_context(|| {
-                format!(
-                    "Failed to open source reference at {} (index generation)",
-                    reference_path.display()
-                )
+            let gz = fs::File::open(&gz_path)
+                .with_context(|| format!("failed to open {}", gz_path.display()))?;
+            write_atomically(&reference_path, |file| {
+                let mut writer = io::BufWriter::new(file);
+                io::copy(&mut MultiGzDecoder::new(gz), &mut writer)?;
+                writer.flush()
             })?;
-
-            // Now return with the cached index
-            let fai_path = reference_path.with_extension("fa.fai");
-            return ReferenceGenome::open(&reference_path, Some(fai_path)).with_context(|| {
-                format!(
-                    "Failed to open source reference at {}",
-                    reference_path.display()
-                )
-            });
+        } else {
+            // The server answers plain http with 403.
+            let url = Url::parse(&format!(
+                "https://hgdownload.soe.ucsc.edu/goldenPath/{name}/bigZips/{name}.fa.gz"
+            ))?;
+            tracing::info!("Downloading source reference from {}", url);
+            let resource = remote::fetch_remote_resource(&url)?;
+            let mut downloaded = fs::File::open(resource.local_path())?;
+            write_atomically(&reference_path, |file| {
+                io::copy(&mut downloaded, file)?;
+                Ok(())
+            })?;
         }
     }
 
-    // Fallback: download ourselves if check_build cache is missing.
-    let url = SourceReferenceRegistry::get_url(build).ok_or_else(|| {
-        anyhow!(
-            "Unknown build '{}', cannot download source reference",
-            build
-        )
-    })?;
+    // Opening writes the .fai index beside the FASTA when it is missing.
+    ReferenceGenome::open(&reference_path, None)
+        .with_context(|| format!("failed to open reference {}", reference_path.display()))
+}
 
-    tracing::info!("Downloading source reference from {}", url);
-    let resource = remote::fetch_remote_resource(&url)?;
-
-    // Copy to unique temp file then rename to avoid race conditions
-    let parent = reference_path.parent().unwrap(); // We know this exists from create_dir_all above
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let suffix = format!(".tmp.{}.{}", std::process::id(), nanos);
-
-    let file_name = reference_path
-        .file_name()
-        .ok_or_else(|| anyhow!("Invalid filename"))?;
-    let mut tmp_name = file_name.to_os_string();
-    tmp_name.push(suffix);
-    let tmp_path = parent.join(tmp_name);
-
-    fs::copy(resource.local_path(), &tmp_path)?;
-    fs::rename(&tmp_path, &reference_path)?;
-
-    // Open once to generate .fai index, which noodles will cache next to the .fa file
-    ReferenceGenome::open(&reference_path, None).with_context(|| {
-        format!(
-            "Failed to open source reference at {} (index generation)",
-            reference_path.display()
-        )
-    })?;
-
-    // Now return with the cached index
-    let fai_path = reference_path.with_extension("fa.fai");
-    ReferenceGenome::open(&reference_path, Some(fai_path)).with_context(|| {
-        format!(
-            "Failed to open source reference at {}",
-            reference_path.display()
-        )
-    })
+/// Why a file's strand could not be settled.
+#[derive(Debug, Error)]
+pub enum StrandInferenceError {
+    #[error(
+        "Too few informative SNPs ({tested}) for strand inference. Refusing to guess strand."
+    )]
+    TooFewSnps { tested: usize },
+    #[error(
+        "Inconsistent strand orientation: {plus:.1}% Plus vs {minus:.1}% Minus. File may be mixed or corrupted."
+    )]
+    Inconsistent { plus: f64, minus: f64 },
 }
 
 /// Infer the strand of the input file by comparing against source reference.
 pub fn infer_strand_lock(
     records: &[DtcRecord],
     reference: &ReferenceGenome,
-) -> Result<InferredStrand> {
-    let mut matching_plus = 0;
-    let mut matching_minus = 0;
-    let mut n_tested = 0;
+) -> Result<InferredStrand, StrandInferenceError> {
+    let mut plus = 0usize;
+    let mut minus = 0usize;
 
     for rec in records {
-        if n_tested >= 2000 {
+        if plus + minus >= 2000 {
             break;
         }
-
-        // Skip ambiguous SNPs
-        if is_transversion(rec) {
-            // Get reference base
-            let chrom = normalize_chrom(&rec.chromosome);
-            // Try resolving contig
-            let ref_base_res = reference.base(&chrom, rec.position);
-
-            // If failed, try adding/removing chr
-            let ref_base = match ref_base_res {
-                Ok(b) => b,
-                Err(_) => {
-                    let alt = if chrom.starts_with("chr") {
-                        chrom.trim_start_matches("chr").to_string()
-                    } else {
-                        format!("chr{}", chrom)
-                    };
-                    match reference.base(&alt, rec.position) {
-                        Ok(b) => b,
-                        Err(_) => continue, // Ref not found
-                    }
-                }
-            };
-
-            let ref_base_char = ref_base.to_ascii_uppercase();
-
-            // Parse alleles
-            let mut allele_chars = Vec::new();
-            if let Ok(alleles) = rec.parse_alleles() {
-                for a in alleles {
-                    if let dtc::Allele::Base(s) = a {
-                        allele_chars.push(s.chars().next().unwrap().to_ascii_uppercase());
-                    }
-                }
-            }
-
-            if allele_chars.is_empty() {
-                continue;
-            }
-
-            // Check Plus: is ref_base in allele_chars?
-            let is_plus = allele_chars.contains(&ref_base_char);
-
-            // Check Minus: is complement(ref_base) in allele_chars?
-            let comp_ref = complement(ref_base_char);
-            let is_minus = allele_chars.contains(&comp_ref);
-
-            if is_plus && !is_minus {
-                matching_plus += 1;
-                n_tested += 1;
-            } else if is_minus && !is_plus {
-                matching_minus += 1;
-                n_tested += 1;
-            }
+        let Some(bases) = strand_informative_bases(rec) else {
+            continue;
+        };
+        let Ok(ref_base) = reference.base(&rec.chromosome, rec.position) else {
+            continue;
+        };
+        match (
+            bases.contains(&ref_base),
+            bases.contains(&complement(ref_base)),
+        ) {
+            (true, false) => plus += 1,
+            (false, true) => minus += 1,
+            _ => continue,
         }
     }
 
-    if n_tested < 50 {
-        bail!(
-            "Too few informative SNPs ({}) for strand inference. Refusing to guess strand.",
-            n_tested
-        );
+    let tested = plus + minus;
+    if tested < 50 {
+        return Err(StrandInferenceError::TooFewSnps { tested });
     }
 
-    let plus_frac = matching_plus as f64 / n_tested as f64;
-    let minus_frac = matching_minus as f64 / n_tested as f64;
-
+    let plus_percent = 100.0 * plus as f64 / tested as f64;
+    let minus_percent = 100.0 * minus as f64 / tested as f64;
     tracing::info!(
         "Strand Inference: {} tested, {:.1}% match Plus, {:.1}% match Minus",
-        n_tested,
-        plus_frac * 100.0,
-        minus_frac * 100.0
+        tested,
+        plus_percent,
+        minus_percent
     );
 
-    if plus_frac > 0.90 {
+    if plus_percent > 90.0 {
         Ok(InferredStrand::Forward)
-    } else if minus_frac > 0.90 {
+    } else if minus_percent > 90.0 {
         Ok(InferredStrand::Reverse)
     } else {
-        bail!(
-            "Inconsistent strand orientation: {:.1}% Plus vs {:.1}% Minus. File may be mixed or corrupted.",
-            plus_frac * 100.0,
-            minus_frac * 100.0
-        )
+        Err(StrandInferenceError::Inconsistent {
+            plus: plus_percent,
+            minus: minus_percent,
+        })
     }
 }
 
-/// Helper to check if record is a transversion (safe for strand inference)
-fn is_transversion(rec: &DtcRecord) -> bool {
-    // We want to avoid A/T and C/G which are ambiguous if flipped.
-    // Also avoid Indels for this check.
-    // Safe ones: A/C, A/G, C/A, C/T, G/A, G/T, T/C, T/G
-    // Actually, just check if alleles are complements of each other?
-    // If Alleles are {A, T} -> Bad. {C, G} -> Bad.
-
-    // Just parse from string for speed
-    let genotype = rec.genotype.to_ascii_uppercase();
-
-    // Exclude non-SNP encodings commonly seen in DTC files.
-    // We only want clear A/C/G/T alleles for strand inference.
-    if genotype.contains('I')
-        || genotype.contains('D')
-        || genotype.contains('-')
-        || genotype.contains('<')
-        || genotype.contains('>')
-        || genotype.contains('.')
-    {
-        return false;
-    }
-
-    // Quick check logic
-    // If it contains A and T -> Bad
-    // If it contains C and G -> Bad
-
-    let has_a = genotype.contains('A');
-    let has_t = genotype.contains('T');
-    let has_c = genotype.contains('C');
-    let has_g = genotype.contains('G');
-
-    if has_a && has_t {
-        return false;
-    }
-    if has_c && has_g {
-        return false;
-    }
-
-    // Must have at least some bases, and avoid N/other ambiguity.
-    (has_a || has_t || has_c || has_g) && !genotype.contains('N')
-}
-
-fn normalize_chrom(c: &str) -> String {
-    if c == "23" {
-        "X".to_string()
-    } else if c == "24" {
-        "Y".to_string()
-    } else if c == "25" {
-        "MT".to_string()
-    }
-    // PAR/MT conventions vary
-    else {
-        c.to_string()
-    }
+/// The called bases of a SNP, or `None` when they say nothing about strand: indels, no-calls, and
+/// A/T or C/G heterozygotes, which read the same on both strands.
+fn strand_informative_bases(rec: &DtcRecord) -> Option<Vec<char>> {
+    let bases = dtc::parse_genotype(&rec.genotype)
+        .into_iter()
+        .map(|allele| match allele {
+            dtc::Allele::Base(base) if base.len() == 1 => base.chars().next(),
+            _ => None,
+        })
+        .collect::<Option<Vec<char>>>()?;
+    let palindromic = bases
+        .iter()
+        .any(|base| bases.contains(&complement(*base)));
+    (!bases.is_empty() && !palindromic).then_some(bases)
 }
 
 fn complement(c: char) -> char {
@@ -477,7 +277,38 @@ fn complement(c: char) -> char {
         'T' => 'A',
         'C' => 'G',
         'G' => 'C',
-        'N' => 'N',
         _ => c,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_names_resolve_to_their_assembly() {
+        for name in ["GRCh37", "hg19", "b37", "GRCh37.p13", "hs37d5"] {
+            assert_eq!(canonical_build(name), Some("GRCh37"), "{name}");
+        }
+        for name in ["GRCh38", "hg38", "GRCh38.p14"] {
+            assert_eq!(canonical_build(name), Some("GRCh38"), "{name}");
+        }
+        assert_eq!(canonical_build("hg18"), Some("NCBI36"));
+        assert_eq!(canonical_build("T2T-CHM13v2.0"), None);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("cached.fa");
+        let result = write_atomically(&dst, |file| {
+            file.write_all(b">chr1\nAC")?;
+            Err(io::Error::other("connection reset"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        write_atomically(&dst, |file| file.write_all(b">chr1\nACGT\n")).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b">chr1\nACGT\n");
     }
 }
