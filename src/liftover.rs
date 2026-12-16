@@ -9,10 +9,12 @@ use noodles::vcf::variant::record_buf::RecordBuf;
 use rust_lapper::{Interval, Lapper};
 use url::Url;
 
+use crate::changed_sites::ChangedSites;
 use crate::input::VariantSource;
+use crate::panel_apply::is_unnamed;
 use crate::reference::{RCRS_LENGTH, ReferenceError, ReferenceGenome, canonical_key};
 use crate::remote::fetch_remote_resource;
-use crate::source_ref::{canonical_build, write_atomically};
+use crate::source_ref::{canonical_build, complement, write_atomically};
 use crate::vcf_utils::remap_sample_genotypes;
 
 /// Represents the strand of a genomic region.
@@ -76,6 +78,36 @@ struct ChainMapping {
     dest_size: u64,
     /// Source start (tStart) - needed for offset calculation
     source_start: u64,
+}
+
+impl ChainMapping {
+    /// The block's place on the forward strand of the destination.
+    fn landing(&self) -> std::ops::Range<u64> {
+        match self.dest_strand {
+            Strand::Forward => self.dest_start..self.dest_end,
+            Strand::Reverse => self.dest_size - self.dest_end..self.dest_size - self.dest_start,
+        }
+    }
+}
+
+/// A base that the two genomes read differently.
+#[derive(Debug, Clone)]
+pub(crate) struct ChangedBase {
+    /// 0-based, in the source.
+    pub(crate) position: u64,
+    /// See [`ChainMap::target_contig`].
+    pub(crate) contig: u32,
+    /// 0-based, in the target.
+    pub(crate) lifted: u64,
+    /// The source's base, on the target's forward strand.
+    pub(crate) old: u8,
+    pub(crate) new: u8,
+}
+
+fn is_chromosome(name: &str) -> bool {
+    let key = canonical_key(name);
+    matches!(key.as_ref(), "X" | "Y" | "MT")
+        || key.parse().is_ok_and(|number: u8| (1..=22).contains(&number))
 }
 
 /// A map of genomic intervals from Source to Destination.
@@ -305,6 +337,86 @@ impl ChainMap {
             })
     }
 
+    pub(crate) fn target_contig(&self, index: u32) -> &str {
+        &self.target_chroms[index as usize]
+    }
+
+    /// The bases of a chromosome that the target genome reads differently, in order.
+    ///
+    /// Without those that share their place in the target with another part of the source.
+    pub(crate) fn changed_bases(
+        &self,
+        chrom: &str,
+        source: &ReferenceGenome,
+        target: &ReferenceGenome,
+    ) -> Result<Vec<ChangedBase>, ReferenceError> {
+        const STEP: u64 = 1 << 20;
+        let (true, Some(blocks)) = (is_chromosome(chrom), self.intervals(chrom)) else {
+            return Ok(Vec::new());
+        };
+        let mut landings: HashMap<u32, Vec<Interval<u64, ()>>> = HashMap::new();
+        let chromosomes = self.map.iter().filter(|(name, _)| is_chromosome(name));
+        for block in chromosomes.flat_map(|(_, blocks)| blocks.iter()) {
+            let std::ops::Range { start, end: stop } = block.val.landing();
+            let landing = landings.entry(block.val.dest_chrom_id).or_default();
+            landing.push(Interval {
+                start,
+                stop,
+                val: (),
+            });
+        }
+        let landings: HashMap<u32, Lapper<u64, ()>> = landings
+            .into_iter()
+            .map(|(contig, landing)| (contig, Lapper::new(landing)))
+            .collect();
+
+        let mut changed = Vec::new();
+        for block in blocks.iter() {
+            let contig = block.val.dest_chrom_id;
+            let name = self.target_contig(contig);
+            if !is_chromosome(name) || target.contig(name).is_none() {
+                continue;
+            }
+            let landing = block.val.landing();
+            let is_reverse = block.val.dest_strand == Strand::Reverse;
+            for start in (block.start..block.stop).step_by(STEP as usize) {
+                let len = STEP.min(block.stop - start);
+                let offset = start - block.start;
+                let mut old = source.bases(chrom, start, len)?;
+                let first = if is_reverse {
+                    old.reverse();
+                    for base in &mut old {
+                        *base = complement(char::from(*base)) as u8;
+                    }
+                    landing.end - offset - len
+                } else {
+                    landing.start + offset
+                };
+                let new = target.bases(name, first, len)?;
+                for (at, (old, new)) in (0..len).zip(old.into_iter().zip(new)) {
+                    if old == new || !b"ACGT".contains(&old) || !b"ACGT".contains(&new) {
+                        continue;
+                    }
+                    let lifted = first + at;
+                    let position = start + if is_reverse { len - 1 - at } else { at };
+                    let place = self.lift_with_intervals(blocks, position);
+                    let is_best = place.is_ok_and(|(to, at, _)| to == name && at == lifted);
+                    if is_best && landings[&contig].find(lifted, lifted + 1).count() == 1 {
+                        changed.push(ChangedBase {
+                            position,
+                            contig,
+                            lifted,
+                            old,
+                            new,
+                        });
+                    }
+                }
+            }
+        }
+        changed.sort_unstable_by_key(|base| base.position);
+        Ok(changed)
+    }
+
     fn lift_with_intervals(
         &self,
         intervals: &Lapper<u64, ChainMapping>,
@@ -430,6 +542,7 @@ pub struct LiftoverAdapter<S> {
     /// Whether mitochondrial positions are on the revised Cambridge sequence whatever the input
     /// calls the contig, as arrays report them.
     mitochondrion_is_rcrs: bool,
+    changed_sites: Option<ChangedSites>,
     /// Chain blocks of the last contig seen. Inputs come sorted by contig.
     last_intervals: Option<(String, Arc<Lapper<u64, ChainMapping>>)>,
 }
@@ -446,8 +559,15 @@ impl<S> LiftoverAdapter<S> {
             chain,
             target_reference,
             mitochondrion_is_rcrs,
+            changed_sites: None,
             last_intervals: None,
         }
+    }
+
+    /// Also give records for the sites in `changed_sites` that the input leaves out.
+    pub fn with_changed_sites(mut self, changed_sites: ChangedSites) -> Self {
+        self.changed_sites = Some(changed_sites);
+        self
     }
 
     fn intervals_for(
@@ -524,7 +644,8 @@ impl<S> LiftoverAdapter<S> {
             .collect();
         let is_sequence = |a: &String| a.bytes().all(|b| b.is_ascii_uppercase() || b == b'*');
         let is_block = crate::panel_apply::block_end(&record).is_some();
-        if is_block || !alleles.iter().all(|a| !a.is_empty() && is_sequence(a)) {
+        let has_place = |a: &String| is_unnamed(a) || (!a.is_empty() && is_sequence(a));
+        if is_block || !alleles.iter().all(has_place) {
             // Blocks, symbolic alleles and breakends name a second position, which is not lifted.
             return Err(LiftoverError::Straddled);
         }
@@ -551,7 +672,7 @@ impl<S> LiftoverAdapter<S> {
             .to_string();
 
         if strand == Strand::Reverse {
-            for allele in &mut alleles {
+            for allele in alleles.iter_mut().filter(|a| !is_unnamed(a)) {
                 *allele = reverse_complement_string(allele);
             }
         }
@@ -568,7 +689,8 @@ impl<S> LiftoverAdapter<S> {
             )?;
             // Where the builds differ in length, the target may have the inserted bases already,
             // or lack the deleted ones.
-            for alt in alleles[1..].iter().filter(|a| a.len() != alleles[0].len()) {
+            let named = alleles[1..].iter().filter(|a| !is_unnamed(a));
+            for alt in named.filter(|a| a.len() != alleles[0].len()) {
                 let (first, last) = self.indel_reach(&alleles[0], alt, &target_contig, position);
                 if first == 0 || !lifts_to(first - 1) || !lifts_to(last - 1) {
                     return Err(LiftoverError::Straddled);
@@ -625,7 +747,7 @@ impl<S> LiftoverAdapter<S> {
         position: &mut u64,
         strand: Strand,
     ) -> Result<(), LiftoverError> {
-        let is_snv = alleles.iter().all(|a| a.len() == 1);
+        let is_snv = alleles.iter().all(|a| a.len() == 1 || is_unnamed(a));
 
         if self.reads_as(contig, *position, &alleles[0])? {
             if strand == Strand::Reverse && !is_snv {
@@ -722,8 +844,12 @@ impl<S> LiftoverAdapter<S> {
         if alleles.len() < 2 {
             return Ok(());
         }
-        // Neither has a leftmost place: an ALT equal to REF, and the overlapping-deletion allele.
-        if alleles[1..].iter().any(|a| *a == alleles[0] || a == "*") {
+        // None has a leftmost place: an ALT equal to REF, the overlapping-deletion allele, and a
+        // gVCF's unnamed one.
+        if alleles[1..]
+            .iter()
+            .any(|a| *a == alleles[0] || a == "*" || is_unnamed(a))
+        {
             return Err(LiftoverError::IncompatibleAlleles);
         }
         loop {
@@ -760,15 +886,35 @@ impl<S: VariantSource> VariantSource for LiftoverAdapter<S> {
         summary: &mut crate::ConversionSummary,
     ) -> Option<io::Result<RecordBuf>> {
         loop {
-            let record = match self.source.next_variant(summary)? {
-                Ok(record) => record,
-                Err(e) => return Some(Err(e)),
+            let record = match self.source.next_variant(summary) {
+                Some(Ok(record)) => record,
+                Some(Err(e)) => return Some(Err(e)),
+                None => {
+                    let changed_sites = self.changed_sites.as_mut()?;
+                    let record = changed_sites.next_record(&self.chain, &self.target_reference)?;
+                    summary.changed_reference_records += 1;
+                    return Some(Ok(record));
+                }
             };
             let chrom = record.reference_sequence_name().to_string();
             let start = record.variant_start().map(usize::from);
+            let is_one_base = record.reference_bases().len() == 1;
+            if !self.is_shared_mitochondrion(&chrom)
+                && let Some(changed_sites) = &mut self.changed_sites
+                && let Err(e) = changed_sites.read(&record, &self.chain, &self.target_reference)
+            {
+                return Some(Err(io::Error::other(e)));
+            }
 
             let error = match self.lift_record(record) {
-                Ok(lifted) => return Some(Ok(lifted)),
+                Ok(lifted) => {
+                    if let (Some(changed_sites), Some(start)) = (&mut self.changed_sites, start)
+                        && is_one_base
+                    {
+                        changed_sites.lifted(&chrom, start as u64 - 1);
+                    }
+                    return Some(Ok(lifted));
+                }
                 Err(error) => error,
             };
             tracing::debug!(%chrom, ?start, ?error, "dropping a record that does not lift");

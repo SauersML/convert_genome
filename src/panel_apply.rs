@@ -184,7 +184,7 @@ fn samples_with_gt(samples: &Samples, gt: String) -> Samples {
 }
 
 /// Whether an ALT is a gVCF's stand-in for every allele it does not name.
-fn is_unnamed(alt: &str) -> bool {
+pub fn is_unnamed(alt: &str) -> bool {
     alt == "<*>" || alt.eq_ignore_ascii_case("<NON_REF>")
 }
 
@@ -212,6 +212,13 @@ fn had_no_data(record: &RecordBuf) -> bool {
                 }
         })
     })
+}
+
+/// Whether the genotype is homozygous reference and, in a record that names no ALT, had data.
+pub fn is_reference_call(record: &RecordBuf) -> bool {
+    let mut alts = record.alternate_bases().as_ref().iter();
+    first_sample_gt(record).is_some_and(|gt| gt.alleles.iter().all(|a| *a == Some(0)))
+        && !(alts.all(|alt| is_unnamed(alt)) && had_no_data(record))
 }
 
 /// Read a record the way a gVCF means it, before the panel sees it.

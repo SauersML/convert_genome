@@ -409,3 +409,38 @@ fn sites_that_a_lifted_input_does_not_name_are_never_filled_in() -> Result<()> {
     }
     Ok(())
 }
+
+/// The person has GRCh37's base at factor V Leiden twice, which GRCh38 calls the variant.
+#[test]
+#[serial]
+fn a_complete_file_gets_records_where_the_reference_changed() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (_, hg38) = ensure_reference_paths()?;
+    let input = temp.child("input.vcf");
+    let output = temp.child("output.vcf").path().to_path_buf();
+    for (meta, expected) in [
+        ("##pgsAbsentGenotypes=HomRef\n", Some("C>T REFCHANGED 1/1")),
+        ("", None),
+    ] {
+        let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
+        let record = "chr1\t169519048\t.\tC\t<DEL>\t.\t.\t.\tGT\t0/1\n";
+        input.write_str(&format!("##fileformat=VCFv4.2\n{meta}{columns}{record}"))?;
+        let mut config = base_config(input.path().to_path_buf(), hg38.clone(), output.clone());
+        config.input_build = Some("GRCh37".into());
+        config.sex = Some(Sex::Female);
+        let summary = convert_dtc_file(config)?;
+
+        let written = std::fs::read_to_string(&output)?;
+        let rows: Vec<Vec<&str>> = written
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.split('\t').collect())
+            .collect();
+        assert_eq!(summary.changed_reference_records, rows.len());
+        let found = rows.iter().find(|row| row[1] == "169549811");
+        let found = found.map(|row| format!("{}>{} {} {}", row[3], row[4], row[7], row[9]));
+        assert_eq!(found.as_deref(), expected);
+        assert_eq!(written.contains("##INFO=<ID=REFCHANGED,"), expected.is_some());
+    }
+    Ok(())
+}

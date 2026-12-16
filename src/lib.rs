@@ -1,3 +1,4 @@
+pub mod changed_sites;
 pub mod cli;
 pub mod conversion;
 pub mod dtc;
@@ -51,6 +52,8 @@ pub struct ConversionSummary {
     pub liftover_incompatible: usize,   // Alleles incompatible with target reference
     pub liftover_straddled: usize,      // Indel spans multiple intervals
     pub liftover_contig_missing: usize, // Target contig not in reference
+    /// Records that lifting added where the builds have different bases and the input has no record.
+    pub changed_reference_records: usize,
 }
 
 impl ConversionSummary {

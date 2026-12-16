@@ -1,3 +1,4 @@
+use crate::changed_sites::{ChangedSites, REFCHANGED_KEY};
 use crate::cli::Sex;
 use crate::reference::{ParBoundaries, RCRS_LENGTH, UCSC_HG19_CHRM_LENGTH, canonical_key};
 use std::{fs, io, path::PathBuf};
@@ -601,7 +602,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         ));
     }
 
-    let header = build_header(&config, reference.as_ref(), input_header.as_ref())?;
+    let mut header = build_header(&config, reference.as_ref(), input_header.as_ref())?;
     let is_lifted = liftover_chain.is_some();
     let needs_sort = is_lifted || config.standardize || config.panel.is_some();
     let source_build = build_detection
@@ -614,12 +615,31 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         let target_reference = reference
             .clone()
             .context("liftover needs the target reference")?;
-        source = Box::new(LiftoverAdapter::new(
-            source,
-            chain,
-            target_reference,
-            mitochondrion_length == Some(RCRS_LENGTH),
-        ));
+        let is_rcrs = mitochondrion_length == Some(RCRS_LENGTH);
+        let mut adapter = LiftoverAdapter::new(source, chain, target_reference, is_rcrs);
+        if input_qc.covers_absent_sites() {
+            header.infos_mut().insert(
+                REFCHANGED_KEY.to_string(),
+                Map::<InfoMap>::new(
+                    Number::Count(0),
+                    Type::Flag,
+                    "Not in the input: the genotype follows from the base that the input's build has here",
+                ),
+            );
+            adapter = adapter.with_changed_sites(ChangedSites::new(
+                load_source_reference(source_build)?,
+                input_qc.absent_hom_ref,
+                config.set_failed_calls_missing,
+                config.sex.unwrap_or(Sex::Unknown),
+                config.par_boundaries.clone(),
+            ));
+        } else if input_header.is_some() {
+            tracing::warn!(
+                "Where {} has another base than {source_build}, a site without a record now stands for the wrong genotype if the input lists only differences from {source_build}. If it is complete, add the header line ##pgsAbsentGenotypes=HomRef, and these sites get records.",
+                config.assembly
+            );
+        }
+        source = Box::new(adapter);
     }
 
     let mut summary = crate::ConversionSummary::default();
@@ -1128,6 +1148,7 @@ fn merge_summary(into: &mut crate::ConversionSummary, delta: &crate::ConversionS
     into.liftover_ambiguous += delta.liftover_ambiguous;
     into.liftover_incompatible += delta.liftover_incompatible;
     into.liftover_straddled += delta.liftover_straddled;
+    into.changed_reference_records += delta.changed_reference_records;
     into.liftover_contig_missing += delta.liftover_contig_missing;
 }
 
@@ -1216,7 +1237,7 @@ fn normalize_record(record: &mut RecordBuf) {
 }
 
 /// The filters that the record failed.
-fn failed_filters(record: &RecordBuf) -> impl Iterator<Item = &String> {
+pub(crate) fn failed_filters(record: &RecordBuf) -> impl Iterator<Item = &String> {
     let filters = record.filters().as_ref().iter();
     filters.filter(|filter| *filter != "PASS")
 }

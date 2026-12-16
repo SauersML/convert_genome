@@ -127,6 +127,7 @@ pub struct Statistics {
     pub liftover_ambiguous: usize,
     pub liftover_incompatible: usize,
     pub liftover_straddled: usize,
+    pub changed_reference_records: usize,
     pub liftover_contig_missing: usize,
 }
 
@@ -150,6 +151,7 @@ impl From<&ConversionSummary> for Statistics {
             liftover_ambiguous: s.liftover_ambiguous,
             liftover_incompatible: s.liftover_incompatible,
             liftover_straddled: s.liftover_straddled,
+            changed_reference_records: s.changed_reference_records,
             liftover_contig_missing: s.liftover_contig_missing,
         }
     }

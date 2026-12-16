@@ -144,6 +144,10 @@ fn convert(
     d.set_item("liftover_ambiguous", summary.liftover_ambiguous)?;
     d.set_item("liftover_incompatible", summary.liftover_incompatible)?;
     d.set_item("liftover_straddled", summary.liftover_straddled)?;
+    d.set_item(
+        "changed_reference_records",
+        summary.changed_reference_records,
+    )?;
     d.set_item("liftover_contig_missing", summary.liftover_contig_missing)?;
     Ok(d.into())
 }
