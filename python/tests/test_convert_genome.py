@@ -421,6 +421,7 @@ def test_argv_log_actually_reflects_invocation(tmp_path):
         standardize=True,
         variants_only=True,
         set_failed_calls_missing=True,
+        alleles_as_written=True,
         extra_args=["--log-level", "warn"],
     )
     argv = json.loads((tmp_path / "argv.json").read_text())
@@ -428,6 +429,7 @@ def test_argv_log_actually_reflects_invocation(tmp_path):
     assert "--standardize" in argv
     assert "--variants-only" in argv
     assert "--set-failed-calls-missing" in argv
+    assert "--alleles-as-written" in argv
     assert argv[argv.index("--log-level") + 1] == "warn"
 
 

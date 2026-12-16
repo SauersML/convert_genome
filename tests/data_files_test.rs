@@ -40,6 +40,7 @@ fn base_config(input: PathBuf, output: PathBuf, assembly: &str) -> ConversionCon
         assembly: assembly.into(),
         include_reference_sites: true,
         set_failed_calls_missing: false,
+        alleles_as_written: false,
         sex: None, // Auto-detect
         par_boundaries: None,
         standardize: false,

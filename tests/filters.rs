@@ -58,6 +58,7 @@ fn config(
         assembly: "GRCh38".into(),
         include_reference_sites: true,
         set_failed_calls_missing: false,
+        alleles_as_written: false,
         sex: Some(Sex::Female),
         par_boundaries: ParBoundaries::new("GRCh38"),
         standardize: false,

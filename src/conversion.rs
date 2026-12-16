@@ -101,6 +101,8 @@ pub struct ConversionConfig {
     pub include_reference_sites: bool,
     /// Write the genotypes of records that failed a filter as missing instead of using them.
     pub set_failed_calls_missing: bool,
+    /// Take an array's alleles as they are written, without settling one strand for the file.
+    pub alleles_as_written: bool,
     pub sex: Option<Sex>,
     pub par_boundaries: Option<ParBoundaries>,
     pub standardize: bool,
@@ -328,6 +330,8 @@ fn inspect_input(config: &mut ConversionConfig) -> Result<InputFacts> {
         Some(InferredStrand::Forward)
     } else if records.is_empty() {
         None
+    } else if config.alleles_as_written {
+        Some(InferredStrand::Forward)
     } else {
         let source_reference = match &reference {
             Some(reference) if liftover_chain.is_none() => reference.clone(),
@@ -2068,6 +2072,7 @@ mod tests {
             assembly: "GRCh38".to_string(),
             include_reference_sites: true,
             set_failed_calls_missing: false,
+            alleles_as_written: false,
             sex: Some(Sex::Female),
             par_boundaries: None,
             standardize: false,
@@ -2112,6 +2117,7 @@ mod tests {
             assembly: String::from("GRCh38"),
             include_reference_sites: true,
             set_failed_calls_missing: false,
+            alleles_as_written: false,
             sex: Some(Sex::Female),
             par_boundaries: None,
             standardize: false,
@@ -2158,6 +2164,7 @@ mod tests {
             assembly: String::from("GRCh38"),
             include_reference_sites: true,
             set_failed_calls_missing: false,
+            alleles_as_written: false,
             sex: Some(Sex::Female),
             par_boundaries: None,
             standardize: false,
@@ -2217,6 +2224,7 @@ mod tests {
             assembly: "GRCh38".into(),
             include_reference_sites: true,
             set_failed_calls_missing: false,
+            alleles_as_written: false,
             sex: Some(Sex::Female),
             par_boundaries: None,
             standardize: false,

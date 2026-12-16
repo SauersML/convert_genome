@@ -92,6 +92,7 @@ fn create_config(input: PathBuf, reference: PathBuf, output: PathBuf) -> Convers
         assembly: "GRCh38".into(),
         include_reference_sites: true,
         set_failed_calls_missing: false,
+        alleles_as_written: false,
         sex: Some(convert_genome::cli::Sex::Female),
         par_boundaries: None,
         standardize: false,

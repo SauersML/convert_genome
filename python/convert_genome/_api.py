@@ -280,6 +280,7 @@ class Converter:
     standardize: bool = False
     variants_only: bool = False
     set_failed_calls_missing: bool = False
+    alleles_as_written: bool = False
     log_level: str = "info"
     binary: Optional[Path] = None
     timeout: Optional[float] = None
@@ -323,6 +324,9 @@ class Converter:
 
     def with_failed_calls_missing(self, on: bool = True) -> "Converter":
         return replace(self, set_failed_calls_missing=on)
+
+    def with_alleles_as_written(self, on: bool = True) -> "Converter":
+        return replace(self, alleles_as_written=on)
 
     def with_assembly(self, assembly: str) -> "Converter":
         return replace(self, assembly=Assembly.parse(assembly) or "GRCh38")
@@ -371,6 +375,8 @@ class Converter:
             argv += ["--variants-only"]
         if self.set_failed_calls_missing:
             argv += ["--set-failed-calls-missing"]
+        if self.alleles_as_written:
+            argv += ["--alleles-as-written"]
         if self.log_level and self.log_level != "info":
             argv += ["--log-level", self.log_level]
 
@@ -482,6 +488,7 @@ def convert(
     standardize: bool = False,
     variants_only: bool = False,
     set_failed_calls_missing: bool = False,
+    alleles_as_written: bool = False,
     log_level: str = "info",
     binary: Optional[PathLike] = None,
     timeout: Optional[float] = None,
@@ -520,6 +527,7 @@ def convert(
         standardize=standardize,
         variants_only=variants_only,
         set_failed_calls_missing=set_failed_calls_missing,
+        alleles_as_written=alleles_as_written,
         log_level=log_level,
         binary=Path(binary) if binary else None,
         timeout=timeout,

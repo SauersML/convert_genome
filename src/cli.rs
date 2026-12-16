@@ -76,6 +76,12 @@ struct Cli {
     #[arg(long)]
     set_failed_calls_missing: bool,
 
+    /// Take the alleles of an array file as they are written, also if its markers are on both
+    /// strands. Those on the minus strand come out with the wrong bases, so this is only for
+    /// files whose strand is settled marker by marker afterwards.
+    #[arg(long)]
+    alleles_as_written: bool,
+
     /// Standardize/normalize the input file without format conversion.
     /// Performs: chromosome naming normalization, allele polarization against
     /// reference, sex chromosome ploidy enforcement, and sorting.
@@ -188,6 +194,7 @@ pub fn run() -> Result<()> {
         assembly: cli.assembly.clone(),
         include_reference_sites: !cli.variants_only,
         set_failed_calls_missing: cli.set_failed_calls_missing,
+        alleles_as_written: cli.alleles_as_written,
         sex: cli.sex,
         par_boundaries: crate::reference::ParBoundaries::new(&cli.assembly),
         standardize: cli.standardize,

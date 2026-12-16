@@ -111,6 +111,7 @@ fn base_config(input: PathBuf, reference: PathBuf, output: PathBuf) -> Conversio
         assembly: "GRCh38".into(),
         include_reference_sites: true,
         set_failed_calls_missing: false,
+        alleles_as_written: false,
         sex: None,
         par_boundaries: convert_genome::reference::ParBoundaries::new("GRCh38"),
         standardize: false,

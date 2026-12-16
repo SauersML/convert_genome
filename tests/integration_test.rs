@@ -124,6 +124,7 @@ fn base_config(input: PathBuf, reference: PathBuf, output: PathBuf) -> Conversio
         assembly: "GRCh38".into(),
         include_reference_sites: true,
         set_failed_calls_missing: false,
+        alleles_as_written: false,
         sex: Some(convert_genome::cli::Sex::Female),
         par_boundaries: None,
         standardize: false,
@@ -1288,5 +1289,60 @@ fn dtc_strand_is_judged_on_the_whole_file() -> Result<()> {
         error.contains("Inconsistent strand orientation"),
         "unexpected: {error}"
     );
+    Ok(())
+}
+
+/// A report with only Forward alleles has some markers of every chromosome on the minus strand.
+#[test]
+fn arrays_with_only_forward_alleles_can_be_taken_as_written() -> Result<()> {
+    let base = |chromosome: usize, pos: usize| b"ACGT"[(pos * pos / 7 + pos * chromosome) % 4];
+    let transition = |base: u8| b"GTAC"[b"ACGT".iter().position(|b| *b == base).unwrap()];
+    let complement = |base: u8| b"TGCA"[b"ACGT".iter().position(|b| *b == base).unwrap()];
+    for (sites, minus_percent, refused) in [
+        (60, [20, 20, 20], "in the file"),
+        (20_000, [8, 8, 12], "on chromosome 3"),
+    ] {
+        let temp = TempDir::new()?;
+        let (mut fasta, mut export, mut written) = (String::new(), String::new(), Vec::new());
+        for (chromosome, percent) in (1..).zip(minus_percent) {
+            fasta += &format!(">{chromosome}\n");
+            for pos in 1..=sites {
+                let reference = base(chromosome, pos);
+                fasta.push(reference.into());
+                let alternate = transition(reference);
+                let mut call = [[reference; 2], [reference, alternate], [alternate; 2]][pos % 3];
+                if pos * 37 % 100 < percent {
+                    call = call.map(complement);
+                }
+                let [first, second] = call.map(char::from);
+                export += &format!("rs{pos}\t{chromosome}\t{pos}\t{first}{second}\n");
+                written.push((chromosome.to_string(), pos.to_string(), call.map(char::from)));
+            }
+            fasta.push('\n');
+        }
+        let reference = temp.child("mixed.fa");
+        reference.write_str(&fasta)?;
+        let out = temp.child("out.vcf").path().to_path_buf();
+        let input = write_dtc(&temp, &export)?;
+        let mut config = base_config(input, reference.path().to_path_buf(), out.clone());
+        config.input_build = Some("GRCh38".into());
+
+        let error = format!("{:#}", convert_dtc_file(config.clone()).unwrap_err());
+        assert!(error.contains(&format!("Inconsistent strand orientation {refused}")), "{error}");
+
+        config.alleles_as_written = true;
+        convert_dtc_file(config)?;
+        let rows = vcf_rows(&out)?;
+        assert_eq!(rows.len(), written.len());
+        for (row, (chromosome, pos, mut call)) in rows.iter().zip(written) {
+            assert_eq!((&row[0], &row[1]), (&chromosome, &pos));
+            let alleles: Vec<&str> = std::iter::once(&*row[3]).chain(row[4].split(',')).collect();
+            let copies = row[9].split('/').map(|index| alleles[index.parse::<usize>().unwrap()]);
+            let mut spelled: Vec<_> = copies.map(|allele| allele.chars().next().unwrap()).collect();
+            spelled.sort();
+            call.sort();
+            assert_eq!(spelled, call, "{chromosome}:{pos}");
+        }
+    }
     Ok(())
 }
