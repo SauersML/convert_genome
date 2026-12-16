@@ -2,6 +2,7 @@ use crate::cli::Sex;
 use crate::inference::{BuildDetectionResult, UnclearBuild};
 use crate::reference::ParBoundaries;
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self},
     path::PathBuf,
@@ -19,7 +20,7 @@ use noodles::vcf::{
             value::{
                 Collection, Map,
                 map::{
-                    AlternativeAllele, Contig, Format, Info as InfoMap,
+                    AlternativeAllele, Contig, Filter, Format, Info as InfoMap,
                     info::{Number, Type},
                 },
             },
@@ -752,7 +753,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
             None
         };
 
-    let input_header = match config.input_format {
+    let mut input_header = match config.input_format {
         crate::input::InputFormat::Vcf => {
             let reader = crate::smart_reader::open_input(&config.input)
                 .with_context(|| format!("failed to open input {}", config.input.display()))?;
@@ -803,8 +804,6 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
         );
     }
 
-    let header = build_header(&config, reference.as_ref(), input_header.as_ref())?;
-
     // Instantiate Source Iterator
     let lifted_from = liftover_chain.as_ref().and(inferred_build_opt.as_deref());
     let mut source: Box<dyn crate::input::VariantSource> = match config.input_format {
@@ -821,13 +820,11 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
             let reader = crate::smart_reader::open_input(&config.input)
                 .with_context(|| format!("failed to open input {}", config.input.display()))?;
             let vcf_reader = vcf::io::Reader::new(reader);
-            let source = if let Some(ref ref_genome) = reference {
-                crate::input::VcfSource::new(vcf_reader, ref_genome)
-                    .with_context(|| "failed to initialize VCF source")?
-            } else {
-                crate::input::VcfSource::new_without_reference(vcf_reader)
-                    .with_context(|| "failed to initialize VCF source")?
-            };
+            let source = crate::input::VcfSource::new(vcf_reader, reference.as_ref())
+                .with_context(|| "failed to initialize VCF source")?;
+            if let Some(input_header) = &mut input_header {
+                describe_filters(input_header, &source.undescribed_filters);
+            }
             Box::new(source)
         }
         crate::input::InputFormat::Bcf => {
@@ -843,56 +840,10 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
             };
             Box::new(source)
         }
-        crate::input::InputFormat::Auto => {
-            // This should have been resolved by CLI, but if used as library, we might need to resolve it.
-            let format = crate::input::InputFormat::detect(&config.input);
-            match format {
-                crate::input::InputFormat::Dtc | crate::input::InputFormat::GenomeStudio => {
-                    build_dtc_like_source(
-                        format,
-                        &config,
-                        &reference,
-                        lifted_from,
-                        inferred_strand,
-                    )?
-                }
-                crate::input::InputFormat::Vcf => {
-                    let reader =
-                        crate::smart_reader::open_input(&config.input).with_context(|| {
-                            format!("failed to open input {}", config.input.display())
-                        })?;
-                    let vcf_reader = vcf::io::Reader::new(reader);
-                    let source = if let Some(ref ref_genome) = reference {
-                        crate::input::VcfSource::new(vcf_reader, ref_genome)
-                            .with_context(|| "failed to initialize VCF source")?
-                    } else {
-                        crate::input::VcfSource::new_without_reference(vcf_reader)
-                            .with_context(|| "failed to initialize VCF source")?
-                    };
-                    Box::new(source)
-                }
-                crate::input::InputFormat::Bcf => {
-                    let reader =
-                        crate::smart_reader::open_input(&config.input).with_context(|| {
-                            format!("failed to open input {}", config.input.display())
-                        })?;
-                    let bcf_reader = bcf::io::Reader::from(reader);
-                    let source = if let Some(ref ref_genome) = reference {
-                        crate::input::BcfSource::new(bcf_reader, ref_genome)
-                            .with_context(|| "failed to initialize BCF source")?
-                    } else {
-                        crate::input::BcfSource::new_without_reference(bcf_reader)
-                            .with_context(|| "failed to initialize BCF source")?
-                    };
-                    Box::new(source)
-                }
-                crate::input::InputFormat::Auto => {
-                    return Err(anyhow!("Auto format detection failed recursively"));
-                }
-            }
-        }
+        crate::input::InputFormat::Auto => bail!("the input format was not detected"),
     };
 
+    let header = build_header(&config, reference.as_ref(), input_header.as_ref())?;
     let needs_sort = liftover_chain.is_some() || config.standardize || config.panel.is_some();
 
     // Apply Liftover Adapter if active
@@ -1858,6 +1809,20 @@ pub fn format_genotype_for_tests(
 #[doc(hidden)]
 pub fn parse_genotype_for_tests(raw: &str) -> Vec<DtcAllele> {
     parse_genotype(raw)
+}
+
+/// Give each of these FILTER names a header line, which BCF cannot do without.
+///
+/// A name that would break the header line stays without one.
+fn describe_filters(header: &mut vcf::Header, names: &BTreeSet<String>) {
+    for name in names {
+        if name.contains([',', '"', '<', '>']) {
+            continue;
+        }
+        tracing::warn!("the input's header does not describe the filter {name}; adding a line");
+        let filter = Map::<Filter>::new("Not described in the input");
+        header.filters_mut().insert(name.clone(), filter);
+    }
 }
 
 fn build_header(

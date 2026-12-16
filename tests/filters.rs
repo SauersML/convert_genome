@@ -1,6 +1,10 @@
 //! What becomes of a VCF's FILTER in every output, with and without standardizing and lifting.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use anyhow::Result;
 use convert_genome::cli::Sex;
@@ -17,6 +21,9 @@ const HEADER: &str = "##fileformat=VCFv4.2
 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1
 ";
+
+/// The builds of the input, and whether to standardize; all output is GRCh38.
+const CASES: [(&str, bool); 3] = [("GRCh38", false), ("GRCh38", true), ("GRCh37", false)];
 
 /// One heterozygous call for each of [`FILTERS`], at positions of `build`.
 fn vcf(build: &str) -> Result<String> {
@@ -62,6 +69,14 @@ fn config(
     }
 }
 
+fn bcf_to_vcf(bcf: &Path) -> Result<PathBuf> {
+    let vcf = bcf.with_extension("back.vcf");
+    let mut config = config(bcf, "GRCh38", &vcf, OutputFormat::Vcf);
+    config.input_format = InputFormat::Bcf;
+    convert_dtc_file(config)?;
+    Ok(vcf)
+}
+
 fn assert_calls(output: &Path, genotypes: [&str; 4], case: &str) -> Result<()> {
     let output = fs::read_to_string(output)?;
     for id in ["LowQual", "q10"] {
@@ -83,7 +98,7 @@ fn assert_calls(output: &Path, genotypes: [&str; 4], case: &str) -> Result<()> {
 fn failed_calls_are_used_and_counted_unless_they_are_to_be_missing() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("input.vcf");
-    for (input_build, standardize) in [("GRCh38", false), ("GRCh38", true), ("GRCh37", false)] {
+    for (input_build, standardize) in CASES {
         fs::write(&input, vcf(input_build)?)?;
         // In .bed, 2 is heterozygous and 1 is missing.
         for (missing, genotypes, bed) in [
@@ -106,10 +121,7 @@ fn failed_calls_are_used_and_counted_unless_they_are_to_be_missing() -> Result<(
             assert_calls(&dir.path().join("out.vcf"), genotypes, &case)?;
 
             convert("out.bcf", OutputFormat::Bcf)?;
-            let (bcf, read_back) = (dir.path().join("out.bcf"), dir.path().join("back.vcf"));
-            let mut from_bcf = config(&bcf, "GRCh38", &read_back, OutputFormat::Vcf);
-            from_bcf.input_format = InputFormat::Bcf;
-            convert_dtc_file(from_bcf)?;
+            let read_back = bcf_to_vcf(&dir.path().join("out.bcf"))?;
             assert_calls(&read_back, genotypes, &format!("{case}, through BCF"))?;
 
             let summary = convert("plink", OutputFormat::Plink)?;
@@ -118,6 +130,50 @@ fn failed_calls_are_used_and_counted_unless_they_are_to_be_missing() -> Result<(
             let bim = fs::read_to_string(dir.path().join("plink.bim"))?;
             assert_eq!(bim.lines().count(), 4, "{case}");
         }
+    }
+    Ok(())
+}
+
+/// BCF cannot name a filter that its header does not describe.
+#[test]
+#[serial]
+fn a_filter_missing_from_the_header_gets_a_line_there() -> Result<()> {
+    const GENOTYPES: [&str; 4] = ["0/1"; 4];
+    let described = "##FILTER=<ID=q10,Description=\"Quality below 10\">\n";
+    let added = "##FILTER=<ID=q10,Description=\"Not described in the input\">\n";
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("input.vcf");
+    let (vcf_output, bcf_output) = (dir.path().join("out.vcf"), dir.path().join("out.bcf"));
+    for (input_build, standardize) in CASES {
+        let case = format!("{input_build}, standardize={standardize}");
+        fs::write(&input, vcf(input_build)?.replace(described, ""))?;
+        for (output, format) in [
+            (&vcf_output, OutputFormat::Vcf),
+            (&bcf_output, OutputFormat::Bcf),
+        ] {
+            let mut config = config(&input, input_build, output, format);
+            config.standardize = standardize;
+            convert_dtc_file(config)?;
+        }
+        for output in [&vcf_output, &bcf_to_vcf(&bcf_output)?] {
+            assert_calls(output, GENOTYPES, &case)?;
+            assert!(fs::read_to_string(output)?.contains(added), "{case}");
+        }
+    }
+
+    // The last input is GRCh37. The run names the filter that it described.
+    let run = Command::new(env!("CARGO_BIN_EXE_convert_genome"))
+        .args(["--format", "bcf", "--input-build", "GRCh37", "--sex", "female"])
+        .args(["--min-emitted-variants", "0"])
+        .args([&input, &bcf_output])
+        .output()?;
+    let messages = String::from_utf8(run.stdout)? + &String::from_utf8(run.stderr)?;
+    assert!(run.status.success(), "{messages}");
+    for expected in [
+        "does not describe the filter q10;",
+        "2 records failed a filter in the input (LowQual: 2, q10: 1). Their genotypes were used;",
+    ] {
+        assert!(messages.contains(expected), "{messages}");
     }
     Ok(())
 }

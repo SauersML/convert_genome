@@ -125,7 +125,7 @@ The tool is controlled via a unified command-line interface.
 *   `--variants-only`: Output only sites where the sample differs from the reference.
 *   `--set-failed-calls-missing`: Write genotypes that failed a filter as missing.
 
-**Calls that failed a filter:** A record has failed when its FILTER names anything but `PASS`; `.` means that it was not filtered. Failed calls are used like all others, and the run says how many there were and which filters they failed. With `--set-failed-calls-missing` their genotypes come out as missing. VCF and BCF output keep the FILTER in both cases. PLINK files have no place for it, so a failed call that was used looks like any other there.
+**Calls that failed a filter:** A record has failed when its FILTER names anything but `PASS`; `.` means that it was not filtered. Failed calls are used like all others, and the run says how many there were and which filters they failed. With `--set-failed-calls-missing` their genotypes come out as missing. VCF and BCF output keep the FILTER in both cases. PLINK files have no place for it, so a failed call that was used looks like any other there. Use the option for a single genome from a sequencing lab, where a failed filter marks calls that are often wrong. A name that the input's header does not describe gets a header line, and the run names it.
 
 ---
 

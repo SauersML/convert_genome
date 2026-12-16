@@ -455,62 +455,29 @@ impl VariantSource for DtcSource {
 // ============================================================================
 
 use noodles::vcf;
-use std::io::BufRead;
+use std::{collections::BTreeSet, io::BufRead};
 
 /// Adapter for reading VCF files.
 pub struct VcfSource {
     records: SortedRecordIter,
+    /// FILTER names that records use and the header does not describe.
+    pub undescribed_filters: BTreeSet<String>,
     initial_parse_errors: usize,
     initial_stats_synced: bool,
 }
 
 impl VcfSource {
-    /// Create a new VcfSource using natural chromosome ordering (no reference required)
-    pub fn new_without_reference<R: BufRead>(mut reader: vcf::io::Reader<R>) -> io::Result<Self> {
-        let header = reader.read_header()?;
-        let max_records = get_max_records_limit();
-        let mut parse_errors = 0;
-        let mut records_read = 0;
-        let mut sorter =
-            RecordExternalSorter::new(header.clone(), SortFormat::Vcf, RecordOrder::Natural);
-
-        for result in reader.record_bufs(&header) {
-            if let Some(limit) = max_records
-                && records_read >= limit
-            {
-                tracing::info!(limit, "reached max_records limit, stopping read");
-                break;
-            }
-            match result {
-                Ok(record) => {
-                    sorter.push(record)?;
-                    records_read += 1;
-                }
-                Err(e) => {
-                    parse_errors += 1;
-                    tracing::warn!("failed to read VCF record: {}", e);
-                }
-            }
-        }
-
-        let records = sorter.finish()?;
-
-        Ok(Self {
-            records,
-            initial_parse_errors: parse_errors,
-            initial_stats_synced: false,
-        })
-    }
-
+    /// Contigs follow the reference when there is one, natural chromosome order otherwise.
     pub fn new<R: BufRead>(
         mut reader: vcf::io::Reader<R>,
-        reference: &ReferenceGenome,
+        reference: Option<&ReferenceGenome>,
     ) -> io::Result<Self> {
         let header = reader.read_header()?;
         let max_records = get_max_records_limit();
         let mut parse_errors = 0;
         let mut records_read = 0;
-        let order = RecordOrder::from_reference(reference);
+        let mut undescribed_filters = BTreeSet::new();
+        let order = reference.map_or(RecordOrder::Natural, RecordOrder::from_reference);
         let mut sorter = RecordExternalSorter::new(header.clone(), SortFormat::Vcf, order);
 
         for result in reader.record_bufs(&header) {
@@ -522,6 +489,14 @@ impl VcfSource {
             }
             match result {
                 Ok(record) => {
+                    for filter in record.filters().as_ref() {
+                        if filter != "PASS"
+                            && !header.filters().contains_key(filter)
+                            && !undescribed_filters.contains(filter)
+                        {
+                            undescribed_filters.insert(filter.clone());
+                        }
+                    }
                     sorter.push(record)?;
                     records_read += 1;
                 }
@@ -536,6 +511,7 @@ impl VcfSource {
 
         Ok(Self {
             records,
+            undescribed_filters,
             initial_parse_errors: parse_errors,
             initial_stats_synced: false,
         })
