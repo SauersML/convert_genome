@@ -8,7 +8,7 @@ use crate::dtc::{Allele as DtcAllele, Record as DtcRecord};
 use crate::external_sort::{
     DtcExternalSorter, DtcOrder, RecordExternalSorter, RecordOrder, SortFormat, SortedRecordIter,
 };
-use crate::reference::ReferenceGenome;
+use crate::reference::{ReferenceGenome, canonical_key};
 use clap::ValueEnum;
 
 /// Get optional max records limit from environment variable.
@@ -213,8 +213,9 @@ impl DtcSource {
                 return Ok(None);
             }
         } else {
-            // No reference: pass through chromosome name (normalized slightly)
-            record.chromosome.clone()
+            // No reference to name the contig: ploidy and liftover still need a
+            // vendor's 23 to read as X.
+            canonical_key(&record.chromosome).into_owned()
         };
 
         // Validate position

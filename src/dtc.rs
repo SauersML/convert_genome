@@ -47,8 +47,11 @@ pub struct Record {
 }
 
 impl Record {
+    /// True when no allele was called, in any vendor's spelling (`--`, `00`, `0/0`).
     pub fn is_missing(&self) -> bool {
-        self.genotype.trim().is_empty() || self.genotype == "--"
+        parse_genotype(&self.genotype)
+            .iter()
+            .all(|allele| *allele == Allele::Missing)
     }
 
     pub fn parse_alleles(&self) -> Result<Vec<Allele>, crate::conversion::RecordConversionError> {

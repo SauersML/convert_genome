@@ -640,4 +640,42 @@ mod tests {
         let sex = infer_sex_from_records(&records, "GRCh38").unwrap();
         assert_eq!(sex, Sex::Unknown);
     }
+
+    /// 200 autosomal sites and 200 on X outside the pseudoautosomal regions, every
+    /// fourth autosomal one heterozygous, plus 50 male-specific Y sites if asked for.
+    fn sex_records(x_is_diploid: bool, y_genotype: Option<&str>) -> Vec<DtcRecord> {
+        let record = |chromosome: &str, position: u64, genotype: &str| DtcRecord {
+            id: None,
+            chromosome: chromosome.to_string(),
+            position,
+            genotype: genotype.to_string(),
+            metrics: None,
+        };
+        let call = |i: u64, may_be_het: bool| match may_be_het && i % 4 == 0 {
+            true => "A/G",
+            false => "A/A",
+        };
+        let mut records = Vec::new();
+        for i in 0..200 {
+            records.push(record("1", 1_000_000 + i, call(i, true)));
+            records.push(record("23", 50_000_000 + i, call(i, x_is_diploid)));
+        }
+        if let Some(genotype) = y_genotype {
+            for i in 0..50 {
+                records.push(record("24", 15_000_000 + i, genotype));
+            }
+        }
+        records
+    }
+
+    #[test]
+    fn slash_separated_y_no_calls_are_not_y_calls() {
+        // AncestryDNA writes a no-call as two zeros, read here as 0/0.
+        let sex = |x_is_diploid, y| {
+            infer_sex_from_records(&sex_records(x_is_diploid, Some(y)), "GRCh37").unwrap()
+        };
+        assert_eq!(sex(true, "0/0"), Sex::Female);
+        assert_eq!(sex(true, "--"), Sex::Female);
+        assert_eq!(sex(false, "A/A"), Sex::Male);
+    }
 }

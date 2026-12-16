@@ -10,9 +10,12 @@ use rust_lapper::{Interval, Lapper};
 use url::Url;
 
 use crate::input::VariantSource;
-use crate::reference::ReferenceGenome;
+use crate::reference::{ReferenceGenome, canonical_key};
 use crate::remote::fetch_remote_resource;
 use crate::vcf_utils::remap_sample_genotypes;
+
+/// Length of the revised Cambridge sequence, the mitochondrion of GRCh37, GRCh38 and arrays.
+const RCRS_LENGTH: u64 = 16_569;
 
 /// Represents the strand of a genomic region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,14 +284,17 @@ impl ChainMap {
     ///
     /// Fails closed: ambiguous mappings (multiple chain hits) are rejected.
     pub fn lift(&self, chrom: &str, pos: u64) -> Result<(String, u64, Strand), LiftoverError> {
-        // Try normalized chrom names (no allocations in hot loop).
-        let intervals = self
-            .map
-            .get(chrom)
-            .or_else(|| self.map.get(chrom.trim_start_matches("chr")))
-            .ok_or(LiftoverError::Unmapped)?;
-
+        let intervals = self.intervals(chrom).ok_or(LiftoverError::Unmapped)?;
         self.lift_with_intervals(intervals, pos)
+    }
+
+    fn intervals(&self, chrom: &str) -> Option<&Arc<Lapper<u64, ChainMapping>>> {
+        self.map
+            .get(chrom)
+            .or_else(|| match canonical_key(chrom).as_ref() {
+                "MT" => self.map.get("chrM"),
+                key => self.map.get(key),
+            })
     }
 
     fn lift_with_intervals(
@@ -464,6 +470,14 @@ impl<S: VariantSource> VariantSource for LiftoverAdapter<S> {
                 continue;
             }
 
+            // GRCh37 and GRCh38 share the mitochondrial sequence that arrays report on, but UCSC's
+            // hg19 has an older one as `chrM`, and its chain would shift these positions.
+            let is_shared_mitochondrion = chrom_str == "MT"
+                && self
+                    .target_reference
+                    .contig(chrom_str)
+                    .is_some_and(|contig| contig.length == RCRS_LENGTH);
+
             // If the record is a DTC placeholder (REF=N) and we have a source reference,
             // pre-fill REF from the source build and optionally complement alleles if they
             // only match the source reference base after complementation.
@@ -536,23 +550,18 @@ impl<S: VariantSource> VariantSource for LiftoverAdapter<S> {
             {
                 Arc::clone(intervals)
             } else {
-                let trimmed = chrom_str.trim_start_matches("chr");
-                let (key_used, intervals) = match self.chain.map.get(chrom_str) {
-                    Some(v) => (chrom_str, Arc::clone(v)),
-                    None => match self.chain.map.get(trimmed) {
-                        Some(v) => (trimmed, Arc::clone(v)),
-                        None => {
-                            summary.liftover_unmapped += 1;
-                            continue;
-                        }
-                    },
+                let Some(intervals) = self.chain.intervals(chrom_str).cloned() else {
+                    summary.liftover_unmapped += 1;
+                    continue;
                 };
-                self.last_chrom_key = Some(key_used.to_string());
+                self.last_chrom_key = Some(chrom.clone());
                 self.last_intervals = Some(Arc::clone(&intervals));
                 intervals
             };
 
-            let (new_chrom, new_pos_0, strand) = if is_snp {
+            let (new_chrom, new_pos_0, strand) = if is_shared_mitochondrion && !is_symbolic {
+                (chrom.clone(), pos_0, Strand::Forward)
+            } else if is_snp {
                 // Attempt lift with explicit error handling
                 let lift_result = self.chain.lift_with_intervals(&intervals, pos_0);
                 match lift_result {

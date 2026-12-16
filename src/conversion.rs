@@ -245,24 +245,21 @@ fn build_dtc_like_source(
     format: crate::input::InputFormat,
     config: &ConversionConfig,
     reference: &Option<ReferenceGenome>,
-    liftover_active: bool,
+    lifted_from: Option<&str>,
     inferred_strand: Option<crate::source_ref::InferredStrand>,
 ) -> Result<Box<dyn crate::input::VariantSource>> {
     let reader = crate::smart_reader::open_input(&config.input)
         .with_context(|| format!("failed to open input {}", config.input.display()))?;
 
-    // If liftover is active, we do NOT provide the reference to DtcSource
-    // (this prevents validation against the wrong genome; records emit an 'N'
-    // ref), and we skip PAR-boundary ploidy checks because config.par_boundaries
-    // are in target coordinates while the source operates in source coordinates.
-    let dtc_reference = if liftover_active {
-        None
-    } else {
-        reference.clone()
-    };
+    // The target reference and pseudoautosomal boundaries do not apply to records that
+    // will be lifted: these get an 'N' ref and the boundaries of their own build.
+    let mut dtc_reference = reference.clone();
     let mut source_config = config.clone();
-    if liftover_active {
-        source_config.par_boundaries = None;
+    if let Some(source_build) = lifted_from {
+        dtc_reference = None;
+        if config.par_boundaries.is_some() {
+            source_config.par_boundaries = ParBoundaries::new(source_build);
+        }
     }
 
     let source = if matches!(format, crate::input::InputFormat::GenomeStudio) {
@@ -809,13 +806,14 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
     let header = build_header(&config, reference.as_ref(), input_header.as_ref())?;
 
     // Instantiate Source Iterator
+    let lifted_from = liftover_chain.as_ref().and(inferred_build_opt.as_deref());
     let mut source: Box<dyn crate::input::VariantSource> = match config.input_format {
         crate::input::InputFormat::Dtc | crate::input::InputFormat::GenomeStudio => {
             build_dtc_like_source(
                 config.input_format,
                 &config,
                 &reference,
-                liftover_chain.is_some(),
+                lifted_from,
                 inferred_strand,
             )?
         }
@@ -854,7 +852,7 @@ pub fn convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary> {
                         format,
                         &config,
                         &reference,
-                        liftover_chain.is_some(),
+                        lifted_from,
                         inferred_strand,
                     )?
                 }
