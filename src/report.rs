@@ -94,6 +94,8 @@ pub struct SampleInfo {
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildDetection {
     pub detected_build: String,
+    /// Percentage of the compared sites, all of which differ between the builds, at which GRCh37
+    /// has the input's base.
     pub hg19_match_rate: f64,
     pub hg38_match_rate: f64,
     /// 0..=1 confidence in `detected_build` (winning rate / sum of both rates).

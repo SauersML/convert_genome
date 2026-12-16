@@ -2,6 +2,7 @@
 //!
 //! The build comes from comparing bases with GRCh37 and GRCh38, the sex from the `infer_sex` crate.
 
+use std::io;
 use std::path::Path;
 
 use anyhow::Result;
@@ -18,11 +19,8 @@ use crate::input::{InputFormat, VariantFile};
 use crate::reference::{ReferenceError, canonical_key};
 use crate::source_ref::{canonical_build, load_source_reference};
 
-/// Sites compared with both builds; the match rates settle long before this many.
+/// Telling sites compared; the match rates settle long before this many.
 const BUILD_DETECTION_SITES: usize = 1000;
-/// Chromosome 1 starts with the same 177 kb in GRCh37 and GRCh38. The first sites of a large cohort
-/// can all lie there.
-const SHARED_START_OF_CHR1: u64 = 200_000;
 
 /// Matches credited to each build up front, so that a few sites cannot look decisive.
 const PRIOR_MATCHES: f64 = 50.0;
@@ -40,6 +38,7 @@ pub struct BuildDetectionResult {
     /// Percentage of the sites at which the build has the input's base, on its better strand.
     pub hg19_match_rate: f64,
     pub hg38_match_rate: f64,
+    /// Compared sites. All of them read differently in the two builds.
     pub sites: usize,
     pub hg19_matches: StrandMatches,
     pub hg38_matches: StrandMatches,
@@ -72,9 +71,9 @@ fn finding(detection: Option<&BuildDetectionResult>) -> String {
     };
     let (hg19, hg38) = (detection.hg19_matches, detection.hg38_matches);
     format!(
-        "Of {} positions checked, GRCh37 (hg19) has the file's letters at {} as written and at {} \
-         on the opposite strand; GRCh38 (hg38) at {} and {}. To be sure, one build has to match \
-         clearly better, over at least a few dozen positions.",
+        "Of {} positions checked where the two builds differ, GRCh37 (hg19) has the file's \
+         letters at {} as written and at {} on the opposite strand; GRCh38 (hg38) at {} and {}. \
+         To be sure, one build has to match clearly better, over at least a few dozen positions.",
         detection.sites, hg19.plus, hg19.minus, hg38.plus, hg38.minus
     )
 }
@@ -197,84 +196,106 @@ impl SexEvidence {
     }
 }
 
-/// Compare bases (contig, position, base) with both builds.
+/// How often each build has the input's base, over the sites that tell the two apart.
+///
+/// Both builds have long stretches in common, where any file fits both: the first 39.6 Mb of
+/// chromosome 9, for one.
 ///
 /// Each build is scored on its better strand. A minus-strand file has its own build's bases only
-/// once they are complemented, and would otherwise look like the wrong build, which has the
-/// same base at a quarter of the sites by chance.
-fn detect_build_from_sites(sites: &[(String, u64, char)]) -> Result<Option<BuildDetectionResult>> {
-    if sites.is_empty() {
-        return Ok(None);
+/// once they are complemented, and would otherwise look like the wrong build.
+struct BuildEvidence {
+    /// GRCh37 and GRCh38.
+    references: [ReferenceGenome; 2],
+    matches: [StrandMatches; 2],
+    sites: usize,
+}
+
+impl BuildEvidence {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            references: [
+                load_source_reference("GRCh37")?,
+                load_source_reference("GRCh38")?,
+            ],
+            matches: Default::default(),
+            sites: 0,
+        })
     }
-    let matches_with = |build: &str| -> Result<StrandMatches> {
-        let reference = load_source_reference(build)?;
-        let mut matches = StrandMatches::default();
-        for (chrom, position, base) in sites {
-            match reference.base(chrom, *position) {
-                Ok(expected) => {
-                    matches.plus += usize::from(expected == *base);
-                    matches.minus += usize::from(complement(expected) == *base);
-                }
+
+    /// Whether more sites are needed after this one.
+    fn add(&mut self, chrom: &str, position: u64, base: char) -> Result<bool, ReferenceError> {
+        let mut expected = [None; 2];
+        for (expected, reference) in expected.iter_mut().zip(&self.references) {
+            *expected = match reference.base(chrom, position) {
+                Ok(base) => Some(base),
                 Err(
                     ReferenceError::UnknownContig { .. }
                     | ReferenceError::PositionOutOfBounds { .. },
-                ) => {}
-                Err(error) => return Err(error.into()),
+                ) => None,
+                Err(error) => return Err(error),
+            };
+        }
+        if expected[0] != expected[1] {
+            self.sites += 1;
+            for (matches, expected) in self.matches.iter_mut().zip(expected) {
+                matches.plus += usize::from(expected == Some(base));
+                matches.minus += usize::from(expected.map(complement) == Some(base));
             }
         }
-        Ok(matches)
-    };
-    let hg19_matches = matches_with("GRCh37")?;
-    let hg38_matches = matches_with("GRCh38")?;
-    let rate =
-        |build: StrandMatches| 100.0 * build.plus.max(build.minus) as f64 / sites.len() as f64;
-    let hg19_match_rate = rate(hg19_matches);
-    let hg38_match_rate = rate(hg38_matches);
-    tracing::info!(
-        "Build detection: {} sites, hg19={hg19_match_rate:.1}%, hg38={hg38_match_rate:.1}%",
-        sites.len()
-    );
+        Ok(self.sites < BUILD_DETECTION_SITES)
+    }
 
-    let detected_build = if hg19_match_rate > hg38_match_rate {
-        "GRCh37"
-    } else {
-        "GRCh38"
-    };
-    Ok(Some(BuildDetectionResult {
-        detected_build: detected_build.to_string(),
-        hg19_match_rate,
-        hg38_match_rate,
-        sites: sites.len(),
-        hg19_matches,
-        hg38_matches,
-    }))
+    /// `None` without any telling site.
+    fn result(self) -> Option<BuildDetectionResult> {
+        let Self { matches, sites, .. } = self;
+        if sites == 0 {
+            return None;
+        }
+        let [hg19_match_rate, hg38_match_rate] =
+            matches.map(|build| 100.0 * build.plus.max(build.minus) as f64 / sites as f64);
+        tracing::info!(
+            "Build detection: {sites} sites that differ, hg19={hg19_match_rate:.1}%, \
+             hg38={hg38_match_rate:.1}%"
+        );
+        let detected_build = if hg19_match_rate > hg38_match_rate {
+            "GRCh37"
+        } else {
+            "GRCh38"
+        };
+        let [hg19_matches, hg38_matches] = matches;
+        Some(BuildDetectionResult {
+            detected_build: detected_build.to_string(),
+            hg19_match_rate,
+            hg38_match_rate,
+            sites,
+            hg19_matches,
+            hg38_matches,
+        })
+    }
 }
 
 /// Detect the build of a VCF or BCF from the REF bases of its SNVs outside the mitochondrion.
 ///
-/// Returns `None` when it has none.
+/// Returns `None` when none of them lies where the two builds differ.
 pub fn detect_build_from_variant_file(
     path: &Path,
     format: InputFormat,
 ) -> Result<Option<BuildDetectionResult>> {
-    let mut sites = Vec::new();
+    let mut evidence = BuildEvidence::new()?;
     VariantFile::open(path, format)?.for_each(|record| {
         let chrom = record.reference_sequence_name();
         if let Some(start) = record.variant_start()
             && let [base] = record.reference_bases().to_ascii_uppercase().as_bytes()
             && b"ACGT".contains(base)
             && canonical_key(chrom) != "MT"
-            && (canonical_key(chrom) != "1" || usize::from(start) as u64 > SHARED_START_OF_CHR1)
         {
-            sites.push((
-                chrom.to_string(),
-                usize::from(start) as u64,
-                char::from(*base),
-            ));
+            return evidence
+                .add(chrom, usize::from(start) as u64, char::from(*base))
+                .map_err(io::Error::other);
         }
-        Ok(sites.len() < BUILD_DETECTION_SITES)
+        Ok(true)
     })?;
-    detect_build_from_sites(&sites)
+    Ok(evidence.result())
 }
 
 /// Infer the sex, with its evidence, from the first sample of a VCF or BCF.
@@ -301,19 +322,18 @@ pub fn infer_sex_detail_from_variant_file(
 /// base. A heterozygous call does not say which of its bases that is, and the mitochondrial
 /// sequence is the same in both builds.
 pub fn detect_build_from_dtc(records: &[DtcRecord]) -> Result<BuildDetectionResult> {
-    let sites: Vec<_> = records
-        .iter()
-        .filter(|record| canonical_key(&record.chromosome) != "MT")
-        .filter_map(|record| match &dtc::parse_genotype(&record.genotype)[..] {
-            [Allele::Base(a), Allele::Base(b)] if a == b && a.len() == 1 => {
-                let base = char::from(a.as_bytes()[0]);
-                Some((record.chromosome.clone(), record.position, base))
-            }
-            _ => None,
-        })
-        .take(BUILD_DETECTION_SITES)
-        .collect();
-    detect_build_from_sites(&sites)?.ok_or_else(|| UnclearBuild(None).into())
+    let mut evidence = BuildEvidence::new()?;
+    for record in records {
+        if let [Allele::Base(a), Allele::Base(b)] = &dtc::parse_genotype(&record.genotype)[..]
+            && a == b
+            && let [base] = a.as_bytes()
+            && canonical_key(&record.chromosome) != "MT"
+            && !evidence.add(&record.chromosome, record.position, char::from(*base))?
+        {
+            break;
+        }
+    }
+    evidence.result().ok_or_else(|| UnclearBuild(None).into())
 }
 
 /// Classify chromosome string into Chromosome enum for infer_sex.

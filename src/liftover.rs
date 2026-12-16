@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use noodles::vcf::variant::record_buf::RecordBuf;
 use rust_lapper::{Interval, Lapper};
 
@@ -74,6 +74,26 @@ struct ChainBlock {
     dest_size: u64,
 }
 
+/// The chain that is being read.
+struct OpenChain {
+    source_contig: String,
+    next: ChainBlock,
+    /// Where the chain ends in source and destination.
+    end: [u64; 2],
+}
+
+impl OpenChain {
+    /// In a cut or damaged file, the blocks of a chain do not reach its end.
+    fn close(self) -> Result<()> {
+        ensure!(
+            [self.next.source_start, self.next.dest_start] == self.end,
+            "chain {} is incomplete",
+            self.next.chain_id
+        );
+        Ok(())
+    }
+}
+
 /// A block's place on the forward strand of the destination.
 fn landing(block: &Interval<u64, ChainBlock>) -> Range<u64> {
     let start = block.val.dest_start;
@@ -125,8 +145,7 @@ impl ChainMap {
     /// Parse chain file content.
     pub fn from_reader<R: BufRead>(reader: R) -> Result<Self> {
         let mut blocks: HashMap<String, Vec<Interval<u64, ChainBlock>>> = HashMap::new();
-        // The source contig of the current chain, and its next block.
-        let mut chain: Option<(String, ChainBlock)> = None;
+        let mut chain: Option<OpenChain> = None;
 
         for line in reader.lines() {
             let line = line?;
@@ -141,16 +160,16 @@ impl ChainMap {
                     _,
                     _,
                     t_start,
-                    _,
+                    t_end,
                     q_name,
                     q_size,
                     q_strand,
                     q_start,
-                    _,
+                    q_end,
                     id,
                     ..,
                 ] => {
-                    let block = ChainBlock {
+                    let next = ChainBlock {
                         chain_id: id.parse()?,
                         chain_score: score.parse()?,
                         source_start: t_start.parse()?,
@@ -159,20 +178,37 @@ impl ChainMap {
                         dest_strand: Strand::from_char(q_strand.chars().next().unwrap())?,
                         dest_size: q_size.parse()?,
                     };
-                    chain = Some((t_name.to_string(), block));
+                    let opened = OpenChain {
+                        source_contig: t_name.to_string(),
+                        next,
+                        end: [t_end.parse()?, q_end.parse()?],
+                    };
+                    if let Some(read) = chain.replace(opened) {
+                        read.close()?;
+                    }
                 }
-                ["chain", ..] => {}
+                ["chain", ..] => bail!("cannot read the chain line '{line}'"),
                 // The length of a block, then the gaps to the next one in source and destination.
                 [size, ref gaps @ ..] => {
-                    let Some((contig, next)) = &mut chain else {
-                        continue;
+                    let Some(OpenChain {
+                        source_contig,
+                        next,
+                        ..
+                    }) = &mut chain
+                    else {
+                        bail!("the line '{line}' belongs to no chain");
                     };
-                    let size: u64 = size.parse()?;
-                    blocks.entry(contig.clone()).or_default().push(Interval {
-                        start: next.source_start,
-                        stop: next.source_start + size,
-                        val: next.clone(),
-                    });
+                    let size: u64 = size
+                        .parse()
+                        .with_context(|| format!("cannot read the line '{line}'"))?;
+                    blocks
+                        .entry(source_contig.clone())
+                        .or_default()
+                        .push(Interval {
+                            start: next.source_start,
+                            stop: next.source_start + size,
+                            val: next.clone(),
+                        });
                     next.source_start += size;
                     next.dest_start += size;
                     if let [source_gap, dest_gap, ..] = gaps {
@@ -181,6 +217,10 @@ impl ChainMap {
                     }
                 }
             }
+        }
+
+        if let Some(read) = chain {
+            read.close()?;
         }
 
         let mut map = HashMap::new();
@@ -347,8 +387,20 @@ impl ChainRegistry {
         cache_download(&url, &cache_path)?;
 
         tracing::info!("Loading chain file: {}", cache_path.display());
-        ChainMap::load(&cache_path)
-            .with_context(|| format!("failed to load chain file {}", cache_path.display()))
+        let load = || {
+            let chain = ChainMap::load(&cache_path)?;
+            // A file that is cut between two chains.
+            for chrom in (1..=22).map(|n| n.to_string()).chain(["X".into(), "Y".into()]) {
+                ensure!(chain.blocks(&chrom).is_some(), "chromosome {chrom} is missing");
+            }
+            Ok(chain)
+        };
+        load().with_context(|| {
+            format!(
+                "cannot use the chain file {}; once it is deleted, the next run downloads it again",
+                cache_path.display()
+            )
+        })
     }
 }
 
@@ -743,7 +795,7 @@ mod tests {
     #[test]
     fn test_chain_map_loading() {
         let dir = TempDir::new().unwrap();
-        let chain_content = "chain 100 chr1 1000 + 0 1000 chr1 1000 + 0 1000 1\n100 0 0\n";
+        let chain_content = "chain 100 chr1 1000 + 0 100 chr1 1000 + 0 100 1\n100\n";
         let chain_path = create_dummy_chain(&dir, "test.chain", chain_content);
 
         let chain_map = ChainMap::load(chain_path).unwrap();
@@ -751,6 +803,30 @@ mod tests {
         let lapper = chain_map.map.get("chr1").unwrap();
         assert_eq!(lapper.len(), 1);
         assert_eq!(&*lapper.iter().next().unwrap().val.dest_chrom, "chr1");
+    }
+
+    #[test]
+    fn a_cut_or_damaged_chain_file_is_an_error() {
+        const FIRST: &str = "chain 100 chr1 1000 + 0 100 chr1 1000 + 200 310 1\n40 0 10\n60\n\n";
+        const SECOND: &str = "chain 90 chr2 1000 + 0 50 chr2 1000 + 0 50 2\n50\n";
+        let error = |content: String| {
+            let read = ChainMap::from_reader(content.as_bytes());
+            read.err().map(|error| error.to_string())
+        };
+        assert_eq!(error(format!("{FIRST}{SECOND}")), None);
+        for (content, message) in [
+            (format!("{FIRST}chain 12 not a number\n"), "cannot read"),
+            // Without the check, the second chain's blocks would be added to the first.
+            (format!("{FIRST}chain 90 chr2\n50\n"), "cannot read"),
+            (FIRST.replace("60\n", "") + SECOND, "chain 1 is incomplete"),
+            (FIRST.replace("60\n", "6"), "chain 1 is incomplete"),
+            (FIRST.replace("40 0 10", "40 0 1"), "chain 1 is incomplete"),
+            (FIRST.replace("60\n", "6?\n"), "cannot read"),
+            ("50\n".to_string(), "belongs to no chain"),
+        ] {
+            let error = error(content.clone()).unwrap_or_default();
+            assert!(error.contains(message), "{content}: {error}");
+        }
     }
 
     #[test]
@@ -1101,7 +1177,14 @@ mod tests {
     #[test]
     fn chains_are_found_under_any_build_name_and_unknown_pairs_are_errors() {
         let dir = TempDir::new().unwrap();
-        create_dummy_chain(&dir, "hg19ToHg38.over.chain", SAME_STRAND);
+        let chains: String = (1..=22)
+            .map(|n| n.to_string())
+            .chain(["X".into(), "Y".into()])
+            .map(|name| SAME_STRAND.replace("chr1", &format!("chr{name}")) + "\n")
+            .collect();
+        create_dummy_chain(&dir, "hg19ToHg38.over.chain", &chains);
+        let cut = chains.split_once("chain 1000 chrY").unwrap().0;
+        create_dummy_chain(&dir, "hg38ToHg19.over.chain", cut);
         let registry = ChainRegistry {
             cache_dir: dir.path().to_path_buf(),
         };
@@ -1114,5 +1197,10 @@ mod tests {
             assert!(chain.lift("1", 5).is_ok(), "{source} -> {target}");
         }
         assert!(registry.get_chain("GRCh37", "T2T-CHM13v2.0").is_err());
+        let error = registry.get_chain("GRCh38", "GRCh37").err().unwrap();
+        assert!(
+            format!("{error:#}").ends_with("chromosome Y is missing"),
+            "{error:#}"
+        );
     }
 }

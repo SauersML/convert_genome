@@ -3,12 +3,12 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use assert_fs::{TempDir, prelude::*};
 use convert_genome::cli::Sex;
-use convert_genome::conversion::ConversionConfig;
-use convert_genome::inference::detect_build_from_variant_file;
+use convert_genome::conversion::{ConversionConfig, DEFAULT_MIN_BUILD_CONFIDENCE};
+use convert_genome::dtc::Record;
+use convert_genome::inference::{detect_build_from_dtc, detect_build_from_variant_file};
 use convert_genome::input::InputFormat;
 use convert_genome::liftover::ChainRegistry;
 use convert_genome::reference::ReferenceGenome;
-use convert_genome::source_ref::canonical_build;
 use convert_genome::{ConversionSummary, OutputFormat, convert_dtc_file};
 use serial_test::serial;
 
@@ -168,28 +168,51 @@ fn a_call_keeps_its_bases_where_the_builds_read_different_ones() -> Result<()> {
     Ok(())
 }
 
-/// A large cohort can have more than the sites that detection looks at on the first 177 kb of
-/// chromosome 1, which are the same in both builds.
+/// Several chromosomes start with a stretch that is the same in both builds, and a file can have
+/// more sites there than detection compares.
 #[test]
 #[serial]
-fn the_shared_start_of_chromosome_1_does_not_use_up_the_sites_for_detection() -> Result<()> {
+fn sites_that_are_the_same_in_both_builds_do_not_count_for_detection() -> Result<()> {
     let temp = TempDir::new()?;
-    let (hg19, hg38) = ensure_reference_paths()?;
-    let hg19 = ReferenceGenome::open(&hg19, None)?;
-    let hg38 = ReferenceGenome::open(&hg38, None)?;
-    let telling = find_positions_with_base_diff(&hg19, &hg38, None, "chr1", 20)?;
-    let positions: Vec<u64> = (20_001..170_001).step_by(100).chain(telling).collect();
-    let refs = positions
-        .iter()
-        .map(|position| Ok(hg19.base("chr1", *position)?.to_ascii_uppercase()))
-        .collect::<Result<Vec<_>>>()?;
     let input = temp.child("input.vcf");
-    write_vcf(input.path(), "chr1", &positions, &refs)?;
-
-    let detection = detect_build_from_variant_file(input.path(), InputFormat::Vcf)?.unwrap();
-    assert_eq!((detection.sites, detection.hg19_matches.plus), (20, 20));
-    assert_eq!(detection.hg38_matches.plus, 0);
-    assert_eq!(canonical_build(&detection.detected_build), Some("GRCh37"));
+    let (hg19, hg38) = ensure_reference_paths()?;
+    for (path, build) in [(hg19, "GRCh37"), (hg38, "GRCh38")] {
+        let reference = ReferenceGenome::open(&path, None)?;
+        for chrom in ["chr1", "chr9", "chr18"] {
+            let shared = (20_001..).step_by(100).take(1_500);
+            let telling = (75_000_001..).step_by(101).take(200);
+            let mut positions = Vec::new();
+            let mut refs = Vec::new();
+            for position in shared.chain(telling) {
+                let base = reference.base(chrom, position)?;
+                if "ACGT".contains(base) {
+                    positions.push(position);
+                    refs.push(base);
+                }
+            }
+            write_vcf(input.path(), chrom, &positions, &refs)?;
+            let from_vcf = detect_build_from_variant_file(input.path(), InputFormat::Vcf)?;
+            let export: Vec<Record> = positions
+                .iter()
+                .zip(&refs)
+                .map(|(position, base)| Record {
+                    id: None,
+                    chromosome: chrom.to_string(),
+                    position: *position,
+                    genotype: format!("{base}{base}"),
+                    metrics: None,
+                })
+                .collect();
+            for detection in [from_vcf.unwrap(), detect_build_from_dtc(&export)?] {
+                assert_eq!(detection.detected_build, build, "{chrom}: {detection:?}");
+                assert!((100..=200).contains(&detection.sites), "{chrom}: {detection:?}");
+                assert!(
+                    detection.build_confidence() > DEFAULT_MIN_BUILD_CONFIDENCE,
+                    "{chrom}: {detection:?}"
+                );
+            }
+        }
+    }
     Ok(())
 }
 

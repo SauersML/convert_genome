@@ -1928,8 +1928,9 @@ mod tests {
         assert!(error.is::<UnclearBuild>());
         assert!(
             error.to_string().contains(
-                "Of 1000 positions checked, GRCh37 (hg19) has the file's letters at 41 as written \
-                 and at 281 on the opposite strand; GRCh38 (hg38) at 280 and 42."
+                "Of 1000 positions checked where the two builds differ, GRCh37 (hg19) has the \
+                 file's letters at 41 as written and at 281 on the opposite strand; GRCh38 (hg38) \
+                 at 280 and 42."
             ),
             "{error}"
         );
