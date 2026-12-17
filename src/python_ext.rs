@@ -84,7 +84,6 @@ fn convert(
         include_reference_sites: !variants_only,
         set_failed_calls_missing,
         alleles_as_written,
-        par_boundaries: crate::reference::ParBoundaries::new(assembly),
         standardize,
         panel,
         input_build,
@@ -121,6 +120,7 @@ fn convert(
     )?;
     d.set_item("liftover_contig_missing", summary.liftover_contig_missing)?;
     d.set_item("liftover_contradictory", summary.liftover_contradictory)?;
+    d.set_item("sex", summary.sex.map(sex_to_str))?;
     Ok(d.into())
 }
 

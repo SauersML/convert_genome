@@ -9,7 +9,11 @@ const TOO_FEW: &str = "below the minimum";
 const UNREADABLE: &str = "failed to parse";
 
 /// Convert an array file of GRCh38, with the limits of the program unless `min_emitted` is given.
-fn convert(input: &[u8], min_emitted: Option<usize>) -> Result<ConversionSummary> {
+fn convert(
+    input: &[u8],
+    min_emitted: Option<usize>,
+    alleles_as_written: bool,
+) -> Result<ConversionSummary> {
     let dir = tempfile::tempdir()?;
     let write = |name: &str, contents: &[u8]| {
         let path = dir.path().join(name);
@@ -21,6 +25,7 @@ fn convert(input: &[u8], min_emitted: Option<usize>) -> Result<ConversionSummary
         input_format: InputFormat::Dtc,
         reference_fasta: Some(reference),
         sex: Some(Sex::Female),
+        alleles_as_written,
         input_build: Some("GRCh38".into()),
         min_build_confidence: 0.0,
         ..ConversionConfig::new(write("input.csv", input)?, output.clone())
@@ -49,20 +54,26 @@ fn inputs_that_are_no_genome_are_refused() {
         ),
     ];
     for (name, input, reasons) in cases {
-        let error = convert(&input, None).unwrap_err().to_string();
+        let error = convert(&input, None, false).unwrap_err().to_string();
         let is_expected = reasons.iter().any(|reason| error.contains(reason));
         assert!(is_expected, "{name}: {error}");
     }
 }
 
+/// The genotypes of a reversed file would come out as the wrong bases.
 #[test]
-fn a_small_file_needs_a_lower_limit() {
+fn a_small_file_needs_a_lower_limit_and_a_known_strand() {
     let rows: String = (1..=20)
         .map(|pos| format!("rs{pos}\t1\t{pos}\tAA\n"))
         .collect();
     let input = format!("# rsid\tchromosome\tposition\tgenotype\n{rows}");
-    let error = convert(input.as_bytes(), None).unwrap_err().to_string();
-    assert!(error.contains(TOO_FEW), "{error}");
-    let summary = convert(input.as_bytes(), Some(1)).unwrap();
+    for (min_emitted, as_written, expected) in [
+        (None, true, TOO_FEW),
+        (Some(1), false, "--alleles-as-written"),
+    ] {
+        let error = convert(input.as_bytes(), min_emitted, as_written).unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
+    let summary = convert(input.as_bytes(), Some(1), true).unwrap();
     assert!(summary.emitted_records > 0);
 }

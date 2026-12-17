@@ -502,9 +502,9 @@ pub struct LiftoverAdapter<S> {
     source: S,
     chain: Arc<ChainMap>,
     target_reference: ReferenceGenome,
-    /// Whether mitochondrial positions are on the revised Cambridge sequence whatever the input
-    /// calls the contig, as arrays report them.
-    mitochondrion_is_rcrs: bool,
+    /// The length of the mitochondrial sequence that the input is numbered on. If it is not known,
+    /// mitochondrial records are not lifted.
+    mitochondrion_length: Option<u64>,
     source_reference: Option<ReferenceGenome>,
     changed_sites: Option<ChangedSites>,
     /// The records of sites that several parts of the source land on, by chain. They wait for the
@@ -519,13 +519,13 @@ impl<S> LiftoverAdapter<S> {
         source: S,
         chain: Arc<ChainMap>,
         target_reference: ReferenceGenome,
-        mitochondrion_is_rcrs: bool,
+        mitochondrion_length: Option<u64>,
     ) -> Self {
         Self {
             source,
             chain,
             target_reference,
-            mitochondrion_is_rcrs,
+            mitochondrion_length,
             source_reference: None,
             changed_sites: None,
             shared: BTreeMap::new(),
@@ -552,7 +552,7 @@ impl<S> LiftoverAdapter<S> {
     /// revised sequence by convention.
     fn is_shared_mitochondrion(&self, chrom: &str) -> bool {
         canonical_key(chrom) == "MT"
-            && (self.mitochondrion_is_rcrs || !chrom.ends_with(['M', 'm']))
+            && (self.mitochondrion_length == Some(RCRS_LENGTH) || !chrom.ends_with(['M', 'm']))
             && self
                 .target_reference
                 .contig(chrom)
@@ -721,6 +721,10 @@ impl<S> LiftoverAdapter<S> {
         // An earlier lifting added it. Now the input has it.
         record.info_mut().as_mut().shift_remove(REFCHANGED_KEY);
         let chrom = record.reference_sequence_name().to_string();
+        if self.mitochondrion_length.is_none() && canonical_key(&chrom) == "MT" {
+            summary.liftover_ambiguous += 1;
+            return Ok(None);
+        }
         let start = record.variant_start().map(usize::from);
         let is_one_base = record.reference_bases().len() == 1;
         if !self.is_shared_mitochondrion(&chrom)
@@ -1053,7 +1057,7 @@ mod tests {
     fn lift_one(
         chain: &str,
         target: (&str, &str),
-        mitochondrion_is_rcrs: bool,
+        mitochondrion_length: u64,
         (contig, position): (&str, usize),
         (reference, alts): (&str, &[&str]),
         genotype: &str,
@@ -1080,7 +1084,7 @@ mod tests {
             OneRecord(Some(record)),
             Arc::new(ChainMap::from_reader(chain.as_bytes()).unwrap()),
             ReferenceGenome::open(&fasta, None).unwrap(),
-            mitochondrion_is_rcrs,
+            Some(mitochondrion_length),
         );
         let mut summary = crate::ConversionSummary::default();
         let Some(lifted) = adapter.next_variant(&mut summary) else {
@@ -1115,7 +1119,7 @@ mod tests {
         lift_one(
             chain,
             ("chr1", TARGET),
-            false,
+            RCRS_LENGTH,
             ("chr1", position),
             alleles,
             genotype,
@@ -1266,20 +1270,20 @@ mod tests {
     fn only_the_old_mitochondrial_sequence_is_lifted() {
         let target = "A".repeat(RCRS_LENGTH as usize);
         let chain = "chain 1000 chrM 16571 + 2 16571 chrM 16569 + 0 16569 1\n16569\n";
-        let lift = |contig, is_rcrs| {
+        let lift = |contig, length| {
             lift_one(
                 chain,
                 ("chrM", &target),
-                is_rcrs,
+                length,
                 (contig, 100),
                 ("A", &["G"]),
                 "1",
             )
             .unwrap()
         };
-        assert_eq!(lift("chrM", false), "chrM:98 A>G 1");
-        assert_eq!(lift("chrM", true), "chrM:100 A>G 1");
-        assert_eq!(lift("MT", false), "chrM:100 A>G 1");
+        assert_eq!(lift("chrM", 16_571), "chrM:98 A>G 1");
+        assert_eq!(lift("chrM", RCRS_LENGTH), "chrM:100 A>G 1");
+        assert_eq!(lift("MT", 16_571), "chrM:100 A>G 1");
     }
 
     #[test]

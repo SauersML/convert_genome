@@ -158,7 +158,6 @@ pub fn run() -> Result<()> {
         output_dir: cli.output_dir,
         output_format: cli.format,
         sample_id,
-        par_boundaries: crate::reference::ParBoundaries::new(&cli.assembly),
         assembly: cli.assembly,
         include_reference_sites: !cli.variants_only,
         set_failed_calls_missing: cli.set_failed_calls_missing,
@@ -183,6 +182,11 @@ pub fn run() -> Result<()> {
         }
     })?;
     print_summary(&summary);
+    if cli.sex.is_none() && summary.sex == Some(Sex::Unknown) {
+        println!(
+            "The sex could not be inferred. X was taken to have two copies and Y one, outside the pseudoautosomal regions. --sex names it."
+        );
+    }
     if summary.failed_filter_records > 0 {
         let names: Vec<_> = summary
             .failed_filters

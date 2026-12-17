@@ -18,7 +18,8 @@ counts = convert_genome.convert("23andme.txt", "out.vcf", assembly="GRCh38", inp
 print(counts["emitted_records"])
 ```
 
-`convert` settles the build and the sex itself if you leave them out. The code runs
+`convert` settles the build and the sex itself if you leave them out, and gives the sex
+back as `counts["sex"]`. The code runs
 inside the Python process, and other threads go on meanwhile. A failed conversion
 raises `RuntimeError`, a wrong option `ValueError`.
 

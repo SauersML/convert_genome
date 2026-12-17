@@ -1,7 +1,7 @@
 use crate::changed_sites::{ChangedSites, REFCHANGED_KEY};
 use crate::cli::Sex;
 use crate::reference::{
-    ParBoundaries, RCRS_LENGTH, UCSC_HG19_CHRM_LENGTH, canonical_key, contig_order,
+    ParBoundaries, RCRS_LENGTH, ReferenceError, UCSC_HG19_CHRM_LENGTH, canonical_key, contig_order,
 };
 use std::{
     collections::HashSet,
@@ -44,7 +44,7 @@ use time::{OffsetDateTime, macros::format_description};
 
 use crate::{
     ConversionSummary,
-    dtc::{self, Allele as DtcAllele},
+    dtc::Allele as DtcAllele,
     external_sort::{RecordExternalSorter, SortFormat},
     inference::{BuildDetectionResult, SexInference, UnclearBuild},
     input::{ArrayFile, DtcSource, VariantFile, VariantFileSource, VariantSource},
@@ -57,7 +57,7 @@ use crate::{
         BuildDetection, InputInfo, OutputInfo, PanelInfo, ReferenceInfo, RunReport, SampleInfo,
         format_name, sex_name,
     },
-    source_ref::{InferredStrand, StrandInferenceError, canonical_build, load_source_reference},
+    source_ref::{InferredStrand, canonical_build, infer_strand_lock, load_source_reference},
     vcf_utils::remap_sample_genotypes,
 };
 
@@ -114,7 +114,6 @@ pub struct ConversionConfig {
     /// Take an array's alleles as they are written, without settling one strand for the file.
     pub alleles_as_written: bool,
     pub sex: Option<Sex>,
-    pub par_boundaries: Option<ParBoundaries>,
     pub standardize: bool,
     pub panel: Option<PathBuf>,
     /// Build of the input (e.g. "GRCh37", "GRCh38"), used as given. `None` detects it.
@@ -148,7 +147,6 @@ impl ConversionConfig {
             set_failed_calls_missing: false,
             alleles_as_written: false,
             sex: None,
-            par_boundaries: ParBoundaries::new("GRCh38"),
             standardize: false,
             panel: None,
             input_build: None,
@@ -203,7 +201,7 @@ struct InputFacts {
     /// The target reference.
     reference: Option<ReferenceGenome>,
     strand: Option<InferredStrand>,
-    sex_inferred: bool,
+    /// `None` when the caller named the sex.
     sex_evidence: Option<SexInference>,
 }
 
@@ -256,16 +254,12 @@ fn inspect_input(config: &mut ConversionConfig, array: Option<&ArrayFile>) -> Re
             _ => load_source_reference(&source_build)
                 .context("failed to load source reference for strand inference")?,
         };
-        Some(settle_strand(
-            records,
-            &source_reference,
-            liftover_chain.is_some(),
-        )?)
+        let strand = infer_strand_lock(records, &source_reference);
+        Some(strand.context("strand inference failed")?)
     };
 
-    let sex_inferred = config.sex.is_none();
     let mut sex_evidence = None;
-    if sex_inferred {
+    if config.sex.is_none() {
         tracing::info!("Sex not specified, inferring from input data (assuming {source_build})...");
         let inferred = if is_dtc {
             crate::inference::infer_sex_detail_from_records(records, &source_build)
@@ -276,11 +270,9 @@ fn inspect_input(config: &mut ConversionConfig, array: Option<&ArrayFile>) -> Re
                 &source_build,
             )
         };
-        match inferred {
-            Ok(evidence) => sex_evidence = Some(evidence),
-            Err(e) => tracing::warn!("Sex inference failed: {}. Defaulting to Unknown.", e),
-        }
-        config.sex = Some(sex_evidence.as_ref().map_or(Sex::Unknown, |e| e.sex));
+        let evidence = inferred.context("sex inference failed")?;
+        config.sex = Some(evidence.sex);
+        sex_evidence = Some(evidence);
     }
 
     Ok(InputFacts {
@@ -288,7 +280,6 @@ fn inspect_input(config: &mut ConversionConfig, array: Option<&ArrayFile>) -> Re
         liftover_chain,
         reference,
         strand,
-        sex_inferred,
         sex_evidence,
     })
 }
@@ -386,33 +377,67 @@ fn open_target_reference(config: &mut ConversionConfig) -> Result<ReferenceGenom
     Ok(reference)
 }
 
-/// Infer which strand the whole file is on, failing when it is on both.
+/// The length of the mitochondrial sequence that the input is numbered on, or `None` if nothing
+/// tells it.
 ///
-/// A file too small to tell is taken as forward, unless it is also to be lifted.
-fn settle_strand(
-    records: &[dtc::Record],
-    source_reference: &ReferenceGenome,
-    lifting: bool,
-) -> Result<InferredStrand> {
-    match crate::source_ref::infer_strand_lock(records, source_reference) {
-        Err(e @ StrandInferenceError::TooFewSnps { .. }) if !lifting => {
-            tracing::warn!(error = %e, "strand inference failed; defaulting to Forward");
-            Ok(InferredStrand::Forward)
-        }
-        inferred => inferred.context("strand inference failed"),
-    }
-}
-
-/// The length of the mitochondrial sequence that the input is numbered on, if anything but the
-/// contig's name tells it. Arrays (no header) and GRCh38 use the revised Cambridge sequence.
-fn mitochondrion_length(input_header: Option<&vcf::Header>, source_build: &str) -> Option<u64> {
-    let header = match input_header {
-        Some(header) if canonical_build(source_build) != Some("GRCh38") => header,
-        _ => return Some(RCRS_LENGTH),
+/// Arrays (no header) and GRCh38 use the revised Cambridge sequence, and so does a contig called
+/// `MT`. In an older build `chrM` can be either. If the header gives no length, it is the one of
+/// the two that has all of the input's REF bases.
+fn mitochondrion_length(
+    config: &ConversionConfig,
+    input_header: Option<&vcf::Header>,
+    source_build: &str,
+) -> Result<Option<u64>> {
+    let mut contigs = input_header
+        .filter(|_| canonical_build(source_build) != Some("GRCh38"))
+        .into_iter()
+        .flat_map(|header| header.contigs());
+    let Some((name, contig)) = contigs.find(|(name, _)| canonical_key(name) == "MT") else {
+        return Ok(Some(RCRS_LENGTH));
     };
-    let mut contigs = header.contigs().iter();
-    let (_, contig) = contigs.find(|(name, _)| canonical_key(name) == "MT")?;
-    contig.length().map(|length| length as u64)
+    if let Some(length) = contig.length() {
+        return Ok(Some(length as u64));
+    }
+    if !name.ends_with(['M', 'm']) {
+        return Ok(Some(RCRS_LENGTH));
+    }
+
+    let sequences = [
+        load_source_reference("GRCh37")?,
+        load_source_reference("GRCh38")?,
+    ];
+    let mut fits = [true; 2];
+    VariantFile::open(&config.input, config.input_format)?.for_each(|record| {
+        let Some(start) = record
+            .variant_start()
+            .filter(|_| canonical_key(record.reference_sequence_name()) == "MT")
+        else {
+            return Ok(true);
+        };
+        let start = usize::from(start) as u64 - 1;
+        let bases = record.reference_bases().to_ascii_uppercase();
+        for (fits, sequence) in fits.iter_mut().zip(&sequences) {
+            *fits &= match sequence.bases("chrM", start, bases.len() as u64) {
+                Ok(there) => there
+                    .into_iter()
+                    .zip(bases.bytes())
+                    .all(|(there, base)| there == base || there == b'N' || base == b'N'),
+                Err(ReferenceError::PositionOutOfBounds { .. }) => false,
+                Err(error) => return Err(io::Error::other(error)),
+            };
+        }
+        Ok(true)
+    })?;
+    match fits {
+        [true, false] => Ok(Some(UCSC_HG19_CHRM_LENGTH)),
+        [false, true] => Ok(Some(RCRS_LENGTH)),
+        _ => {
+            tracing::warn!(
+                "The input's header gives no length for chrM, and its REF bases do not tell which of two sequences it is, of 16,569 or 16,571 bases, with different positions. The mitochondrial records are left out."
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// Convert the provided input file into VCF, BCF, or PLINK.
@@ -445,9 +470,11 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         liftover_chain,
         reference,
         strand,
-        sex_inferred,
         sex_evidence,
     } = inspect_input(&mut config, array.as_ref())?;
+    let source_build = build_detection
+        .as_ref()
+        .map_or(&config.assembly, |d| &d.detected_build);
 
     // Load panel if provided
     let mut panel = None;
@@ -499,16 +526,17 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
     }
 
     let mut source: Box<dyn VariantSource> = if let Some(array) = array {
-        let mut reference = reference.clone();
-        let mut config = config.clone();
-        if let (Some(_), Some(build)) = (&liftover_chain, &build_detection) {
-            // The target's bases and boundaries mean nothing at positions of the input's build.
-            reference = None;
-            if config.par_boundaries.is_some() {
-                config.par_boundaries = ParBoundaries::new(&build.detected_build);
-            }
-        }
-        Box::new(DtcSource::new(array, reference, config, strand))
+        // The target's bases mean nothing at positions of another build.
+        let reference = reference.clone().filter(|_| liftover_chain.is_none());
+        let par_boundaries = ParBoundaries::new(source_build)?;
+        let config = config.clone();
+        Box::new(DtcSource::new(
+            array,
+            reference,
+            config,
+            par_boundaries,
+            strand,
+        ))
     } else {
         let file = VariantFile::open(&config.input, config.input_format)?;
         let source = VariantFileSource::new(file)
@@ -532,34 +560,22 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
     // The source gives its records in order. Lifting moves them, and the panel's sites that the
     // input left out come last.
     let needs_sort = is_lifted || (config.panel.is_some() && input_qc.covers_absent_sites());
-    let source_build = build_detection
-        .as_ref()
-        .map_or(&config.assembly, |d| &d.detected_build);
-    let mitochondrion_length = mitochondrion_length(input_header.as_ref(), source_build);
-    let has_chrm = |header: &vcf::Header| {
-        let mut names = header.contigs().keys();
-        names.any(|name| canonical_key(name) == "MT" && name.ends_with(['M', 'm']))
+    let mitochondrion_length = if config.standardize || config.panel.is_some() {
+        mitochondrion_length(&config, input_header.as_ref(), source_build)?
+    } else {
+        // The records are written as they are.
+        None
     };
-    if mitochondrion_length.is_none() && input_header.as_ref().is_some_and(has_chrm) {
-        tracing::warn!(
-            "The input's header gives no length for chrM. In GRCh37 files that name stands for two sequences, of 16,569 and 16,571 bases, with different positions. Mitochondrial calls are taken as if on {}.",
-            if is_lifted {
-                "the longer one"
-            } else {
-                "the reference's"
-            }
-        );
-    }
 
     if let Some(chain) = liftover_chain {
         tracing::info!("Applying liftover adapter...");
         let target_reference = reference
             .clone()
             .context("liftover needs the target reference")?;
-        let is_rcrs = mitochondrion_length == Some(RCRS_LENGTH);
-        let mut adapter = LiftoverAdapter::new(source, chain, target_reference, is_rcrs);
-        // The strand of an array is settled already, and there is no reference for NCBI36.
-        if input_header.is_some() && canonical_build(source_build) != Some("NCBI36") {
+        let mut adapter =
+            LiftoverAdapter::new(source, chain, target_reference, mitochondrion_length);
+        // The strand of an array is settled already.
+        if input_header.is_some() {
             adapter = adapter.with_source_reference(load_source_reference(source_build)?);
         }
         if input_qc.covers_absent_sites() {
@@ -576,7 +592,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
                 input_qc.absent_hom_ref,
                 config.set_failed_calls_missing,
                 config.sex.unwrap_or(Sex::Unknown),
-                config.par_boundaries.clone(),
+                ParBoundaries::new(&config.assembly)?,
             ));
         } else if input_header.is_some() {
             tracing::warn!(
@@ -679,6 +695,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
             .map(|path| path.display().to_string())
             .unwrap_or_default()
     };
+    summary.sex = config.sex;
     let report = RunReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         timestamp: OffsetDateTime::now_utc()
@@ -708,7 +725,7 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
         sample: SampleInfo {
             id: config.sample_id.clone(),
             sex: sex_name(config.sex),
-            sex_inferred,
+            sex_inferred: sex_evidence.is_some(),
             sex_confidence: sex_evidence.as_ref().and_then(|e| e.composite_sex_index),
             y_genome_density: sex_evidence.as_ref().and_then(|e| e.y_genome_density),
             x_autosome_het_ratio: sex_evidence.as_ref().and_then(|e| e.x_autosome_het_ratio),
@@ -768,6 +785,7 @@ struct ProcessingContext<'a> {
     config: &'a ConversionConfig,
     needs_sort: bool,
     is_lifted: bool,
+    /// `None` when it is not known which sequence the input's `chrM` is.
     mitochondrion_length: Option<u64>,
     /// What the input's own header says about it (strand prior, completeness).
     input_qc: crate::panel_apply::InputQcMeta,
@@ -776,20 +794,18 @@ struct ProcessingContext<'a> {
 }
 
 impl ProcessingContext<'_> {
-    /// Whether the record is on the other mitochondrial sequence than the reference: hg19 calls an
-    /// older one `chrM`, with other bases at the same positions. `MT` is the revised one.
+    /// Whether the record is on the other mitochondrial sequence than the reference, or may be: hg19
+    /// calls an older one `chrM`, with other bases at the same positions.
     fn is_on_another_mitochondrion(&self, record: &RecordBuf) -> bool {
         let name = record.reference_sequence_name();
         if self.is_lifted || canonical_key(name) != "MT" {
             return false;
         }
-        let by_name = (!name.ends_with(['M', 'm'])).then_some(RCRS_LENGTH);
         let known = self.reference.and_then(|reference| reference.contig(name));
         known
             .map(|contig| contig.length)
             .filter(|length| [RCRS_LENGTH, UCSC_HG19_CHRM_LENGTH].contains(length))
-            .zip(self.mitochondrion_length.or(by_name))
-            .is_some_and(|(reference, input)| reference != input)
+            .is_some_and(|length| self.mitochondrion_length != Some(length))
     }
 }
 
@@ -1266,16 +1282,14 @@ pub fn determine_ploidy(
     chrom: &str,
     pos: u64,
     sex: Sex,
-    boundaries: Option<&ParBoundaries>,
+    boundaries: &ParBoundaries,
 ) -> Ploidy {
     let upper = chrom.to_ascii_uppercase();
     let name = upper.strip_prefix("CHR").unwrap_or(&upper);
     match (name, sex) {
-        ("MT" | "M", _) | ("Y", Sex::Unknown) => Ploidy::Haploid,
+        ("MT" | "M", _) => Ploidy::Haploid,
         ("Y", Sex::Female) => Ploidy::Zero,
-        ("X" | "Y", Sex::Male) if !boundaries.is_some_and(|b| b.is_par(name, pos)) => {
-            Ploidy::Haploid
-        }
+        ("X", Sex::Male) | ("Y", _) if !boundaries.is_par(name, pos) => Ploidy::Haploid,
         _ => Ploidy::Diploid,
     }
 }
@@ -1365,9 +1379,7 @@ fn standardize_record(
     }
 
     // Haploid calls were enforced by the source for arrays; a VCF or BCF keeps its own ploidy.
-    let config = ctx.config;
-    let sex = config.sex.unwrap_or(Sex::Unknown);
-    if determine_ploidy(chrom, pos, sex, config.par_boundaries.as_ref()) == Ploidy::Zero {
+    if ctx.config.sex == Some(Sex::Female) && canonical_key(chrom) == "Y" {
         return None;
     }
     let start = record.variant_start()?;
@@ -1682,10 +1694,17 @@ mod tests {
 
     #[test]
     fn determine_ploidy_handles_unknown_sex() {
-        let ploidy = |contig| determine_ploidy(contig, 100, Sex::Unknown, None);
-        assert_eq!(ploidy("1"), Ploidy::Diploid);
-        assert_eq!(ploidy("X"), Ploidy::Diploid);
-        assert_eq!(ploidy("Y"), Ploidy::Haploid);
+        let grch38 = ParBoundaries::new("GRCh38").unwrap();
+        let ploidy = |contig, position| determine_ploidy(contig, position, Sex::Unknown, &grch38);
+        for (contig, position, expected) in [
+            ("1", 10_000_000, Ploidy::Diploid),
+            ("X", 10_000_000, Ploidy::Diploid),
+            ("Y", 10_000_000, Ploidy::Haploid),
+            // Everybody has two copies of the pseudoautosomal regions.
+            ("Y", 1_000_000, Ploidy::Diploid),
+        ] {
+            assert_eq!(ploidy(contig, position), expected, "{contig}:{position}");
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@ use convert_genome::harmonize::complement;
 use convert_genome::inference::{detect_build_from_dtc, detect_build_from_variant_file};
 use convert_genome::input::InputFormat;
 use convert_genome::liftover::ChainRegistry;
-use convert_genome::reference::ReferenceGenome;
+use convert_genome::reference::{ParBoundaries, ReferenceGenome};
 use convert_genome::source_ref::load_source_reference;
 use convert_genome::{ConversionConfig, ConversionSummary, OutputFormat, convert_dtc_file};
 use serial_test::serial;
@@ -304,6 +304,76 @@ fn a_mitochondrial_call_is_not_compared_with_the_other_sequence() -> Result<()> 
         assert_eq!(written, expected, "{genome:?} {meta}{record}");
         assert_eq!(summary.reference_failures, usize::from(!is_kept));
     }
+    Ok(())
+}
+
+/// GRCh37's `chrM` can be either sequence, and without a length in the header the REF bases tell.
+#[test]
+#[serial]
+fn a_chrm_without_a_length_is_the_sequence_that_has_its_bases() -> Result<()> {
+    let temp = TempDir::new()?;
+    let hg19 = load_source_reference("GRCh37")?;
+    let hg38 = load_source_reference("GRCh38")?;
+    let chain = ChainRegistry::new()?.get_chain("GRCh37", "GRCh38")?;
+    let reads_the_same = |at: &u64| -> bool {
+        let bases = [&hg19, &hg38].map(|genome| genome.base("chrM", *at).unwrap());
+        bases[0] == bases[1]
+    };
+    let (same, telling): (Vec<u64>, Vec<u64>) = (8_000..8_040).partition(reads_the_same);
+    let lifted: Vec<u64> = telling
+        .iter()
+        .map(|at| -> Result<u64> { Ok(chain.lift("chrM", at - 1)?.1 + 1) })
+        .collect::<Result<_>>()?;
+    assert_ne!(lifted, telling);
+
+    for (genome, positions, expected) in [
+        (&hg19, &telling, &lifted),
+        (&hg38, &telling, &telling),
+        (&hg38, &same, &Vec::new()),
+    ] {
+        let records = positions.iter().map(|at| -> Result<String> {
+            let base = genome.base("chrM", *at)?;
+            let alt = if base == 'A' { 'C' } else { 'A' };
+            Ok(format!("chrM {at} . {base} {alt} . . . GT 1/1"))
+        });
+        let records = records.collect::<Result<Vec<_>>>()?.join("\n");
+        let input = write_vcf(&temp, "", &records)?;
+        let (rows, summary) = convert(config_for(&input, hg38.path()))?;
+        let written: Vec<u64> = rows
+            .iter()
+            .map(|row| row[1].parse())
+            .collect::<Result<_, _>>()?;
+        assert_eq!(&written, expected);
+        let left_out = positions.len() - expected.len();
+        assert_eq!(summary.liftover_ambiguous, left_out);
+    }
+    Ok(())
+}
+
+/// The first and the last base of the part of X that only women have twice, in each older build.
+#[test]
+#[serial]
+fn the_pseudoautosomal_regions_of_x_lift_to_each_other() -> Result<()> {
+    let grch38 = ParBoundaries::new("GRCh38")?;
+    for (build, first, last) in [
+        ("NCBI36", 2_709_521, 154_584_237),
+        ("GRCh37", 2_699_521, 154_931_043),
+    ] {
+        let limits = ParBoundaries::new(build)?;
+        let chain = ChainRegistry::new()?.get_chain(build, "GRCh38")?;
+        for (position, is_par) in [
+            (first - 1, true),
+            (first, false),
+            (last, false),
+            (last + 1, true),
+        ] {
+            assert_eq!(limits.is_par("X", position), is_par, "{build} {position}");
+            let (contig, lifted, _) = chain.lift("chrX", position - 1)?;
+            assert_eq!(contig, "chrX");
+            assert_eq!(grch38.is_par("X", lifted + 1), is_par, "{build} {position}");
+        }
+    }
+    assert!(ParBoundaries::new("T2T-CHM13v2.0").is_err());
     Ok(())
 }
 

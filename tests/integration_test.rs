@@ -94,6 +94,8 @@ fn config_for(input: &Path, reference: &Path, output: &str) -> ConversionConfig 
         reference_fasta: Some(reference.into()),
         input_build: Some("GRCh38".into()),
         sex: Some(Sex::Female),
+        // Most arrays here are too small to show their strand.
+        alleles_as_written: true,
         min_emitted_variants: 0,
         min_build_confidence: 0.0,
         max_parse_error_ratio: 1.0,
@@ -927,7 +929,8 @@ fn dtc_strand_is_judged_on_the_whole_file() -> Result<()> {
             .map(|pos| format!("rs{pos}\t1\t{pos}\t{}\n", call(pos)))
             .collect();
         let input = write(&temp, "array.txt", &rows)?;
-        let config = config_for(&input, &reference, output);
+        let mut config = config_for(&input, &reference, output);
+        config.alleles_as_written = false;
         let output = config.output.clone();
         convert_dtc_file(config)?;
         calls(&output)
@@ -982,6 +985,7 @@ fn arrays_with_only_forward_alleles_can_be_taken_as_written() -> Result<()> {
         let reference = write(&temp, "ref.fa", &fasta)?;
         let input = write(&temp, "array.txt", &export)?;
         let mut config = config_for(&input, &reference, "out.vcf");
+        config.alleles_as_written = false;
         let out = config.output.clone();
 
         let error = format!("{:#}", convert_dtc_file(config.clone()).unwrap_err());

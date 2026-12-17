@@ -5,7 +5,7 @@
 use std::io;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use infer_sex::{
     Chromosome, GenomeBuild, InferenceConfig, InferredSex, PlatformDefinition,
     SexInferenceAccumulator, VariantInfo,
@@ -94,7 +94,7 @@ pub struct SexInference {
 
 /// Infer the sex, with its evidence, from array records.
 pub fn infer_sex_detail_from_records(records: &[DtcRecord], build: &str) -> Result<SexInference> {
-    let mut evidence = SexEvidence::new(build);
+    let mut evidence = SexEvidence::new(build)?;
     for rec in records {
         let is_het = (!rec.is_missing()).then(|| is_heterozygous(&rec.genotype));
         evidence.add(&rec.chromosome, rec.position, is_het);
@@ -111,16 +111,20 @@ struct SexEvidence {
 }
 
 impl SexEvidence {
-    fn new(build: &str) -> Self {
-        Self {
-            build: match canonical_build(build) {
-                Some("GRCh37") => GenomeBuild::Build37,
-                _ => GenomeBuild::Build38,
-            },
+    fn new(build: &str) -> Result<Self> {
+        let build = match canonical_build(build) {
+            Some("GRCh37") => GenomeBuild::Build37,
+            Some("GRCh38") => GenomeBuild::Build38,
+            _ => bail!(
+                "the sex can be inferred only from positions in GRCh37 or GRCh38, not in '{build}'; name it with --sex"
+            ),
+        };
+        Ok(Self {
+            build,
             n_autosomes: 0,
             n_y_nonpar: 0,
             calls: Vec::new(),
-        }
+        })
     }
 
     /// Add a site; `is_heterozygous` is `None` when it was attempted but not called.
@@ -145,8 +149,14 @@ impl SexEvidence {
     }
 
     fn call(self) -> Result<SexInference> {
+        // The heterozygosity of X means something only beside that of the autosomes.
         if self.n_autosomes == 0 {
-            anyhow::bail!("No autosomal variants found - cannot infer sex");
+            return Ok(SexInference {
+                sex: Sex::Unknown,
+                composite_sex_index: None,
+                y_genome_density: None,
+                x_autosome_het_ratio: None,
+            });
         }
 
         let mut acc = SexInferenceAccumulator::new(InferenceConfig {
@@ -296,7 +306,7 @@ pub fn infer_sex_detail_from_variant_file(
     format: InputFormat,
     build: &str,
 ) -> Result<SexInference> {
-    let mut evidence = SexEvidence::new(build);
+    let mut evidence = SexEvidence::new(build)?;
     VariantFile::open(path, format)?.for_each(|record| {
         if let Some(start) = record.variant_start() {
             evidence.add(
@@ -449,9 +459,19 @@ mod tests {
             record.position = 50_000_000 + i as u64;
         }
         assert_eq!(sex(&close), Sex::Unknown);
-        let mut autosomes = sex_records(true, None);
-        autosomes.retain(|record| record.chromosome == "1");
+        let (autosomes, x): (Vec<_>, Vec<_>) = sex_records(true, None)
+            .into_iter()
+            .partition(|record| record.chromosome == "1");
         assert_eq!(sex(&autosomes), Sex::Unknown);
+        assert_eq!(sex(&x), Sex::Unknown);
+    }
+
+    #[test]
+    fn the_sex_is_not_judged_with_another_builds_limits() {
+        for build in ["hg18", "T2T-CHM13v2.0"] {
+            let error = infer_sex_detail_from_records(&sex_records(true, None), build).unwrap_err();
+            assert!(error.to_string().contains("--sex"), "{error}");
+        }
     }
 
     #[test]

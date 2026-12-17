@@ -37,7 +37,7 @@ pub struct ChangedSites {
     absent_hom_ref: bool,
     failed_calls_missing: bool,
     sex: Sex,
-    par_boundaries: Option<ParBoundaries>,
+    par_boundaries: ParBoundaries,
     sites: BTreeMap<String, Vec<(ChangedBase, Said)>>,
     /// The sites still to be written, once the input has ended.
     rest: Option<Vec<(ChangedBase, Said)>>,
@@ -49,7 +49,7 @@ impl ChangedSites {
         absent_hom_ref: bool,
         failed_calls_missing: bool,
         sex: Sex,
-        par_boundaries: Option<ParBoundaries>,
+        par_boundaries: ParBoundaries,
     ) -> Self {
         Self {
             source_reference,
@@ -154,8 +154,7 @@ impl ChangedSites {
         let contig = target.resolve_contig_name(&base.contig)?;
         let position = base.lifted + 1;
         let is_y = canonical_key(contig) == "Y";
-        let boundaries = self.par_boundaries.as_ref();
-        let genotype = match determine_ploidy(contig, position, self.sex, boundaries) {
+        let genotype = match determine_ploidy(contig, position, self.sex, &self.par_boundaries) {
             Ploidy::Haploid if !is_y || self.sex == Sex::Male => allele.to_string(),
             Ploidy::Diploid if !is_y => format!("{allele}/{allele}"),
             _ => return None,
