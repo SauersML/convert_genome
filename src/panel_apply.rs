@@ -414,7 +414,8 @@ fn without_padding(mut record: RecordBuf) -> RecordBuf {
 /// Join the lines into which one SNV site was split by ALT, as `bcftools norm -m -any` does it.
 ///
 /// `records` have one position. The panel has to see such lines together: alone, each would be
-/// placed on the panel's ALT, and the site be written twice with different genotypes.
+/// placed on the panel's ALT, and the site be written twice with different genotypes. A line that
+/// names no ALT adds nothing to one that does.
 ///
 /// The markers of an array at one position are joined too, but each of them gives the whole
 /// genotype. They have to agree, or it is missing.
@@ -425,10 +426,10 @@ pub fn join_split_lines(
 ) -> Vec<RecordBuf> {
     let mut rest: Vec<RecordBuf> = records.into_iter().map(without_padding).collect();
     let is_snv = |record: &RecordBuf| {
-        let alts = record.alternate_bases().as_ref();
-        let has_bases = alts.iter().all(|alt| alt.len() == 1) && (is_array || !alts.is_empty());
+        let has_bases = record.alternate_bases().as_ref().iter().all(|alt| alt.len() == 1);
         has_bases && record.reference_bases().len() == 1 && first_sample_gt(record).is_some()
     };
+    let names_alt = |record: &RecordBuf| !record.alternate_bases().as_ref().is_empty();
     let mut joined = Vec::with_capacity(rest.len());
     while !rest.is_empty() {
         let first = rest.remove(0);
@@ -439,12 +440,14 @@ pub fn join_split_lines(
         };
         let (mut lines, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(is_other_line);
         rest = others;
-        if lines.is_empty() {
-            joined.push(first);
-        } else {
-            lines.insert(0, first);
-            joined.push(join_lines(&lines, header, is_array));
+        lines.insert(0, first);
+        if !is_array && lines.iter().any(names_alt) {
+            lines.retain(names_alt);
         }
+        joined.push(match lines.len() {
+            1 => lines.remove(0),
+            _ => join_lines(&lines, header, is_array),
+        });
     }
     joined
 }
@@ -935,6 +938,19 @@ mod tests {
             let joined = join_split_lines(lines, &header, false);
             assert_eq!(joined.len(), 1);
             assert_eq!(first_sample_gt(&joined[0]).unwrap().render(), expected);
+        }
+        // A line without an ALT adds nothing to one that names it.
+        for (first, second, expected) in [
+            (("", "0/0"), ("A", "0/1"), "0/1"),
+            (("A", "0|1"), ("", "0/0"), "0|1"),
+            (("", "./."), ("A", "1/1"), "1/1"),
+            (("", "0/0"), ("", "0/0"), "0/0"),
+        ] {
+            let lines = [first, second].map(|(alts, gt)| line(alts, gt));
+            let joined = join_split_lines(lines.into(), &header, false);
+            assert_eq!(joined.len(), 1);
+            let gt = first_sample_gt(&joined[0]).unwrap().render();
+            assert_eq!(gt, expected, "{first:?} {second:?}");
         }
         // Two markers of an array. A/G and C/G do not make A/C.
         for (first, second, expected) in [

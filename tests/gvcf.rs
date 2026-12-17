@@ -215,6 +215,24 @@ fn a_record_that_names_no_alt_is_a_reference_call_when_there_was_data() -> Resul
     Ok(())
 }
 
+/// Some callers write the reference call for all other alleles on a line of its own.
+#[test]
+fn a_reference_line_beside_a_variant_is_no_second_call() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let variant = "1 1200 . A G . . . GT 0/1\n";
+    for alt in ["<NON_REF>", "<*>", "."] {
+        let reference = format!("1 1200 . A {alt} . . . GT 0/0\n");
+        for records in [
+            format!("{variant}{reference}"),
+            format!("{reference}{variant}"),
+        ] {
+            let written = convert(dir.path(), "", &records, &[(1200, "A", "G")], false)?;
+            assert_eq!(written, rows(&[(1200, "G", "0/1")]), "{records}");
+        }
+    }
+    Ok(())
+}
+
 /// A person cut out of a joint call has these where only the others had reads.
 #[test]
 fn a_reference_call_without_a_read_is_missing() -> Result<()> {
