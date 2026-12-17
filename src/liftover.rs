@@ -16,7 +16,7 @@ use crate::changed_sites::{ChangedSites, REFCHANGED_KEY};
 use crate::conversion::set_genotypes_missing;
 use crate::harmonize::complement;
 use crate::input::VariantSource;
-use crate::panel_apply::{is_unnamed, spelled_call};
+use crate::panel_apply::{block_end, is_unnamed, spelled_call};
 use crate::reference::{RCRS_LENGTH, ReferenceError, ReferenceGenome, canonical_key};
 use crate::source_ref::{cache_download, canonical_build};
 use crate::vcf_utils::remap_sample_genotypes;
@@ -52,13 +52,17 @@ pub enum LiftoverError {
     ContigNotFound,
     /// Indel/SV spans multiple chain intervals
     Straddled,
+    /// A SNV that only fits the source's base on the other strand
+    OtherStrand,
+    /// A SNV without the source's base on either strand
+    SourceMismatch,
     /// The target reference has no base at the lifted position
     ReferenceLookup,
 }
 
 impl From<ReferenceError> for LiftoverError {
     fn from(error: ReferenceError) -> Self {
-        tracing::debug!(%error, "reference lookup failed after liftover");
+        tracing::debug!(%error, "reference lookup failed in liftover");
         Self::ReferenceLookup
     }
 }
@@ -501,6 +505,7 @@ pub struct LiftoverAdapter<S> {
     /// Whether mitochondrial positions are on the revised Cambridge sequence whatever the input
     /// calls the contig, as arrays report them.
     mitochondrion_is_rcrs: bool,
+    source_reference: Option<ReferenceGenome>,
     changed_sites: Option<ChangedSites>,
     /// The records of sites that several parts of the source land on, by chain. They wait for the
     /// end of the input.
@@ -521,10 +526,17 @@ impl<S> LiftoverAdapter<S> {
             chain,
             target_reference,
             mitochondrion_is_rcrs,
+            source_reference: None,
             changed_sites: None,
             shared: BTreeMap::new(),
             settled: Vec::new().into_iter(),
         }
+    }
+
+    /// Drop the SNVs that do not fit the genome of their own build.
+    pub fn with_source_reference(mut self, source_reference: ReferenceGenome) -> Self {
+        self.source_reference = Some(source_reference);
+        self
     }
 
     /// Also give records for the sites in `changed_sites` that the input leaves out.
@@ -578,6 +590,50 @@ impl<S> LiftoverAdapter<S> {
         Ok((contig, first.min(last), strand))
     }
 
+    /// Whether one of a SNV's alleles is the source's base, where there is one to compare with.
+    ///
+    /// REF always fits the target once it is lifted, so a wrong strand cannot be seen later. A
+    /// record without an ALT would even become a homozygote of the wrong base.
+    fn check_source(
+        &self,
+        record: &RecordBuf,
+        summary: &mut ConversionSummary,
+    ) -> Result<(), LiftoverError> {
+        let chrom = record.reference_sequence_name();
+        let (Some(reference), Some(start)) = (&self.source_reference, record.variant_start())
+        else {
+            return Ok(());
+        };
+        let single = |allele: &str| match allele.to_ascii_uppercase().as_bytes() {
+            [base] if b"ACGT".contains(base) => Some(char::from(*base)),
+            _ => None,
+        };
+        let alts = record.alternate_bases().as_ref().iter().map(String::as_str);
+        let alleles: Option<Vec<char>> = std::iter::once(record.reference_bases())
+            .chain(alts.filter(|alt| !is_unnamed(alt) && *alt != "*"))
+            .map(single)
+            .collect();
+        let Some(alleles) = alleles.filter(|_| block_end(record).is_none()) else {
+            return Ok(());
+        };
+        let base = match reference.base(chrom, usize::from(start) as u64) {
+            Ok(base) if "ACGT".contains(base) && !self.is_shared_mitochondrion(chrom) => base,
+            Ok(_)
+            | Err(
+                ReferenceError::UnknownContig { .. } | ReferenceError::PositionOutOfBounds { .. },
+            ) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        summary.liftover_snvs_checked += 1;
+        if alleles.contains(&base) {
+            Ok(())
+        } else if alleles.contains(&complement(base)) {
+            Err(LiftoverError::OtherStrand)
+        } else {
+            Err(LiftoverError::SourceMismatch)
+        }
+    }
+
     fn lift_record(&self, mut record: RecordBuf) -> Result<Lifted, LiftoverError> {
         // Alleles in index order: REF, then the ALTs.
         let mut alleles: Vec<String> = std::iter::once(record.reference_bases())
@@ -585,7 +641,7 @@ impl<S> LiftoverAdapter<S> {
             .map(str::to_ascii_uppercase)
             .collect();
         let is_sequence = |a: &String| a.bytes().all(|b| b.is_ascii_uppercase() || b == b'*');
-        let is_block = crate::panel_apply::block_end(&record).is_some();
+        let is_block = block_end(&record).is_some();
         let has_place = |a: &String| is_unnamed(a) || (!a.is_empty() && is_sequence(a));
         if is_block || !alleles.iter().all(has_place) {
             // Blocks, symbolic alleles and breakends name a second position, which is not lifted.
@@ -675,7 +731,8 @@ impl<S> LiftoverAdapter<S> {
                 .map_err(io::Error::other)?;
         }
 
-        let error = match self.lift_record(record) {
+        let fits = self.check_source(&record, summary);
+        let error = match fits.and_then(|()| self.lift_record(record)) {
             Ok(lifted) => {
                 if let (Some(changed_sites), Some(start)) = (&mut self.changed_sites, start)
                     && is_one_base
@@ -693,6 +750,8 @@ impl<S> LiftoverAdapter<S> {
             LiftoverError::IncompatibleAlleles => &mut summary.liftover_incompatible,
             LiftoverError::ContigNotFound => &mut summary.liftover_contig_missing,
             LiftoverError::Straddled => &mut summary.liftover_straddled,
+            LiftoverError::OtherStrand => &mut summary.liftover_other_strand,
+            LiftoverError::SourceMismatch => &mut summary.liftover_source_mismatch,
             LiftoverError::ReferenceLookup => &mut summary.reference_failures,
         };
         *count += 1;
@@ -1061,6 +1120,45 @@ mod tests {
             alleles,
             genotype,
         )
+    }
+
+    #[test]
+    fn a_snv_has_to_fit_the_genome_it_comes_from() {
+        let dir = TempDir::new().unwrap();
+        let fasta = dir.path().join("source.fa");
+        std::fs::write(&fasta, ">chr1\nCCCCACCC\n").unwrap();
+        let genome = ReferenceGenome::open(&fasta, None).unwrap();
+        let chain = Arc::new(ChainMap::from_reader(SAME_STRAND.as_bytes()).unwrap());
+        let adapter = LiftoverAdapter::new(OneRecord(None), chain, genome.clone(), false)
+            .with_source_reference(genome);
+        let (other_strand, mismatch) = (LiftoverError::OtherStrand, LiftoverError::SourceMismatch);
+        for (reference, alts, expected, checked) in [
+            ("A", &["G"][..], Ok(()), 1),
+            ("G", &["A"], Ok(()), 1),
+            ("A", &[], Ok(()), 1),
+            ("T", &["C"], Err(other_strand.clone()), 1),
+            ("C", &["T"], Err(other_strand.clone()), 1),
+            ("T", &[], Err(other_strand.clone()), 1),
+            ("T", &["<NON_REF>"], Err(other_strand), 1),
+            ("C", &["G"], Err(mismatch), 1),
+            // The strand of these cannot be told from the alleles.
+            ("T", &["A"], Ok(()), 1),
+            // Not a SNV.
+            ("TC", &["T"], Ok(()), 0),
+            ("T", &["<DEL>"], Ok(()), 0),
+        ] {
+            let alts: Vec<String> = alts.iter().map(|alt| alt.to_string()).collect();
+            let record = RecordBuf::builder()
+                .set_reference_sequence_name("chr1")
+                .set_variant_start(Position::new(5).unwrap())
+                .set_reference_bases(reference)
+                .set_alternate_bases(alts.clone().into())
+                .build();
+            let mut summary = ConversionSummary::default();
+            let fits = adapter.check_source(&record, &mut summary);
+            assert_eq!(fits, expected, "{reference} {alts:?}");
+            assert_eq!(summary.liftover_snvs_checked, checked, "{reference} {alts:?}");
+        }
     }
 
     #[test]

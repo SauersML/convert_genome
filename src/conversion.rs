@@ -558,6 +558,10 @@ pub fn convert_dtc_file(mut config: ConversionConfig) -> Result<ConversionSummar
             .context("liftover needs the target reference")?;
         let is_rcrs = mitochondrion_length == Some(RCRS_LENGTH);
         let mut adapter = LiftoverAdapter::new(source, chain, target_reference, is_rcrs);
+        // The strand of an array is settled already, and there is no reference for NCBI36.
+        if input_header.is_some() && canonical_build(source_build) != Some("NCBI36") {
+            adapter = adapter.with_source_reference(load_source_reference(source_build)?);
+        }
         if input_qc.covers_absent_sites() {
             header.infos_mut().insert(
                 REFCHANGED_KEY.to_string(),
@@ -1028,6 +1032,9 @@ fn merge_summary(into: &mut crate::ConversionSummary, delta: &crate::ConversionS
     into.liftover_ambiguous += delta.liftover_ambiguous;
     into.liftover_incompatible += delta.liftover_incompatible;
     into.liftover_straddled += delta.liftover_straddled;
+    into.liftover_other_strand += delta.liftover_other_strand;
+    into.liftover_source_mismatch += delta.liftover_source_mismatch;
+    into.liftover_snvs_checked += delta.liftover_snvs_checked;
     into.changed_reference_records += delta.changed_reference_records;
     into.liftover_contig_missing += delta.liftover_contig_missing;
     into.liftover_contradictory += delta.liftover_contradictory;

@@ -23,16 +23,18 @@ def sites(tmp_path, monkeypatch):
     refs = tmp_path / "convert_genome" / "refs"
     refs.mkdir(parents=True)
     rng = random.Random(1)
+    # Contig, first base, length and distance of the calls. On X and Y they lie beyond the pseudoautosomal region,
+    # and on X far apart, because neighbours are inherited together and count as one.
+    contigs = [("1", 0, 60_000, 10), ("X", 3_000_000, 2_500_000, 1_250), ("Y", 3_000_000, 20_000, 10)]
     for name in ("hg19", "hg38"):
-        # On X and Y the calls lie beyond the pseudoautosomal region.
         genome = {
-            chrom: "N" * start + "".join(rng.choices("ACGT", k=length))
-            for chrom, start, length in (("1", 0, 60_000), ("X", 3_000_000, 20_000), ("Y", 3_000_000, 20_000))
+            chrom: "N" * start + "".join(rng.choices("ACGT", k=length)) for chrom, start, length, _ in contigs
         }
         (refs / f"{name}.fa").write_text("".join(f">chr{chrom}\n{bases}\n" for chrom, bases in genome.items()))
     lines = []
-    for chrom, bases in genome.items():
-        for i in range(bases.count("N"), len(bases), 10):
+    for chrom, start, _, step in contigs:
+        bases = genome[chrom]
+        for i in range(start, len(bases), step):
             het = chrom == "1" and i % 30 == 0
             genotype = bases[i] + TRANSITION[bases[i]] if het else bases[i] * (2 if chrom == "1" else 1)
             lines.append(f"rs{len(lines) + 1}\t{chrom}\t{i + 1}\t{genotype}\n")

@@ -285,14 +285,18 @@ fn print_summary(summary: &ConversionSummary) {
         + summary.liftover_ambiguous
         + summary.liftover_incompatible
         + summary.liftover_straddled
+        + summary.liftover_other_strand
+        + summary.liftover_source_mismatch
         + summary.liftover_contig_missing;
     if not_lifted > 0 {
         println!(
-            "Dropped {not_lifted} records in liftover: {unmapped} unmapped, {ambiguous} ambiguous, {incompatible} incompatible with the target reference, {straddled} unsupported or split across segments, {contig} on contigs the reference lacks.",
+            "Dropped {not_lifted} records in liftover: {unmapped} unmapped, {ambiguous} ambiguous, {incompatible} incompatible with the target reference, {straddled} unsupported or split across segments, {other_strand} on the other strand of the input's build, {mismatch} without the base of the input's build, {contig} on contigs the reference lacks.",
             unmapped = summary.liftover_unmapped,
             ambiguous = summary.liftover_ambiguous,
             incompatible = summary.liftover_incompatible,
             straddled = summary.liftover_straddled,
+            other_strand = summary.liftover_other_strand,
+            mismatch = summary.liftover_source_mismatch,
             contig = summary.liftover_contig_missing,
         );
     }

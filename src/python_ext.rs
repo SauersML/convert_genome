@@ -112,6 +112,9 @@ fn convert(
     d.set_item("liftover_ambiguous", summary.liftover_ambiguous)?;
     d.set_item("liftover_incompatible", summary.liftover_incompatible)?;
     d.set_item("liftover_straddled", summary.liftover_straddled)?;
+    d.set_item("liftover_other_strand", summary.liftover_other_strand)?;
+    d.set_item("liftover_source_mismatch", summary.liftover_source_mismatch)?;
+    d.set_item("liftover_snvs_checked", summary.liftover_snvs_checked)?;
     d.set_item(
         "changed_reference_records",
         summary.changed_reference_records,

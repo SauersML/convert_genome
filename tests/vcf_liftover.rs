@@ -8,6 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use convert_genome::cli::Sex;
 use convert_genome::conversion::DEFAULT_MIN_BUILD_CONFIDENCE;
 use convert_genome::dtc::Record;
+use convert_genome::harmonize::complement;
 use convert_genome::inference::{detect_build_from_dtc, detect_build_from_variant_file};
 use convert_genome::input::InputFormat;
 use convert_genome::liftover::ChainRegistry;
@@ -143,6 +144,46 @@ fn a_call_keeps_its_bases_where_the_builds_read_different_ones() -> Result<()> {
             let expected = [format!("169549811 C>T {lifted}")];
             assert_eq!(written, expected, "{format:?} {genotype}");
         }
+    }
+    Ok(())
+}
+
+/// After lifting, REF is GRCh38's base in every record, so this could not be seen any more.
+#[test]
+#[serial]
+fn records_on_the_other_strand_are_dropped_and_counted() -> Result<()> {
+    let temp = TempDir::new()?;
+    let hg19 = load_source_reference("GRCh37")?;
+    let hg38 = load_source_reference("GRCh38")?;
+    for turned in [0, 8] {
+        let mut records = Vec::new();
+        for i in 0..100_u64 {
+            let position = 1_000_000 + 1_000 * i;
+            let transition = |base| match base {
+                'A' => 'G',
+                'G' => 'A',
+                'C' => 'T',
+                _ => 'C',
+            };
+            let mut alleles = [hg19.base("chr1", position)?; 2];
+            alleles[1] = transition(alleles[0]);
+            if i < turned {
+                alleles = alleles.map(complement);
+            }
+            let [base, alt] = alleles;
+            // Without an ALT, such a record became a homozygote of the wrong base.
+            let (alt, genotype) = match i % 2 {
+                0 => (alt.to_string(), "0/1"),
+                _ => (".".to_string(), "0/0"),
+            };
+            records.push(format!("chr1 {position} . {base} {alt} . . . GT {genotype}"));
+        }
+        let input = write_vcf(&temp, "", &records.join("\n"))?;
+        let (rows, summary) = convert(config_for(&input, hg38.path()))?;
+        assert_eq!(summary.liftover_snvs_checked, 100);
+        assert_eq!(summary.liftover_other_strand, turned as usize);
+        assert_eq!(summary.liftover_source_mismatch, 0);
+        assert_eq!(rows.len(), 100 - turned as usize);
     }
     Ok(())
 }
