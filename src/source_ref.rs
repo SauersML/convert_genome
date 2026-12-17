@@ -50,11 +50,15 @@ pub(crate) fn cache_download(url: &str, dst: &Path) -> Result<()> {
     let resource = fetch_remote_resource(&Url::parse(url)?)?;
     let mut downloaded = fs::File::open(resource.local_path())?;
     write_atomically(dst, |file| io::copy(&mut downloaded, file).map(drop))
+        .with_context(|| format!("failed to write {}", dst.display()))
 }
 
 /// Fill `dst` through a temporary file beside it, so an interrupted or concurrent run never leaves
 /// or sees a partial file.
-fn write_atomically(dst: &Path, fill: impl FnOnce(&mut fs::File) -> io::Result<()>) -> Result<()> {
+pub(crate) fn write_atomically(
+    dst: &Path,
+    fill: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -70,7 +74,7 @@ fn write_atomically(dst: &Path, fill: impl FnOnce(&mut fs::File) -> io::Result<(
     if written.is_err() {
         fs::remove_file(&tmp_path).ok();
     }
-    written.with_context(|| format!("failed to write {}", dst.display()))
+    written
 }
 
 /// Inferred strand state of the file.

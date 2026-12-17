@@ -117,6 +117,7 @@ fn convert(
         summary.changed_reference_records,
     )?;
     d.set_item("liftover_contig_missing", summary.liftover_contig_missing)?;
+    d.set_item("liftover_contradictory", summary.liftover_contradictory)?;
     Ok(d.into())
 }
 

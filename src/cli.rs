@@ -297,6 +297,13 @@ fn print_summary(summary: &ConversionSummary) {
         );
     }
 
+    if summary.liftover_contradictory > 0 {
+        println!(
+            "Wrote {count} sites without a call, because two places of the input lift to them and contradict each other.",
+            count = summary.liftover_contradictory
+        );
+    }
+
     if summary.changed_reference_records > 0 {
         println!(
             "Added {count} records, marked REFCHANGED, where the builds have different bases and the input has no record.",

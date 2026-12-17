@@ -13,7 +13,7 @@ use noodles::vcf::variant::record_buf::{
 
 use crate::cli::Sex;
 use crate::conversion::{Ploidy, determine_ploidy, failed_filters};
-use crate::liftover::{ChainMap, ChangedBase};
+use crate::liftover::{ChainMap, ChangedBase, Lifted};
 use crate::panel_apply::{block_end, is_reference_call};
 use crate::reference::{ParBoundaries, ReferenceError, ReferenceGenome, canonical_key};
 
@@ -122,7 +122,11 @@ impl ChangedSites {
     }
 
     /// The next record that the input leaves out, after its last one.
-    pub(crate) fn next_record(&mut self, target: &ReferenceGenome) -> Option<RecordBuf> {
+    pub(crate) fn next_record(
+        &mut self,
+        chain: &ChainMap,
+        target: &ReferenceGenome,
+    ) -> Option<Lifted> {
         if self.rest.is_none() {
             let sites = std::mem::take(&mut self.sites);
             self.rest = Some(sites.into_values().flatten().collect());
@@ -135,7 +139,8 @@ impl ChangedSites {
                 Said::Nothing | Said::Lifted => continue,
             };
             if let Some(record) = self.record(&base, allele, target) {
-                return Some(record);
+                let is_shared = chain.is_shared(&base.contig, base.lifted);
+                return Some((record, is_shared.then_some(base.chain_id)));
             }
         }
     }
@@ -224,6 +229,22 @@ mod tests {
         sex: Sex,
         records: &[&str],
     ) -> String {
+        let (lifted, summary) = lift_all(new, chain, name, absent_hom_ref, sex, records);
+        // Callers refuse a file that loses too many records, also when others are added.
+        let kept = lifted.iter().filter(|text| !text.ends_with("new"));
+        let dropped = summary.liftover_incompatible + summary.liftover_straddled;
+        assert_eq!(kept.count() + dropped, records.len());
+        lifted.join("; ")
+    }
+
+    fn lift_all(
+        new: &str,
+        chain: &str,
+        name: &str,
+        absent_hom_ref: bool,
+        sex: Sex,
+        records: &[&str],
+    ) -> (Vec<String>, ConversionSummary) {
         let dir = TempDir::new().unwrap();
         let genome = |file: &str, bases: &str| {
             let fasta = dir.path().join(file);
@@ -255,7 +276,6 @@ mod tests {
                     .build()
             })
             .collect();
-        let given = records.len();
         let changed = ChangedSites::new(genome("old.fa", OLD), absent_hom_ref, false, sex, None);
         let target = genome("new.fa", new);
         let mut adapter = LiftoverAdapter::new(Records(records.into_iter()), chain, target, false)
@@ -280,12 +300,8 @@ mod tests {
             ));
         }
         lifted.sort();
-        // Callers refuse a file that loses too many records, also when others are added.
-        let kept = lifted.iter().filter(|(_, text)| !text.ends_with("new"));
-        let dropped = summary.liftover_incompatible + summary.liftover_straddled;
-        assert_eq!(kept.count() + dropped, given);
         let texts = lifted.into_iter().map(|(at, text)| format!("{at} {text}"));
-        texts.collect::<Vec<_>>().join("; ")
+        (texts.collect(), summary)
     }
 
     #[test]
@@ -365,6 +381,37 @@ mod tests {
             "1 A>C 0/1; 3 G>A 1/1 new; 11 A>T 1/1 new; 12 T>A 1/1 new; 14 C>A 1/1 new; \
              15 A>C 1/1 new"
         );
+    }
+
+    #[test]
+    fn a_site_that_two_places_lift_to_has_a_call_only_if_they_agree() {
+        let chain = format!("{SAME}\nchain 900 chrUn_a 20 + 0 20 NAME 20 + 0 20 2\n20\n");
+        let lift = |absent_hom_ref, records: &[&str]| {
+            let (lifted, summary) =
+                lift_all(NEW, &chain, "1", absent_hom_ref, Sex::Female, records);
+            (lifted.join("; "), summary.liftover_contradictory)
+        };
+        for (records, expected, contradictory) in [
+            (["5 T G 0/1", "chrUn_a:5 T G 0/1"], "5 T>G 0/1", 0),
+            // The order means nothing without phase, nor does an ALT that the person lacks.
+            (["5 T G 0/1", "chrUn_a:5 T C,G 2/0"], "5 T>G 0/1", 0),
+            (["5 T G 0/1", "chrUn_a:5 T G 1/1"], "5 T>G ./.", 1),
+            (["5 T . 0/0", "chrUn_a:5 T G 0/1"], "5 T>G ./.", 1),
+            (["5 T G 0/1", "chrUn_a:5 T C 0/1"], "5 T>G ./.", 1),
+            // A no-call contradicts nothing.
+            (["5 T G ./.", "chrUn_a:5 T G 0/1"], "5 T>G 0/1", 0),
+            (["5 T G ./.", "chrUn_a:5 T G ./."], "5 T>G ./.", 0),
+            // Two lines of one place, and two sites.
+            (["5 T C 0/1", "5 T G 0/1"], "5 T>C 0/1; 5 T>G 0/1", 0),
+            (["5 T C 0/1", "chrUn_a:6 T G 0/1"], "5 T>C 0/1; 6 T>G 0/1", 0),
+        ] {
+            let lifted = lift(false, &records);
+            assert_eq!(lifted, (expected.to_string(), contradictory), "{records:?}");
+        }
+        // The first place has no record at 3, which means the old base twice.
+        let (lifted, contradictory) = lift(true, &["1 A C 0/1", "chrUn_a:3 A G 0/1"]);
+        assert!(lifted.starts_with("1 A>C 0/1; 3 G>A ./. new; 8 "), "{lifted}");
+        assert_eq!(contradictory, 1);
     }
 
     #[test]

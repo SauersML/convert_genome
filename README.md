@@ -54,6 +54,7 @@ The conversion pipeline uses a specific logic flow to ensure coordinates are cor
     *   Coordinates are remapped. Records on inverted segments are reverse-complemented, and indels there are re-anchored and left-aligned.
     *   Mitochondrial positions on the revised Cambridge sequence (`MT`, and every DTC export) are the same in both builds and pass through unchanged. UCSC's hg19 calls an older sequence `chrM`, with other bases at the same positions. With `--standardize` or `--panel`, calls on the one are dropped if the reference has the other.
     *   **Fail-Closed Behavior**: Variants that map to multiple locations (ambiguous), do not map at all, or "straddle" chain boundaries (split indels) are discarded, and so are indels where the two builds differ in length, because the new build may already have the inserted or deleted bases. This is done to preserve data integrity. If no chain file can be loaded for the pair of builds, the run fails.
+    *   **Two Places That Become One**: Where records of two places in the old build lift to the same site, it is written once: with the call if both have the same one, and as `./.` if they contradict each other.
     *   **Changed Reference Bases**: At some sites the builds have different bases. A VCF that lists only differences has no record where the person has the old build's base twice, and without one the new build's base would be assumed. If the header says `##pgsAbsentGenotypes=HomRef`, and inside the reference blocks of a gVCF, such sites get a record with the genotype `1/1` and the INFO flag `REFCHANGED`, or `./.` where the input does not settle it. Without that header line nothing is added, because the tool cannot know whether the file is complete. If you cannot know either, add the line and drop these records later. Sequence that only the new build has stays without records. To compare the builds, the tool reads the whole reference of both, and downloads the old one the first time (about 900 MB for GRCh37).
 
 ### Sex Inference & Ploidy
@@ -63,7 +64,7 @@ Unless explicitly overridden via flags, the tool infers sex to ensure correct VC
 *   **Mitochondrial (MT)**: Always treated as Haploid.
 *   **Unknown**: X is Diploid, Y is Haploid.
 
-A file with no Y sites is called female only if its X/autosome heterozygosity ratio is at least 0.4, and unknown otherwise. This cut-off has not been tested on a real female sample, so pass `--sex` when you know the sex.
+The sex is only inferred from enough evidence: the heterozygosity of X shows one or two copies, and the Y sites show whether there is a Y. With too few sites, or if the two contradict each other, the sex is unknown. The cut-offs come from two arrays and have not been tested on others, so pass `--sex` when you know the sex.
 
 ### Allele Standardization (Polarization)
 When `--standardize` is enabled, the tool ensures the `REF` allele in the output VCF matches the FASTA reference provided.
@@ -170,6 +171,7 @@ This function executes the pipeline:
 The return object provides precise metrics on the run, useful for quality control or integration testing:
 *   `total_records` vs `emitted_records`.
 *   `liftover_unmapped`: Count of variants lost due to missing chain mappings.
+*   `liftover_contradictory`: Count of sites written as `./.` because two places of the input lift to them and contradict each other.
 *   `changed_reference_records`: Count of records marked `REFCHANGED`, which liftover added. The counts of emitted records leave them out.
 *   `invalid_genotypes`: Count of malformed input lines.
 *   `reference_failures`: Count of sites where reference lookup failed.
