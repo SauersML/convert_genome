@@ -89,7 +89,10 @@ pub fn load_source_reference(build: &str) -> Result<ReferenceGenome> {
     let name = match canonical_build(build) {
         Some("GRCh37") => "hg19",
         Some("GRCh38") => "hg38",
-        _ => bail!("no reference is available for build '{build}'; expected GRCh37 or GRCh38"),
+        Some("NCBI36") => "hg18",
+        _ => bail!(
+            "no reference is available for build '{build}'; expected NCBI36, GRCh37 or GRCh38"
+        ),
     };
     let reference_path = convert_genome_refs_dir()?.join(format!("{name}.fa"));
 
@@ -116,7 +119,9 @@ pub fn load_source_reference(build: &str) -> Result<ReferenceGenome> {
 /// Why a file's strand could not be settled.
 #[derive(Debug, Error)]
 pub enum StrandInferenceError {
-    #[error("Too few informative SNPs ({tested}) for strand inference. Refusing to guess strand.")]
+    #[error(
+        "Only {tested} SNPs tell which strand the alleles are on, and {MIN_STRAND_SNPS} are needed. The file is very small, or no genome. If its alleles are on the reference's plus strand, pass --alleles-as-written."
+    )]
     TooFewSnps { tested: usize },
     #[error(
         "Inconsistent strand orientation {place}: {plus:.1}% Plus vs {minus:.1}% Minus. File may be mixed or corrupted."

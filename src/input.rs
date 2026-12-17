@@ -15,7 +15,7 @@ use crate::dtc::{Allele as DtcAllele, ReadError, Record as DtcRecord};
 use crate::external_sort::{RecordExternalSorter, SortFormat, SortedRecordIter, place};
 use crate::harmonize::complement;
 use crate::panel_apply::{ABSENT_GENOTYPES_KEY, InputQcMeta};
-use crate::reference::{ReferenceGenome, UCSC_HG19_CHRM_LENGTH, canonical_key};
+use crate::reference::{ParBoundaries, ReferenceGenome, UCSC_HG19_CHRM_LENGTH, canonical_key};
 use clap::ValueEnum;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]
@@ -144,6 +144,8 @@ pub struct DtcSource {
     malformed: usize,
     reference: Option<ReferenceGenome>,
     config: ConversionConfig,
+    /// Those of the array's own build.
+    par_boundaries: ParBoundaries,
     header_keys: Keys,
     /// When true, per-sample [`crate::dtc::ArrayMetrics`] are emitted as the
     /// BAF/LRR/IGC/GTS FORMAT fields (GenomeStudio inputs). The key order here
@@ -163,6 +165,7 @@ impl DtcSource {
         mut file: ArrayFile,
         reference: Option<ReferenceGenome>,
         config: ConversionConfig,
+        par_boundaries: ParBoundaries,
         inferred_strand: Option<crate::source_ref::InferredStrand>,
     ) -> Self {
         // GenomeStudio inputs carry per-sample array metrics; declare them as
@@ -184,6 +187,7 @@ impl DtcSource {
             malformed: file.malformed,
             reference,
             config,
+            par_boundaries,
             header_keys: keys,
             emit_metrics,
             inferred_strand: inferred_strand.unwrap_or(crate::source_ref::InferredStrand::Forward),
@@ -267,7 +271,7 @@ impl DtcSource {
             &canonical_name,
             position,
             self.config.sex.unwrap_or(crate::cli::Sex::Unknown),
-            self.config.par_boundaries.as_ref(),
+            &self.par_boundaries,
         );
 
         // Normalize

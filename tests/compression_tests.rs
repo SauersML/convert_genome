@@ -32,6 +32,8 @@ fn assert_converts(name: &str, content: &[u8]) {
         sex: Some(convert_genome::cli::Sex::Female),
         // One heterozygous array call does not tell the builds apart.
         input_build: name.starts_with("array").then(|| "GRCh38".into()),
+        // Nor their strands.
+        alleles_as_written: true,
         min_emitted_variants: 0,
         min_build_confidence: 0.0,
         max_parse_error_ratio: 1.0,

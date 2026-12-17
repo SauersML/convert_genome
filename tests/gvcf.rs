@@ -98,7 +98,6 @@ fn convert(
         set_failed_calls_missing: failed_calls_missing,
         alleles_as_written: false,
         sex: Some(Sex::Female),
-        par_boundaries: None,
         standardize: false,
         panel: Some(path("panel.vcf")),
         input_build: Some("GRCh38".into()),

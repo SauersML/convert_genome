@@ -32,6 +32,9 @@ use std::collections::BTreeMap;
 /// What a conversion did with its records; the report's `statistics` block.
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct ConversionSummary {
+    /// The sex that was named or inferred. The report has it with the sample.
+    #[serde(skip)]
+    pub sex: Option<cli::Sex>,
     pub total_records: usize,
     pub emitted_records: usize,
     pub variant_records: usize,

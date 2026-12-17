@@ -35,7 +35,6 @@ fn convert(
         input_format: InputFormat::Dtc,
         assembly: assembly.into(),
         reference_fasta: Some(reference.path().into()),
-        par_boundaries: None,
         min_emitted_variants: 0,
         min_build_confidence: 0.0,
         max_parse_error_ratio: 1.0,
