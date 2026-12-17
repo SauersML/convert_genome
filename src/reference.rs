@@ -13,6 +13,8 @@ use noodles::fasta::{self, fai};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
+use crate::source_ref::write_atomically;
+
 /// Length of the revised Cambridge sequence, the mitochondrion of GRCh37, GRCh38 and consumer arrays.
 pub(crate) const RCRS_LENGTH: u64 = 16_569;
 
@@ -236,7 +238,9 @@ fn should_rebuild_index(fasta_path: &Path, index_path: &Path) -> Result<bool, io
 
 fn build_and_write_index(path: &Path, index_path: &Path) -> Result<fai::Index, ReferenceError> {
     let index = fasta::fs::index(path)?;
-    fai::fs::write(index_path, &index)?;
+    write_atomically(index_path, |file| {
+        fai::io::Writer::new(file).write_index(&index)
+    })?;
     Ok(index)
 }
 
