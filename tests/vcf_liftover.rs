@@ -322,8 +322,8 @@ fn a_chrm_without_a_length_is_the_sequence_that_has_its_bases() -> Result<()> {
     let (same, telling): (Vec<u64>, Vec<u64>) = (8_000..8_040).partition(reads_the_same);
     let lifted: Vec<u64> = telling
         .iter()
-        .map(|at| -> Result<u64> { Ok(chain.lift("chrM", at - 1)?.1 + 1) })
-        .collect::<Result<_>>()?;
+        .map(|at| chain.lift("chrM", at - 1).unwrap().1 + 1)
+        .collect();
     assert_ne!(lifted, telling);
 
     for (genome, positions, expected) in [
@@ -368,7 +368,7 @@ fn the_pseudoautosomal_regions_of_x_lift_to_each_other() -> Result<()> {
             (last + 1, true),
         ] {
             assert_eq!(limits.is_par("X", position), is_par, "{build} {position}");
-            let (contig, lifted, _) = chain.lift("chrX", position - 1)?;
+            let (contig, lifted, _) = chain.lift("chrX", position - 1).unwrap();
             assert_eq!(contig, "chrX");
             assert_eq!(grch38.is_par("X", lifted + 1), is_par, "{build} {position}");
         }
