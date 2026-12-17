@@ -37,7 +37,7 @@ pub struct ChangedSites {
     absent_hom_ref: bool,
     failed_calls_missing: bool,
     sex: Sex,
-    par_boundaries: Option<ParBoundaries>,
+    par_boundaries: ParBoundaries,
     sites: BTreeMap<String, Vec<(ChangedBase, Said)>>,
     /// The sites still to be written, once the input has ended.
     rest: Option<Vec<(ChangedBase, Said)>>,
@@ -49,7 +49,7 @@ impl ChangedSites {
         absent_hom_ref: bool,
         failed_calls_missing: bool,
         sex: Sex,
-        par_boundaries: Option<ParBoundaries>,
+        par_boundaries: ParBoundaries,
     ) -> Self {
         Self {
             source_reference,
@@ -154,8 +154,7 @@ impl ChangedSites {
         let contig = target.resolve_contig_name(&base.contig)?;
         let position = base.lifted + 1;
         let is_y = canonical_key(contig) == "Y";
-        let boundaries = self.par_boundaries.as_ref();
-        let genotype = match determine_ploidy(contig, position, self.sex, boundaries) {
+        let genotype = match determine_ploidy(contig, position, self.sex, &self.par_boundaries) {
             Ploidy::Haploid if !is_y || self.sex == Sex::Male => allele.to_string(),
             Ploidy::Diploid if !is_y => format!("{allele}/{allele}"),
             _ => return None,
@@ -198,6 +197,7 @@ mod tests {
     use crate::ConversionSummary;
     use crate::input::VariantSource;
     use crate::liftover::LiftoverAdapter;
+    use crate::reference::UCSC_HG19_CHRM_LENGTH;
 
     struct Records(std::vec::IntoIter<RecordBuf>);
 
@@ -276,9 +276,10 @@ mod tests {
                     .build()
             })
             .collect();
-        let changed = ChangedSites::new(genome("old.fa", OLD), absent_hom_ref, false, sex, None);
-        let target = genome("new.fa", new);
-        let mut adapter = LiftoverAdapter::new(Records(records.into_iter()), chain, target, false)
+        let limits = ParBoundaries::new("GRCh38").unwrap();
+        let changed = ChangedSites::new(genome("old.fa", OLD), absent_hom_ref, false, sex, limits);
+        let (records, target) = (Records(records.into_iter()), genome("new.fa", new));
+        let mut adapter = LiftoverAdapter::new(records, chain, target, Some(UCSC_HG19_CHRM_LENGTH))
             .with_changed_sites(changed);
         let mut summary = ConversionSummary::default();
         let mut lifted = Vec::new();

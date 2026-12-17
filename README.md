@@ -23,7 +23,7 @@ On Linux the binary needs glibc 2.28 or newer, as in Debian 10, Ubuntu 20.04 and
 3.  **Automatic Inference**:
     *   **Genome Build**: Detects if input is GRCh37/hg19 or GRCh38/hg38 from its bases, on whichever strand they are reported. The run stops if neither build clearly fits better; `--input-build` names the build instead.
     *   **Biological Sex**: Infers sex based on X-chromosome heterozygosity and Y-chromosome variant density (needed to determine ploidy for VCF).
-    *   **Strand Orientation**: Detects if a DTC file is reported on the forward or reverse strand relative to the reference. A file that mixes both strands is refused: more than 90% of the informative SNPs must agree on one, in the whole file and on every chromosome that has at least 50 of them. The mitochondrion is not checked.
+    *   **Strand Orientation**: Detects if a DTC file is reported on the forward or reverse strand relative to the reference. A file that mixes both strands is refused: more than 90% of the informative SNPs must agree on one, in the whole file and on every chromosome that has at least 50 of them. A file with fewer than 50 is refused, because they do not tell its strand; `--alleles-as-written` takes its alleles as they are. The mitochondrion is not checked.
 4.  **Automatic Liftover**: If the detected input build differs from the requested output assembly (e.g., input is hg19, output is GRCh38), the tool automatically downloads UCSC chain files and lifts coordinates over.
 5.  **Standardization & Harmonization**:
     *   **Allele Polarization**: Swaps REF/ALT alleles to match the provided reference genome.
@@ -37,7 +37,7 @@ On Linux the binary needs glibc 2.28 or newer, as in Debian 10, Ubuntu 20.04 and
 ### Input Parsing
 The tool automatically detects the input format. It supports:
 *   **DTC Formats**: 23andMe, AncestryDNA (5-column), MyHeritage (CSV), deCODEme (6-column with strand), and generic whitespace-delimited formats.
-*   **Standard Formats**: VCF and BCF inputs are also supported for normalization/liftover tasks. A `0/0` with a depth (`DP`) of 0 is read as missing, unless the sample has a dosage (`DS`) or probabilities (`GP`): one person cut out of a joint call has these where only others had reads. A `0/0` whose `GP` is all 0 is missing too. The summary says how many there were. A record that cannot be read is skipped, but stops the run if the header says `##pgsAbsentGenotypes=HomRef`, because its site would count as homozygous reference.
+*   **Standard Formats**: VCF and BCF inputs are also supported for normalization/liftover tasks. A `0/0` with a depth (`DP`) of 0 is read as missing, unless the sample has a dosage (`DS`) or probabilities (`GP`): one person cut out of a joint call has these where only others had reads. Any call whose `GP` is all 0 is missing too, as in PLINK 2, unless the sample has a `DS`. The summary says how many there were. A record that cannot be read is skipped, but stops the run if the header says `##pgsAbsentGenotypes=HomRef`, because its site would count as homozygous reference.
 
 **Compression**: Inputs can be `.gz`, `.zip`, bgzipped, or some combination thereof. A compressed file that ends too early is refused, and so is a bgzipped one without the empty block that `bgzip` writes at its end.
 
@@ -52,7 +52,7 @@ The conversion pipeline uses a specific logic flow to ensure coordinates are cor
 4.  **Liftover Execution**:
     *   Required chain files (e.g., `hg19ToHg38.over.chain.gz`) are automatically downloaded from UCSC to a local cache.
     *   Coordinates are remapped. Records on inverted segments are reverse-complemented, and indels there are re-anchored and left-aligned.
-    *   Mitochondrial positions on the revised Cambridge sequence (`MT`, and every DTC export) are the same in both builds and pass through unchanged. UCSC's hg19 calls an older sequence `chrM`, with other bases at the same positions. With `--standardize` or `--panel`, calls on the one are dropped if the reference has the other.
+    *   Mitochondrial positions on the revised Cambridge sequence (`MT`, and every DTC export) are the same in both builds and pass through unchanged. UCSC's hg19 calls an older sequence `chrM`, with other bases at the same positions. With `--standardize` or `--panel`, calls on the one are dropped if the reference has the other. If the header of a GRCh37 file gives no length for `chrM`, it is the sequence that has all of the file's REF bases there. If both or neither have them, the mitochondrial records are left out.
     *   **Fail-Closed Behavior**: Variants that map to multiple locations (ambiguous), do not map at all, or "straddle" chain boundaries (split indels) are discarded, and so are indels where the two builds differ in length, because the new build may already have the inserted or deleted bases. This is done to preserve data integrity. If no chain file can be loaded for the pair of builds, the run fails.
     *   **Wrong Strand**: REF always fits the new build after lifting, so a VCF's SNVs are compared with the reference of their own build first. One that fits it only on the other strand, or not at all, is dropped and counted. Records whose REF and ALT are exchanged fit. An A/T or C/G record fits on either strand, so the share of the others is what tells whether a file is reversed. This needs the old build's reference, which is downloaded the first time.
     *   **Two Places That Become One**: Where records of two places in the old build lift to the same site, it is written once: with the call if both have the same one, and as `./.` if they contradict each other.
@@ -63,9 +63,9 @@ Unless explicitly overridden via flags, the tool infers sex to ensure correct VC
 *   **Female**: X is Diploid, Y is absent (or filtered).
 *   **Male**: X and Y are Haploid, *except* in Pseudoautosomal Regions (PAR1/PAR2), where they remain Diploid.
 *   **Mitochondrial (MT)**: Always treated as Haploid.
-*   **Unknown**: X is Diploid, Y is Haploid.
+*   **Unknown**: X is Diploid, Y is Haploid except in the Pseudoautosomal Regions.
 
-The sex is only inferred from enough evidence: the heterozygosity of X shows one or two copies, and the Y sites show whether there is a Y. With too few sites, or if the two contradict each other, the sex is unknown. The cut-offs come from two arrays and have not been tested on others, so pass `--sex` when you know the sex.
+The sex is only inferred from enough evidence: the heterozygosity of X shows one or two copies, and the Y sites show whether there is a Y. With too few sites, or if the two contradict each other, the sex is unknown, and the run says so. It cannot be inferred from positions in another build than GRCh37 and GRCh38: such a run needs `--sex`. The cut-offs come from two arrays and have not been tested on others, so pass `--sex` when you know the sex.
 
 ### Allele Standardization (Polarization)
 When `--standardize` is enabled, the tool ensures the `REF` allele in the output VCF matches the FASTA reference provided.
@@ -135,7 +135,7 @@ convert_genome INPUT --output-dir DIR [OPTIONS]
 *   `--format`: `vcf`, `bcf`, or `plink`.
 *   `--output-build`: The **target** assembly (e.g., `GRCh38`). Drives liftover.
 *   `--input-build`: The assembly the input is in, when known. Skips build detection.
-*   `--sex`: Override automatic sex inference (`male` or `female`).
+*   `--sex`: Override automatic sex inference (`male`, `female` or `unknown`).
 *   `--standardize`: Enable reference-based allele polarization and normalization.
 *   `--panel`: Path to a VCF/BCF reference panel for harmonization.
 *   `--variants-only`: Output only sites where the sample differs from the reference.
@@ -154,7 +154,7 @@ For Rust developers, the core logic is exposed via the `conversion` module. The 
 The configuration object controls the entire pipeline state. `ConversionConfig::new(input, output)` fills in the command line's defaults:
 *   **Paths**: Input, output, reference FASTA, and optional panel paths.
 *   **Format Enums**: `InputFormat` (DTC/VCF/BCF) and `OutputFormat`.
-*   **Biological Context**: `Sex` enum, `ParBoundaries` (defined ranges for X/Y recombination), and `assembly` string.
+*   **Biological Context**: `Sex` enum and `assembly` string.
 *   **Flags**: `standardize` (bool), `include_reference_sites` (bool).
 
 ### `convert_dtc_file(config: ConversionConfig) -> Result<ConversionSummary>`
@@ -171,6 +171,7 @@ This function executes the pipeline:
 ### `ConversionSummary`
 The return object provides precise metrics on the run, useful for quality control or integration testing:
 *   `total_records` vs `emitted_records`.
+*   `sex`: The sex that was named or inferred.
 *   `liftover_unmapped`: Count of variants lost due to missing chain mappings.
 *   `liftover_snvs_checked`, `liftover_other_strand`, `liftover_source_mismatch`: Count of a VCF's SNVs that were compared with their own build before lifting, and of those dropped because they fit it only on the other strand or not at all.
 *   `liftover_contradictory`: Count of sites written as `./.` because two places of the input lift to them and contradict each other.

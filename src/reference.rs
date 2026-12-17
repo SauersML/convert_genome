@@ -13,7 +13,7 @@ use noodles::fasta::{self, fai};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
-use crate::source_ref::write_atomically;
+use crate::source_ref::{canonical_build, write_atomically};
 
 /// Length of the revised Cambridge sequence, the mitochondrion of GRCh37, GRCh38 and consumer arrays.
 pub(crate) const RCRS_LENGTH: u64 = 16_569;
@@ -313,30 +313,33 @@ fn build_alias_map(contigs: &[ReferenceContig]) -> HashMap<String, usize> {
     map
 }
 
+/// The pseudoautosomal regions of a build.
 #[derive(Debug, Clone)]
 pub struct ParBoundaries {
-    x_ranges: Vec<(u64, u64)>,
-    y_ranges: Vec<(u64, u64)>,
+    x_ranges: [(u64, u64); 2],
+    y_ranges: [(u64, u64); 2],
 }
 
 impl ParBoundaries {
-    pub fn new(assembly: &str) -> Option<Self> {
-        let asm = assembly.to_uppercase();
-        if asm.contains("38") {
-            // GRCh38 coordinates
-            Some(Self {
-                x_ranges: vec![(10_001, 2_781_479), (155_701_383, 156_030_895)],
-                y_ranges: vec![(10_001, 2_781_479), (56_887_903, 57_217_415)],
-            })
-        } else if asm.contains("37") || asm.contains("19") {
-            // GRCh37 coordinates
-            Some(Self {
-                x_ranges: vec![(60_001, 2_699_520), (154_931_044, 155_260_560)],
-                y_ranges: vec![(10_001, 2_649_520), (59_034_050, 59_363_566)],
-            })
-        } else {
-            None
-        }
+    pub fn new(build: &str) -> anyhow::Result<Self> {
+        let (x_ranges, y_ranges) = match canonical_build(build) {
+            Some("NCBI36") => (
+                [(1, 2_709_520), (154_584_238, 154_913_754)],
+                [(1, 2_709_520), (57_443_438, 57_772_954)],
+            ),
+            Some("GRCh37") => (
+                [(60_001, 2_699_520), (154_931_044, 155_260_560)],
+                [(10_001, 2_649_520), (59_034_050, 59_363_566)],
+            ),
+            Some("GRCh38") => (
+                [(10_001, 2_781_479), (155_701_383, 156_030_895)],
+                [(10_001, 2_781_479), (56_887_903, 57_217_415)],
+            ),
+            _ => anyhow::bail!(
+                "the pseudoautosomal regions of build '{build}' are not known; expected NCBI36, GRCh37 or GRCh38"
+            ),
+        };
+        Ok(Self { x_ranges, y_ranges })
     }
 
     pub fn is_par(&self, chrom: &str, pos: u64) -> bool {

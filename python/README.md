@@ -18,9 +18,11 @@ counts = convert_genome.convert("23andme.txt", "out.vcf", assembly="GRCh38", inp
 print(counts["emitted_records"])
 ```
 
-`convert` settles the build and the sex itself if you leave them out. The code runs
-inside the Python process, and other threads go on meanwhile. A failed conversion
-raises `RuntimeError`, a wrong option `ValueError`.
+`convert` settles the build and the sex itself if you leave them out, and gives the sex
+back as `counts["sex"]`. `infer_sex` detects a build that you leave out. A build that
+is not clear is never guessed: `detect_build` gives `None`, and the other two raise an
+error. The code runs inside the Python process, and other threads go on meanwhile. A
+failed conversion raises `RuntimeError`, a wrong option `ValueError`.
 
 Options of `convert`, all by keyword:
 
