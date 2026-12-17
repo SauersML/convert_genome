@@ -43,3 +43,14 @@ jobs:
 
       - name: Benchmarks run
         run: cargo bench --locked --bench conversion -- --test
+
+      # Its tests need the cache folder that Linux has.
+      - name: Python package
+        if: runner.os == 'Linux'
+        working-directory: python
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          pip install maturin pytest
+          maturin develop --locked
+          pytest tests

@@ -336,7 +336,7 @@ fn print_summary(summary: &ConversionSummary) {
 
     if summary.calls_without_reads > 0 {
         println!(
-            "Read {count} reference calls as missing: a depth of 0, or a GP of only zeros, means that there was no data.",
+            "Read {count} calls as missing: a GP of only zeros, or a depth of 0 beside a reference call, means that there was no data.",
             count = summary.calls_without_reads
         );
     }

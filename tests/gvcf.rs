@@ -234,7 +234,7 @@ fn a_reference_line_beside_a_variant_is_no_second_call() -> Result<()> {
 
 /// A person cut out of a joint call has these where only the others had reads.
 #[test]
-fn a_reference_call_without_a_read_is_missing() -> Result<()> {
+fn a_call_without_data_is_missing() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for (sample, genotype) in [
         ("GT:DP 0/0:0", "./."),
@@ -246,6 +246,13 @@ fn a_reference_call_without_a_read_is_missing() -> Result<()> {
         ("GT:DP:GP 0/0:0:.,.,.", "./."),
         ("GT:DP:GP 0/0:0:0,0,0", "./."),
         ("GT:GP 0/0:0,0,0", "./."),
+        ("GT:GP 0/1:0,0,0", "./."),
+        ("GT:GP 1|1:0,0,0", ".|."),
+        ("GT:DP:GP 0/1:9:0,0,0", "./."),
+        ("GT:DS:GP 0/1:.:0,0,0", "./."),
+        ("GT:DS:GP 0/1:1:0,0,0", "0/1"),
+        ("GT:DS:GP 0/0:0:0,0,0", "0/0"),
+        ("GT:GP 0/1:0,1,0", "0/1"),
         ("GT:GP 0/0:1,0,0", "0/0"),
         ("GT:DP 0/0:1", "0/0"),
         ("GT:DP 0/0:.", "0/0"),
@@ -272,6 +279,7 @@ fn a_certain_reference_call_is_not_one_without_data() -> Result<()> {
         (phred, "A . . . . GT:GP 0/0:0", "0/0"),
         (phred, "A G . . . GT:DP:GP 0/0:9:0,27,270", "0/0"),
         (phred, "A G . . . GT:DP:GP 0/0:0:0,3,30", "./."),
+        (phred, "A G . . . GT:GP 0/1:0,0,0", "0/1"),
     ] {
         let written = convert(
             dir.path(),

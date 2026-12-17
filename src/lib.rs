@@ -49,8 +49,8 @@ pub struct ConversionSummary {
     pub invalid_genotypes: usize,
     pub symbolic_allele_records: usize,
     pub parse_errors: usize,
-    /// Records whose reference call had a depth of 0 or no probability above 0, and was read as
-    /// missing.
+    /// Records with a call that was read as missing, because it had no probability above 0, or was
+    /// a reference call with a depth of 0.
     pub calls_without_reads: usize,
     // Records dropped by liftover, by reason. A caller gates on these: a file whose sites mostly
     // fail to lift is not in the build it was detected as.

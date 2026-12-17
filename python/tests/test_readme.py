@@ -55,6 +55,15 @@ def test_the_example_in_the_readme(sites):
     assert genotypes == {("1", "0/0"), ("1", "0/1"), ("X", "0"), ("Y", "0")}
 
 
+def test_a_build_left_out_is_detected_and_never_guessed(sites):
+    assert convert_genome.infer_sex("23andme.txt") == convert_genome.infer_sex("23andme.txt", build="GRCh38")
+    few = Path("23andme.txt").read_text().splitlines(keepends=True)[:6]
+    Path("few.txt").write_text("".join(few))
+    assert convert_genome.detect_build("few.txt")["build"] is None
+    with pytest.raises(RuntimeError, match="which version of the human genome"):
+        convert_genome.infer_sex("few.txt")
+
+
 @pytest.mark.parametrize("option", ["sex", "input_format", "output_format"])
 def test_a_wrong_option_is_a_value_error(option):
     with pytest.raises(ValueError, match="nonsense"):

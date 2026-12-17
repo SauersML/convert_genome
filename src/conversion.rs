@@ -1132,9 +1132,10 @@ pub(crate) fn set_genotypes_missing(
     *record.samples_mut() = Samples::new(keys, samples);
 }
 
-/// Set reference calls without data to missing, and say whether there were any. They have a depth
-/// of 0, as in a joint call where only other people had reads. A dosage or probabilities of its own
-/// protect such a call, because it was imputed. Probabilities that are all 0 mean no data too.
+/// Set calls without data to missing, and say whether there were any. Probabilities that are all 0
+/// mean no data for any call, as in PLINK 2. Without probabilities, a depth of 0 does for a
+/// reference call: in a joint call only other people had reads there. A dosage protects both,
+/// because such a call was imputed.
 ///
 /// GP says none of this if it is phred-scaled, as DRAGEN writes it: 0 is certain there.
 pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf, has_phred_gp: bool) -> bool {
@@ -1147,23 +1148,21 @@ pub(crate) fn set_calls_without_reads_missing(record: &mut RecordBuf, has_phred_
     let probabilities = probabilities.filter(|_| !has_phred_gp);
     let is_without_reads = |sample: &[Option<Value>]| {
         let field = |index: Option<usize>| sample.get(index?).and_then(Option::as_ref);
-        let is_reference = match field(Some(genotype)) {
-            Some(Value::Genotype(call)) => {
-                let mut alleles = call.as_ref().iter();
-                alleles.all(|allele| allele.position() == Some(0))
-            }
-            _ => false,
+        let Some(Value::Genotype(call)) = field(Some(genotype)) else {
+            return false;
         };
-        let has_no_reads = field(depth).is_some_and(is_zero);
-        let is_imputed = [dosage, probabilities]
-            .map(field)
-            .into_iter()
-            .flatten()
-            .any(has_a_value);
-        // Without an ALT there is one genotype, and one number for it.
-        let is_all_zero =
-            field(probabilities).is_some_and(|gp| is_zero(gp) && numbers(gp).len() > 1);
-        is_reference && (is_all_zero || (has_no_reads && !is_imputed))
+        let mut alleles = call.as_ref().iter().map(|allele| allele.position());
+        let is_missing = alleles.clone().all(|allele| allele.is_none());
+        if is_missing || field(dosage).is_some_and(has_a_value) {
+            return false;
+        }
+        match field(probabilities).filter(|gp| has_a_value(gp)) {
+            // Without an ALT there is one genotype, and one number for it.
+            Some(gp) => is_zero(gp) && numbers(gp).len() > 1,
+            None => {
+                field(depth).is_some_and(is_zero) && alleles.all(|allele| allele == Some(0))
+            }
+        }
     };
     let is_affected = {
         let mut samples = record.samples().values();
