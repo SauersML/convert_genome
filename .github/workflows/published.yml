@@ -1,0 +1,70 @@
+name: Published packages
+
+# Installs the newest release from GitHub, crates.io and PyPI and converts one of the files in data/ with each.
+on:
+  push:
+    branches: ["check-published"]
+
+permissions:
+  contents: read
+
+env:
+  VERSION: 0.3.11
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  install:
+    name: Install on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: From GitHub
+        run: |
+          bash install.sh
+          mkdir -p "$RUNNER_TEMP/check"
+          cp "$HOME/.local/bin/convert_genome" "$RUNNER_TEMP/check/github"
+
+      - name: Digests of the Linux archives
+        run: |
+          for system in linux-x64 linux-arm64; do
+            file="convert_genome-$system.tar.gz"
+            curl -fsSL --retry 5 "https://github.com/SauersML/convert_genome/releases/download/v$VERSION/$file" | shasum -a 256 | sed "s/-$/$file/"
+          done
+
+      - name: From crates.io
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update
+          cargo +nightly install convert_genome --version "=$VERSION" --locked --root "$RUNNER_TEMP/crate"
+          cp "$RUNNER_TEMP/crate/bin/convert_genome" "$RUNNER_TEMP/check/crates"
+
+      - name: From PyPI
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --only-binary :all: "convert_genome==$VERSION"
+
+      - name: Convert
+        run: |
+          cp "$(git ls-files data | head -1)" "$RUNNER_TEMP/check/input.txt"
+          cp .github/check_published.py "$RUNNER_TEMP/check/"
+          cd "$RUNNER_TEMP/check"
+          for from in github crates; do
+            [ "$("./$from" --version)" = "convert_genome $VERSION" ]
+            "./$from" input.txt "$from.vcf" > "$from.log" 2>&1 || { tail -20 "$from.log"; exit 1; }
+          done
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import os
+          import convert_genome
+          assert convert_genome.__version__ == os.environ["VERSION"], convert_genome.__version__
+          print(convert_genome.convert("input.txt", "pypi.vcf", assembly="GRCh38"))
+          PY
+          python3 check_published.py input.txt github.vcf crates.vcf pypi.vcf
