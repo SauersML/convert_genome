@@ -185,6 +185,14 @@ fn records_on_the_other_strand_are_dropped_and_counted() -> Result<()> {
         assert_eq!(summary.liftover_source_mismatch, 0);
         assert_eq!(rows.len(), 100 - turned as usize);
     }
+
+    // Where GRCh37 reads A, this became A>T 1/1.
+    let reads_a = |at: &u64| hg19.base("chr1", *at).is_ok_and(|base| base == 'A');
+    let position = (1_000_000..1_001_000).find(reads_a).unwrap();
+    let record = format!("chr1 {position} . T . . . . GT 0/0");
+    let input = write_vcf(&temp, "", &record)?;
+    let (rows, summary) = convert(config_for(&input, hg38.path()))?;
+    assert_eq!((rows.len(), summary.liftover_other_strand), (0, 1));
     Ok(())
 }
 

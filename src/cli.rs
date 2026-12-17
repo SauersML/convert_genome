@@ -301,6 +301,14 @@ fn print_summary(summary: &ConversionSummary) {
         );
     }
 
+    let misfits = summary.liftover_other_strand + summary.liftover_source_mismatch;
+    if misfits * 100 > summary.liftover_snvs_checked {
+        println!(
+            "{misfits} of {checked} SNVs do not have the base of the input's build. A share this large usually means that the file states the wrong build or is on the wrong strand.",
+            checked = summary.liftover_snvs_checked
+        );
+    }
+
     if summary.liftover_contradictory > 0 {
         println!(
             "Wrote {count} sites without a call, because two places of the input lift to them and contradict each other.",

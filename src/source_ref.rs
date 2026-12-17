@@ -95,7 +95,18 @@ pub fn load_source_reference(build: &str) -> Result<ReferenceGenome> {
 
     // The server answers plain http with 403.
     let url = format!("https://hgdownload.soe.ucsc.edu/goldenPath/{name}/bigZips/{name}.fa.gz");
-    cache_download(&url, &reference_path)?;
+    if !reference_path.exists() {
+        tracing::info!(
+            "{name}.fa, the reference of {build}, is downloaded once: about 900 MB, 3.2 GB unpacked"
+        );
+    }
+    cache_download(&url, &reference_path).with_context(|| {
+        format!(
+            "the reference of {build} is needed and could not be downloaded; a copy of UCSC's \
+             {name}.fa works too if you put it at {}",
+            reference_path.display()
+        )
+    })?;
 
     // Opening writes the .fai index beside the FASTA when it is missing.
     ReferenceGenome::open(&reference_path, None)
