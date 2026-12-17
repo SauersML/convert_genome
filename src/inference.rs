@@ -7,7 +7,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use infer_sex::{
-    Chromosome, DecisionThresholds, GenomeBuild, InferenceConfig, InferredSex, PlatformDefinition,
+    Chromosome, GenomeBuild, InferenceConfig, InferredSex, PlatformDefinition,
     SexInferenceAccumulator, VariantInfo,
 };
 use noodles::vcf::variant::record_buf::samples::sample::Value;
@@ -102,10 +102,6 @@ pub fn infer_sex_detail_from_records(records: &[DtcRecord], build: &str) -> Resu
     evidence.call()
 }
 
-/// The X-to-autosome heterozygosity ratio from which a sample visibly has two X chromosomes. A
-/// haploid X gives a ratio near 0, its few heterozygotes being miscalls.
-const DIPLOID_X_HET_RATIO: f64 = 0.4;
-
 /// The sites one sample was typed at, counted the way `infer_sex` needs them.
 struct SexEvidence {
     build: GenomeBuild,
@@ -159,7 +155,6 @@ impl SexEvidence {
                 n_attempted_autosomes: self.n_autosomes,
                 n_attempted_y_nonpar: self.n_y_nonpar,
             },
-            thresholds: Some(DecisionThresholds::default()),
         });
         for variant in &self.calls {
             acc.process_variant(variant);
@@ -175,15 +170,8 @@ impl SexEvidence {
             result.report.x_autosome_het_ratio
         );
 
-        let x_is_diploid = result
-            .report
-            .x_autosome_het_ratio
-            .is_some_and(|ratio| ratio >= DIPLOID_X_HET_RATIO);
         let sex = match result.final_call {
             InferredSex::Male => Sex::Male,
-            // The library reads "no Y calls" as female even when the file has no Y sites at all,
-            // as many exports do not. Then only a visibly diploid X says female.
-            InferredSex::Female if self.n_y_nonpar == 0 && !x_is_diploid => Sex::Unknown,
             InferredSex::Female => Sex::Female,
             InferredSex::Indeterminate => Sex::Unknown,
         };
@@ -410,7 +398,7 @@ mod tests {
         }
     }
 
-    /// 200 autosomal sites and 200 on X outside the pseudoautosomal regions, every
+    /// 200 autosomal sites and 200 far apart on X outside the pseudoautosomal regions, every
     /// fourth autosomal one heterozygous, plus 50 male-specific Y sites if asked for.
     fn sex_records(x_is_diploid: bool, y_genotype: Option<&str>) -> Vec<DtcRecord> {
         let record = |chromosome: &str, position: u64, genotype: &str| DtcRecord {
@@ -427,7 +415,8 @@ mod tests {
         let mut records = Vec::new();
         for i in 0..200 {
             records.push(record("1", 1_000_000 + i, call(i, true)));
-            records.push(record("23", 50_000_000 + i, call(i, x_is_diploid)));
+            let position = 10_000_000 + 250_000 * i;
+            records.push(record("23", position, call(i, x_is_diploid)));
         }
         if let Some(genotype) = y_genotype {
             for i in 0..50 {
@@ -451,9 +440,15 @@ mod tests {
     }
 
     #[test]
-    fn a_file_without_y_sites_is_female_only_when_x_is_diploid() {
+    fn without_y_sites_enough_of_x_decides() {
         assert_eq!(sex(&sex_records(true, None)), Sex::Female);
-        assert_eq!(sex(&sex_records(false, None)), Sex::Unknown);
+        assert_eq!(sex(&sex_records(false, None)), Sex::Male);
+        // Sites that are inherited together are little evidence, and autosomes are none.
+        let mut close = sex_records(true, None);
+        for (i, record) in close.iter_mut().enumerate() {
+            record.position = 50_000_000 + i as u64;
+        }
+        assert_eq!(sex(&close), Sex::Unknown);
         let mut autosomes = sex_records(true, None);
         autosomes.retain(|record| record.chromosome == "1");
         assert_eq!(sex(&autosomes), Sex::Unknown);

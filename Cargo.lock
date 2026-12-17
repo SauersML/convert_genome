@@ -725,9 +725,9 @@ dependencies = [
 
 [[package]]
 name = "infer_sex"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4461926ef89dbe4472e7d0048f43291b7cd3a1fe226f8c4626bee1b4457bb5d"
+checksum = "8ba9051398f7b1c7a2ebde43ee48bdc1e78cabaef0cb484f9367b3fdffc413e0"
 
 [[package]]
 name = "is_terminal_polyfill"

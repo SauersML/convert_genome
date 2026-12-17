@@ -64,7 +64,7 @@ Unless explicitly overridden via flags, the tool infers sex to ensure correct VC
 *   **Mitochondrial (MT)**: Always treated as Haploid.
 *   **Unknown**: X is Diploid, Y is Haploid.
 
-A file with no Y sites is called female only if its X/autosome heterozygosity ratio is at least 0.4, and unknown otherwise. This cut-off has not been tested on a real female sample, so pass `--sex` when you know the sex.
+The sex is only inferred from enough evidence: the heterozygosity of X shows one or two copies, and the Y sites show whether there is a Y. With too few sites, or if the two contradict each other, the sex is unknown. The cut-offs come from two arrays and have not been tested on others, so pass `--sex` when you know the sex.
 
 ### Allele Standardization (Polarization)
 When `--standardize` is enabled, the tool ensures the `REF` allele in the output VCF matches the FASTA reference provided.
