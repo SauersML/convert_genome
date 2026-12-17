@@ -1030,6 +1030,7 @@ fn merge_summary(into: &mut crate::ConversionSummary, delta: &crate::ConversionS
     into.liftover_straddled += delta.liftover_straddled;
     into.changed_reference_records += delta.changed_reference_records;
     into.liftover_contig_missing += delta.liftover_contig_missing;
+    into.liftover_contradictory += delta.liftover_contradictory;
 }
 
 /// Give a record the types and missing values that VCF 4.5 and BCF writers accept.
@@ -1081,7 +1082,10 @@ pub(crate) fn failed_filters(record: &RecordBuf) -> impl Iterator<Item = &String
 
 /// Make the genotypes of the chosen samples missing, and the dosages and probabilities that say the
 /// same.
-fn set_genotypes_missing(record: &mut RecordBuf, chosen: impl Fn(&[Option<Value>]) -> bool) {
+pub(crate) fn set_genotypes_missing(
+    record: &mut RecordBuf,
+    chosen: impl Fn(&[Option<Value>]) -> bool,
+) {
     let keys = record.samples().keys().clone();
     let without_call = |(name, value): (&String, &Option<Value>)| match (name.as_str(), value) {
         ("DS" | "HDS" | "GP", _) => None,

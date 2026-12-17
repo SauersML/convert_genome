@@ -59,6 +59,9 @@ pub struct ConversionSummary {
     /// record. The counts of emitted, variant and reference records leave them out.
     pub changed_reference_records: usize,
     pub liftover_contig_missing: usize, // Target contig not in reference
+    /// Sites written once and without a call, because several places of the input lift to them and
+    /// contradict each other.
+    pub liftover_contradictory: usize,
 }
 
 impl ConversionSummary {

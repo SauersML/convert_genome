@@ -218,6 +218,19 @@ fn had_no_data(record: &RecordBuf) -> bool {
     })
 }
 
+/// The bases of a record's genotype, sorted because their order only matters with phase.
+pub fn spelled_call(record: &RecordBuf) -> Vec<Option<String>> {
+    let base = |index: usize| match index {
+        0 => Some(record.reference_bases().to_string()),
+        _ => record.alternate_bases().as_ref().get(index - 1).cloned(),
+    };
+    let gt = first_sample_gt(record);
+    let alleles = gt.into_iter().flat_map(|gt| gt.alleles);
+    let mut bases: Vec<_> = alleles.map(|allele| allele.and_then(base)).collect();
+    bases.sort_unstable();
+    bases
+}
+
 /// Whether the genotype is homozygous reference and, in a record that names no ALT, had data.
 pub fn is_reference_call(record: &RecordBuf) -> bool {
     let mut alts = record.alternate_bases().as_ref().iter();

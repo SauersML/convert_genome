@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::ops::Range;
@@ -7,13 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use noodles::core::Position;
 use noodles::vcf::variant::record_buf::RecordBuf;
 use rust_lapper::{Interval, Lapper};
 
+use crate::ConversionSummary;
 use crate::changed_sites::{ChangedSites, REFCHANGED_KEY};
+use crate::conversion::set_genotypes_missing;
 use crate::harmonize::complement;
 use crate::input::VariantSource;
-use crate::panel_apply::is_unnamed;
+use crate::panel_apply::{is_unnamed, spelled_call};
 use crate::reference::{RCRS_LENGTH, ReferenceError, ReferenceGenome, canonical_key};
 use crate::source_ref::{cache_download, canonical_build};
 use crate::vcf_utils::remap_sample_genotypes;
@@ -116,6 +119,25 @@ pub(crate) struct ChangedBase {
     /// The source's base, on the target's forward strand.
     pub(crate) old: u8,
     pub(crate) new: u8,
+    pub(crate) chain_id: u32,
+}
+
+/// The parts that more than one of the `places` covers.
+fn shared_parts(mut places: Vec<Range<u64>>) -> Lapper<u64, ()> {
+    places.sort_unstable_by_key(|place| place.start);
+    let mut reach = 0;
+    let mut shared = Vec::new();
+    for place in places {
+        if place.start < reach {
+            shared.push(Interval {
+                start: place.start,
+                stop: place.end.min(reach),
+                val: (),
+            });
+        }
+        reach = reach.max(place.end);
+    }
+    Lapper::new(shared)
 }
 
 fn is_chromosome(name: &str) -> bool {
@@ -134,6 +156,8 @@ fn is_chromosome(name: &str) -> bool {
 pub struct ChainMap {
     /// Source contig, with and without its `chr` prefix, to its blocks.
     map: HashMap<String, Arc<Lapper<u64, ChainBlock>>>,
+    /// The parts of each destination contig that several parts of the source land on.
+    shared: HashMap<Arc<str>, Lapper<u64, ()>>,
 }
 
 impl ChainMap {
@@ -225,6 +249,16 @@ impl ChainMap {
             read.close()?;
         }
 
+        let mut landings: HashMap<Arc<str>, Vec<Range<u64>>> = HashMap::new();
+        for block in blocks.values().flatten() {
+            let contig = Arc::clone(&block.val.dest_chrom);
+            landings.entry(contig).or_default().push(landing(block));
+        }
+        let shared = landings
+            .into_iter()
+            .map(|(contig, places)| (contig, shared_parts(places)))
+            .collect();
+
         let mut map = HashMap::new();
         for (contig, blocks) in blocks {
             let blocks = Arc::new(Lapper::new(blocks));
@@ -235,13 +269,19 @@ impl ChainMap {
             map.insert(alias, Arc::clone(&blocks));
             map.insert(contig, blocks);
         }
-        Ok(Self { map })
+        Ok(Self { map, shared })
     }
 
-    /// Lift a single coordinate (0-based) from source to destination.
+    /// Whether several parts of the source land on a 0-based position of the destination.
+    pub(crate) fn is_shared(&self, contig: &str, position: u64) -> bool {
+        let shared = self.shared.get(contig);
+        shared.is_some_and(|parts| parts.find(position, position + 1).next().is_some())
+    }
+
+    /// The block that lifts a 0-based position of the source.
     ///
     /// Of overlapping chains the one with the highest score counts; a tie is ambiguous.
-    pub fn lift(&self, chrom: &str, pos: u64) -> Result<(String, u64, Strand), LiftoverError> {
+    fn block_at(&self, chrom: &str, pos: u64) -> Result<&ChainBlock, LiftoverError> {
         let blocks = self.blocks(chrom).ok_or(LiftoverError::Unmapped)?;
         let mut best: Option<&ChainBlock> = None;
         let mut tied = false;
@@ -259,7 +299,12 @@ impl ChainMap {
         if tied {
             return Err(LiftoverError::Ambiguous);
         }
+        Ok(block)
+    }
 
+    /// Lift a single coordinate (0-based) from source to destination.
+    pub fn lift(&self, chrom: &str, pos: u64) -> Result<(String, u64, Strand), LiftoverError> {
+        let block = self.block_at(chrom, pos)?;
         let dest_pos = block.dest_start + (pos - block.source_start);
         let dest_pos = match block.dest_strand {
             Strand::Forward => dest_pos,
@@ -343,6 +388,7 @@ impl ChainMap {
                             lifted,
                             old,
                             new,
+                            chain_id: block.val.chain_id,
                         });
                     }
                 }
@@ -409,6 +455,44 @@ impl ChainRegistry {
     }
 }
 
+/// A lifted record, with its chain if other parts of the source land on its place too. A chain
+/// covers each place only once, so records there with the same chain are from the same place.
+pub(crate) type Lifted = (RecordBuf, Option<u32>);
+
+/// Contig, position and REF.
+type Site = (String, Option<Position>, String);
+
+/// The records of a site that several places of the source lift to, by the chain of each.
+///
+/// A place without a called allele says nothing. The others have to agree: then one of them is
+/// written, and otherwise the site has no call.
+fn settle(mut places: BTreeMap<u32, Vec<RecordBuf>>, contradictory: &mut usize) -> Vec<RecordBuf> {
+    let is_called = |lines: &Vec<RecordBuf>| {
+        let mut alleles = lines.iter().flat_map(spelled_call);
+        alleles.any(|allele| allele.is_some())
+    };
+    if places.values().any(is_called) {
+        places.retain(|_, lines| is_called(lines));
+    }
+    let said: BTreeSet<BTreeSet<_>> = places
+        .values()
+        .map(|lines| lines.iter().map(spelled_call).collect())
+        .collect();
+    let mut places: Vec<_> = places.into_values().collect();
+    if said.len() == 1 {
+        return places.swap_remove(0);
+    }
+    *contradictory += 1;
+    // A record without an ALT may be left out later, as a reference call.
+    let names_alt = |record: &RecordBuf| !record.alternate_bases().as_ref().is_empty();
+    let chosen = places.iter().position(|lines| lines.iter().any(names_alt));
+    let mut lines = places.swap_remove(chosen.unwrap_or(0));
+    for record in &mut lines {
+        set_genotypes_missing(record, |_| true);
+    }
+    lines
+}
+
 /// Adapter that lifts variants from Source to Target.
 pub struct LiftoverAdapter<S> {
     source: S,
@@ -418,6 +502,11 @@ pub struct LiftoverAdapter<S> {
     /// calls the contig, as arrays report them.
     mitochondrion_is_rcrs: bool,
     changed_sites: Option<ChangedSites>,
+    /// The records of sites that several parts of the source land on, by chain. They wait for the
+    /// end of the input.
+    shared: BTreeMap<Site, BTreeMap<u32, Vec<RecordBuf>>>,
+    /// What is still to be given of one such site.
+    settled: std::vec::IntoIter<RecordBuf>,
 }
 
 impl<S> LiftoverAdapter<S> {
@@ -433,6 +522,8 @@ impl<S> LiftoverAdapter<S> {
             target_reference,
             mitochondrion_is_rcrs,
             changed_sites: None,
+            shared: BTreeMap::new(),
+            settled: Vec::new().into_iter(),
         }
     }
 
@@ -487,7 +578,7 @@ impl<S> LiftoverAdapter<S> {
         Ok((contig, first.min(last), strand))
     }
 
-    fn lift_record(&self, mut record: RecordBuf) -> Result<RecordBuf, LiftoverError> {
+    fn lift_record(&self, mut record: RecordBuf) -> Result<Lifted, LiftoverError> {
         // Alleles in index order: REF, then the ALTs.
         let mut alleles: Vec<String> = std::iter::once(record.reference_bases())
             .chain(record.alternate_bases().as_ref().iter().map(String::as_str))
@@ -553,13 +644,59 @@ impl<S> LiftoverAdapter<S> {
 
         let start = usize::try_from(position)
             .ok()
-            .and_then(noodles::core::Position::new)
+            .and_then(Position::new)
             .ok_or(LiftoverError::Unmapped)?;
+        let is_shared = self.chain.is_shared(&contig, position - 1);
+        let block = is_shared.then(|| self.chain.block_at(&source_contig, source_start));
+        let chain_id = block.and_then(Result::ok).map(|block| block.chain_id);
         *record.reference_sequence_name_mut() = target_contig;
         *record.variant_start_mut() = Some(start);
         *record.reference_bases_mut() = alleles.remove(0);
         *record.alternate_bases_mut() = alleles.into();
-        Ok(record)
+        Ok((record, chain_id))
+    }
+
+    /// Lift a record of the input, or count why it is dropped.
+    fn lift_input(
+        &mut self,
+        mut record: RecordBuf,
+        summary: &mut ConversionSummary,
+    ) -> io::Result<Option<Lifted>> {
+        // An earlier lifting added it. Now the input has it.
+        record.info_mut().as_mut().shift_remove(REFCHANGED_KEY);
+        let chrom = record.reference_sequence_name().to_string();
+        let start = record.variant_start().map(usize::from);
+        let is_one_base = record.reference_bases().len() == 1;
+        if !self.is_shared_mitochondrion(&chrom)
+            && let Some(changed_sites) = &mut self.changed_sites
+        {
+            changed_sites
+                .read(&record, &self.chain, &self.target_reference)
+                .map_err(io::Error::other)?;
+        }
+
+        let error = match self.lift_record(record) {
+            Ok(lifted) => {
+                if let (Some(changed_sites), Some(start)) = (&mut self.changed_sites, start)
+                    && is_one_base
+                {
+                    changed_sites.lifted(&chrom, start as u64 - 1);
+                }
+                return Ok(Some(lifted));
+            }
+            Err(error) => error,
+        };
+        tracing::debug!(%chrom, ?start, ?error, "dropping a record that does not lift");
+        let count = match error {
+            LiftoverError::Unmapped => &mut summary.liftover_unmapped,
+            LiftoverError::Ambiguous => &mut summary.liftover_ambiguous,
+            LiftoverError::IncompatibleAlleles => &mut summary.liftover_incompatible,
+            LiftoverError::ContigNotFound => &mut summary.liftover_contig_missing,
+            LiftoverError::Straddled => &mut summary.liftover_straddled,
+            LiftoverError::ReferenceLookup => &mut summary.reference_failures,
+        };
+        *count += 1;
+        Ok(None)
     }
 
     /// Array input: REF is a placeholder and every called allele is an ALT. The target base becomes
@@ -736,53 +873,41 @@ impl<S> LiftoverAdapter<S> {
 }
 
 impl<S: VariantSource> VariantSource for LiftoverAdapter<S> {
-    fn next_variant(
-        &mut self,
-        summary: &mut crate::ConversionSummary,
-    ) -> Option<io::Result<RecordBuf>> {
+    fn next_variant(&mut self, summary: &mut ConversionSummary) -> Option<io::Result<RecordBuf>> {
         loop {
-            let mut record = match self.source.next_variant(summary) {
-                Some(Ok(record)) => record,
+            let lifted = match self.source.next_variant(summary) {
+                Some(Ok(record)) => match self.lift_input(record, summary) {
+                    Ok(Some(lifted)) => Some(lifted),
+                    Ok(None) => continue,
+                    Err(e) => return Some(Err(e)),
+                },
                 Some(Err(e)) => return Some(Err(e)),
                 None => {
-                    let changed_sites = self.changed_sites.as_mut()?;
-                    let record = changed_sites.next_record(&self.target_reference);
-                    return record.map(Ok);
+                    let changed_sites = self.changed_sites.as_mut();
+                    changed_sites
+                        .and_then(|sites| sites.next_record(&self.chain, &self.target_reference))
                 }
             };
-            // An earlier lifting added it. Now the input has it.
-            record.info_mut().as_mut().shift_remove(REFCHANGED_KEY);
-            let chrom = record.reference_sequence_name().to_string();
-            let start = record.variant_start().map(usize::from);
-            let is_one_base = record.reference_bases().len() == 1;
-            if !self.is_shared_mitochondrion(&chrom)
-                && let Some(changed_sites) = &mut self.changed_sites
-                && let Err(e) = changed_sites.read(&record, &self.chain, &self.target_reference)
-            {
-                return Some(Err(io::Error::other(e)));
-            }
-
-            let error = match self.lift_record(record) {
-                Ok(lifted) => {
-                    if let (Some(changed_sites), Some(start)) = (&mut self.changed_sites, start)
-                        && is_one_base
-                    {
-                        changed_sites.lifted(&chrom, start as u64 - 1);
+            match lifted {
+                Some((record, None)) => return Some(Ok(record)),
+                Some((record, Some(chain_id))) => {
+                    let site = (
+                        record.reference_sequence_name().to_string(),
+                        record.variant_start(),
+                        record.reference_bases().to_string(),
+                    );
+                    let places = self.shared.entry(site).or_default();
+                    places.entry(chain_id).or_default().push(record);
+                }
+                None => {
+                    if let Some(record) = self.settled.next() {
+                        return Some(Ok(record));
                     }
-                    return Some(Ok(lifted));
+                    let (_, places) = self.shared.pop_first()?;
+                    let settled = settle(places, &mut summary.liftover_contradictory);
+                    self.settled = settled.into_iter();
                 }
-                Err(error) => error,
-            };
-            tracing::debug!(%chrom, ?start, ?error, "dropping a record that does not lift");
-            let count = match error {
-                LiftoverError::Unmapped => &mut summary.liftover_unmapped,
-                LiftoverError::Ambiguous => &mut summary.liftover_ambiguous,
-                LiftoverError::IncompatibleAlleles => &mut summary.liftover_incompatible,
-                LiftoverError::ContigNotFound => &mut summary.liftover_contig_missing,
-                LiftoverError::Straddled => &mut summary.liftover_straddled,
-                LiftoverError::ReferenceLookup => &mut summary.reference_failures,
-            };
-            *count += 1;
+            }
         }
     }
 }
@@ -874,7 +999,6 @@ mod tests {
         (reference, alts): (&str, &[&str]),
         genotype: &str,
     ) -> Result<String, Box<crate::ConversionSummary>> {
-        use noodles::core::Position;
         use noodles::vcf::variant::record_buf::{Samples, samples::sample::Value};
 
         let dir = TempDir::new().unwrap();
