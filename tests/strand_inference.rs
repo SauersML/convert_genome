@@ -38,10 +38,7 @@ fn a_file_on_one_strand_is_recognized() {
 #[test]
 fn heterozygotes_that_read_the_same_on_both_strands_say_nothing() {
     let error = infer(&snps("1", ["AT", "CG"], 60)).unwrap_err();
-    assert!(
-        error.contains("Too few informative SNPs (0)"),
-        "unexpected: {error}"
-    );
+    assert!(error.contains("Only 0 SNPs"), "unexpected: {error}");
 }
 
 #[test]
