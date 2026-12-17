@@ -2,11 +2,13 @@
 //!
 //! The work runs with the GIL released, so other Python threads go on.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use crate::conversion::DEFAULT_MIN_BUILD_CONFIDENCE;
+use crate::dtc::Record;
 use crate::inference::{
-    detect_build_from_dtc, detect_build_from_variant_file, infer_sex_detail_from_records,
-    infer_sex_detail_from_variant_file,
+    BuildDetectionResult, UnclearBuild, detect_build_from_dtc, detect_build_from_variant_file,
+    infer_sex_detail_from_records, infer_sex_detail_from_variant_file,
 };
 use crate::input::{ArrayFile, InputFormat};
 use crate::{ConversionConfig, convert_dtc_file};
@@ -26,7 +28,7 @@ fn choice<T: ValueEnum>(option: &str, value: &str) -> PyResult<T> {
         .map_err(|_| PyValueError::new_err(format!("unknown {option}: {value}")))
 }
 
-fn resolve_input_format(path: &std::path::Path, hint: Option<&str>) -> PyResult<InputFormat> {
+fn resolve_input_format(path: &Path, hint: Option<&str>) -> PyResult<InputFormat> {
     match hint.map(|hint| choice("input_format", hint)).transpose()? {
         None | Some(InputFormat::Auto) => Ok(InputFormat::detect(path)),
         Some(format) => Ok(format),
@@ -124,23 +126,55 @@ fn convert(
     Ok(d.into())
 }
 
-/// Infer the sex from a genome file, and return it with the measures behind it.
+/// The records of an array file, or `None` for a VCF or BCF.
+fn array_records(input: &Path, format: InputFormat) -> anyhow::Result<Option<Vec<Record>>> {
+    if !format.is_dtc_like() {
+        return Ok(None);
+    }
+    Ok(Some(ArrayFile::read(input, format)?.records))
+}
+
+/// The build that fits the file better, which need not be clear.
+fn compare_builds(
+    input: &Path,
+    format: InputFormat,
+    records: Option<&[Record]>,
+) -> anyhow::Result<Option<BuildDetectionResult>> {
+    match records {
+        Some(records) => detect_build_from_dtc(records).map(Some),
+        None => detect_build_from_variant_file(input, format),
+    }
+}
+
+fn is_clear(detection: &BuildDetectionResult) -> bool {
+    detection.build_confidence() >= DEFAULT_MIN_BUILD_CONFIDENCE
+}
+
+/// Infer the sex from a genome file, and return it with the measures behind it. A build that is
+/// left out is detected, and has to be clear.
 // `#[pyfunction]` makes a module of the function's name, which would hide the crate `infer_sex`.
 #[pyfunction]
-#[pyo3(name = "infer_sex", signature = (input, *, input_format=None, build="GRCh38"))]
+#[pyo3(name = "infer_sex", signature = (input, *, input_format=None, build=None))]
 fn infer_sex_py(
     py: Python<'_>,
     input: PathBuf,
     input_format: Option<&str>,
-    build: &str,
+    build: Option<&str>,
 ) -> PyResult<Py<PyDict>> {
     let in_fmt = resolve_input_format(&input, input_format)?;
     let detail = py
-        .detach(|| {
-            if in_fmt.is_dtc_like() {
-                infer_sex_detail_from_records(&ArrayFile::read(&input, in_fmt)?.records, build)
-            } else {
-                infer_sex_detail_from_variant_file(&input, in_fmt, build)
+        .detach(|| -> anyhow::Result<_> {
+            let records = array_records(&input, in_fmt)?;
+            let build = match build {
+                Some(build) => build.to_string(),
+                None => match compare_builds(&input, in_fmt, records.as_deref())? {
+                    Some(detection) if is_clear(&detection) => detection.detected_build,
+                    unclear => return Err(UnclearBuild(unclear).into()),
+                },
+            };
+            match &records {
+                Some(records) => infer_sex_detail_from_records(records, &build),
+                None => infer_sex_detail_from_variant_file(&input, in_fmt, &build),
             }
         })
         .map_err(to_py_err)?;
@@ -159,7 +193,7 @@ fn infer_sex_py(
 }
 
 /// Detect the genome build (GRCh37/hg19 vs GRCh38/hg38) from a genome file,
-/// returning the detected build plus the per-build match rates.
+/// returning the build plus the per-build match rates. The build is `None` if it is not clear.
 #[pyfunction]
 #[pyo3(signature = (input, *, input_format=None))]
 fn detect_build(
@@ -171,18 +205,15 @@ fn detect_build(
     let d = PyDict::new(py);
 
     let result = py
-        .detach(|| {
-            if in_fmt.is_dtc_like() {
-                detect_build_from_dtc(&ArrayFile::read(&input, in_fmt)?.records).map(Some)
-            } else {
-                detect_build_from_variant_file(&input, in_fmt)
-            }
+        .detach(|| -> anyhow::Result<_> {
+            let records = array_records(&input, in_fmt)?;
+            compare_builds(&input, in_fmt, records.as_deref())
         })
         .map_err(to_py_err)?;
 
     match result {
         Some(r) => {
-            d.set_item("build", r.detected_build)?;
+            d.set_item("build", is_clear(&r).then_some(&r.detected_build))?;
             d.set_item("hg19_match_rate", r.hg19_match_rate)?;
             d.set_item("hg38_match_rate", r.hg38_match_rate)?;
             // Confidence: margin of the winning build over the other.
