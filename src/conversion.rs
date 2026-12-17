@@ -825,7 +825,7 @@ fn is_unwanted(record: &RecordBuf, ctx: &ProcessingContext) -> bool {
 fn prepare_record(
     mut record: RecordBuf,
     ctx: &ProcessingContext,
-    mut panel: Option<&mut PaddedPanel>,
+    panel: Option<&mut PaddedPanel>,
     summary: &mut crate::ConversionSummary,
 ) -> Option<RecordBuf> {
     // First, because a gVCF block passes its genotype on to the panel sites inside it.
@@ -838,7 +838,7 @@ fn prepare_record(
         return None;
     }
 
-    if let Some(panel) = panel.as_deref_mut() {
+    if let Some(panel) = panel {
         let chrom = record.reference_sequence_name().to_string();
         let output_name = ctx
             .reference

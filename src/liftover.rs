@@ -1133,7 +1133,8 @@ mod tests {
         std::fs::write(&fasta, ">chr1\nCCCCACCC\n").unwrap();
         let genome = ReferenceGenome::open(&fasta, None).unwrap();
         let chain = Arc::new(ChainMap::from_reader(SAME_STRAND.as_bytes()).unwrap());
-        let adapter = LiftoverAdapter::new(OneRecord(None), chain, genome.clone(), false)
+        let length = Some(RCRS_LENGTH);
+        let adapter = LiftoverAdapter::new(OneRecord(None), chain, genome.clone(), length)
             .with_source_reference(genome);
         let (other_strand, mismatch) = (LiftoverError::OtherStrand, LiftoverError::SourceMismatch);
         for (reference, alts, expected, checked) in [

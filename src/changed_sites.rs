@@ -197,6 +197,7 @@ mod tests {
     use crate::ConversionSummary;
     use crate::input::VariantSource;
     use crate::liftover::LiftoverAdapter;
+    use crate::reference::UCSC_HG19_CHRM_LENGTH;
 
     struct Records(std::vec::IntoIter<RecordBuf>);
 
@@ -275,9 +276,10 @@ mod tests {
                     .build()
             })
             .collect();
-        let changed = ChangedSites::new(genome("old.fa", OLD), absent_hom_ref, false, sex, None);
-        let target = genome("new.fa", new);
-        let mut adapter = LiftoverAdapter::new(Records(records.into_iter()), chain, target, false)
+        let limits = ParBoundaries::new("GRCh38").unwrap();
+        let changed = ChangedSites::new(genome("old.fa", OLD), absent_hom_ref, false, sex, limits);
+        let (records, target) = (Records(records.into_iter()), genome("new.fa", new));
+        let mut adapter = LiftoverAdapter::new(records, chain, target, Some(UCSC_HG19_CHRM_LENGTH))
             .with_changed_sites(changed);
         let mut summary = ConversionSummary::default();
         let mut lifted = Vec::new();
