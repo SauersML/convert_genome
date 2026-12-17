@@ -120,7 +120,7 @@ pub fn load_source_reference(build: &str) -> Result<ReferenceGenome> {
 #[derive(Debug, Error)]
 pub enum StrandInferenceError {
     #[error(
-        "Too few informative SNPs ({tested}) for strand inference. Refusing to guess strand. If the alleles are on the reference's plus strand, pass --alleles-as-written."
+        "Only {tested} SNPs tell which strand the alleles are on, and {MIN_STRAND_SNPS} are needed. The file is very small, or no genome. If its alleles are on the reference's plus strand, pass --alleles-as-written."
     )]
     TooFewSnps { tested: usize },
     #[error(

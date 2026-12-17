@@ -7,6 +7,7 @@ use convert_genome::{ConversionConfig, ConversionSummary, convert_dtc_file};
 
 const TOO_FEW: &str = "below the minimum";
 const UNREADABLE: &str = "failed to parse";
+const NO_STRAND: &str = "very small, or no genome";
 
 /// Convert an array file of GRCh38, with the limits of the program unless `min_emitted` is given.
 fn convert(
@@ -50,11 +51,11 @@ fn inputs_that_are_no_genome_are_refused() {
         (
             "another table",
             format!("name,city,age,note\n{}", table.collect::<String>()).into(),
-            &[UNREADABLE, TOO_FEW],
+            &[NO_STRAND],
         ),
     ];
     for (name, input, reasons) in cases {
-        let error = convert(&input, None, false).unwrap_err().to_string();
+        let error = format!("{:#}", convert(&input, None, false).unwrap_err());
         let is_expected = reasons.iter().any(|reason| error.contains(reason));
         assert!(is_expected, "{name}: {error}");
     }
@@ -69,7 +70,7 @@ fn a_small_file_needs_a_lower_limit_and_a_known_strand() {
     let input = format!("# rsid\tchromosome\tposition\tgenotype\n{rows}");
     for (min_emitted, as_written, expected) in [
         (None, true, TOO_FEW),
-        (Some(1), false, "--alleles-as-written"),
+        (Some(1), false, NO_STRAND),
     ] {
         let error = convert(input.as_bytes(), min_emitted, as_written).unwrap_err();
         assert!(format!("{error:#}").contains(expected), "{error:#}");
